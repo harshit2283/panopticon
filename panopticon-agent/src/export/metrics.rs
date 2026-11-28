@@ -58,6 +58,7 @@ pub struct AgentMetrics {
     pub tls_retry_evicted: Counter<u64>,
     pub tls_detach_failed: Counter<u64>,
     pub tls_changed: Counter<u64>,
+    pub tls_mount_unknown: Counter<u64>,
     /// `panopticon_credential_matches_total{source="user"|"builtin"}`.
     pub credential_matches_user: Counter<u64>,
     pub credential_matches_builtin: Counter<u64>,
@@ -249,7 +250,7 @@ impl AgentMetrics {
             "panopticon_tls_released_files",
             "TLS uprobe attaches detached: for two scans their filesystem was mounted in no \
              live mount namespace (a container ended) or their file was unlinked, and no \
-             process mapped it; or their file was rewritten in place",
+             process mapped it; or the code they were on was rewritten",
         );
         let tls_refused_full = conn_cap(
             &mut registry,
@@ -271,8 +272,13 @@ impl AgentMetrics {
         let tls_changed = conn_cap(
             &mut registry,
             "panopticon_tls_released_changed",
-            "TLS uprobe attaches released because their file was rewritten in place (its \
-             probes were at the old contents' offsets); the scan attaches it again",
+            "TLS uprobe attaches released because the code at a probe offset was rewritten; \
+             the scan attaches the file again",
+        );
+        let tls_mount_unknown = conn_cap(
+            &mut registry,
+            "panopticon_tls_mount_unknown",
+            "TLS uprobe attaches whose mount could not be read: kept while their file is linked",
         );
 
         let raw_capture_dropped = Counter::<u64>::default();
@@ -357,6 +363,7 @@ impl AgentMetrics {
             tls_retry_evicted,
             tls_detach_failed,
             tls_changed,
+            tls_mount_unknown,
             credential_matches_user,
             credential_matches_builtin,
             pod_unresolved,
@@ -491,6 +498,7 @@ impl AgentMetrics {
             (&self.tls_retry_evicted, tls.retry_evicted),
             (&self.tls_detach_failed, tls.detach_failed),
             (&self.tls_changed, tls.changed),
+            (&self.tls_mount_unknown, tls.mount_unknown),
         ] {
             counter.inner().store(value, Ordering::Relaxed);
         }

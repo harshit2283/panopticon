@@ -417,6 +417,15 @@ pub fn attach_tls_uprobes(
         library_path: format!("/proc/self/fd/{}", file.as_raw_fd()),
         ..target.clone()
     };
+    // Before any probe goes on: the mount the file was opened through (the
+    // release rule finds it in the scan's mountinfo, whatever becomes of
+    // the target's process), and the code at every probe offset with the
+    // examined file's times (what tells a later rewrite).
+    let mnt = crate::platform::proc_scanner::fd_mount_id(&file);
+    let baseline = target
+        .file_key
+        .map(|(_, _, mtime, size, ctime)| (size, mtime, ctime));
+    let offsets = crate::platform::proc_scanner::probe_offsets(&target.tls_type);
     let mut links = LinkIds::new();
     let probes = attach_tls_uprobes_to(ebpf, &pinned, &mut links, go_reads);
     if probes == 0 {
@@ -429,8 +438,8 @@ pub fn attach_tls_uprobes(
         }
         _ => None,
     };
-    // Kept with the links: whether it is still linked is part of the
-    // release rule (proc_scanner.rs `Attached::release_unused`).
+    // Kept with the links (proc_scanner.rs `Attached::release_unused`).
+    let kept = crate::platform::tls_links::KeptFile::new(file, baseline, &offsets);
     if probes > 0 {
         info!(
             pid = target.pid,
@@ -443,8 +452,11 @@ pub fn attach_tls_uprobes(
     crate::platform::proc_scanner::Attach {
         probes,
         landed,
-        fs: crate::platform::proc_scanner::mount_dev(&file, target.pid),
-        links: TlsLinks::with_file(links, file),
+        mnt,
+        links: TlsLinks {
+            links,
+            file: Some(kept),
+        },
     }
 }
 

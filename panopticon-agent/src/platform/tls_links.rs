@@ -16,8 +16,8 @@ pub type LinkIds = Vec<(String, UProbeLinkId)>;
 pub struct FileState {
     /// The file still has a name (`st_nlink` > 0).
     pub linked: bool,
-    /// Its contents changed since the attach (size or mtime): the probes'
-    /// offsets were read from the old contents.
+    /// The code at a probe's offset is no longer what it was at the attach
+    /// ([`KeptFile`]): the probe would sit on another instruction.
     pub changed: bool,
 }
 
@@ -28,53 +28,115 @@ impl FileState {
     };
 }
 
+/// Bytes kept per probe offset: longer than an x86 instruction.
+pub const PROBE_BYTES: usize = 16;
+
+/// The file an attach's probes were placed in, kept open (one descriptor
+/// per attach), with what tells a rewrite of the code they are on: the
+/// file's (size, mtime, ctime) when it was examined, and the bytes at each
+/// probe offset read before the attach. A change of size, mtime or ctime
+/// (a rewrite, `cp -p` or `touch -r` included, which keep size and mtime
+/// but not ctime; also a chmod or an overlay copy-up) makes
+/// [`KeptFile::state`] read those bytes again: any difference is a
+/// change; the same bytes (a chmod, a copy-up, which copies them) take the
+/// new times as the baseline.
+#[derive(Debug)]
+pub struct KeptFile {
+    pub file: std::fs::File,
+    baseline: std::cell::Cell<(u64, i64, i64)>,
+    probes: Vec<(u64, Vec<u8>)>,
+}
+
+/// A file's (size, mtime, ctime), times in ns, as proc_scanner.rs
+/// `FileKey` holds them.
+pub fn times_of(m: &std::fs::Metadata) -> (u64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    let ns = |s: i64, n: i64| s.saturating_mul(1_000_000_000).saturating_add(n);
+    (
+        m.size(),
+        ns(m.mtime(), m.mtime_nsec()),
+        ns(m.ctime(), m.ctime_nsec()),
+    )
+}
+
+impl KeptFile {
+    /// Keep `file`, with `baseline` (size, mtime, ctime of the examined
+    /// file; fstat now if None) and the bytes at each of `offsets` now.
+    pub fn new(file: std::fs::File, baseline: Option<(u64, i64, i64)>, offsets: &[u64]) -> Self {
+        let baseline = baseline
+            .or_else(|| file.metadata().ok().map(|m| times_of(&m)))
+            .unwrap_or_default();
+        let probes = offsets
+            .iter()
+            .map(|&off| (off, read_at(&file, off)))
+            .collect();
+        KeptFile {
+            file,
+            baseline: std::cell::Cell::new(baseline),
+            probes,
+        }
+    }
+
+    /// The file's state, by fstat (and a read of the probed bytes when its
+    /// times moved). Unreadable status: [`FileState::UNCHANGED`] (never
+    /// release on a guess); unreadable bytes after a move: changed.
+    pub fn state(&self) -> FileState {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(m) = self.file.metadata() else {
+            return FileState::UNCHANGED;
+        };
+        let linked = m.nlink() > 0;
+        let now = times_of(&m);
+        if now == self.baseline.get() {
+            return FileState {
+                linked,
+                changed: false,
+            };
+        }
+        let same = self
+            .probes
+            .iter()
+            .all(|(off, bytes)| read_at(&self.file, *off) == *bytes);
+        if same {
+            self.baseline.set(now);
+        }
+        FileState {
+            linked,
+            changed: !same,
+        }
+    }
+}
+
+/// Up to [`PROBE_BYTES`] bytes of `file` at `off` (fewer at its end).
+fn read_at(file: &std::fs::File, off: u64) -> Vec<u8> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = vec![0u8; PROBE_BYTES];
+    let mut n = 0;
+    while n < buf.len() {
+        match file.read_at(&mut buf[n..], off + n as u64) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    buf.truncate(n);
+    buf
+}
+
 /// One attach of TLS uprobes ([`detach_tls_links`]).
 #[derive(Debug, Default)]
 pub struct TlsLinks {
     pub links: LinkIds,
-    /// The file the probes were attached through, kept open (one
-    /// descriptor per attach), with its size and mtime then
-    /// ([`TlsLinks::state`]).
-    pub file: Option<(std::fs::File, (u64, i64))>,
-}
-
-/// A file's size and mtime (ns), what an in-place rewrite changes. Not
-/// its ctime: a chmod, or an overlay copy-up (which keeps size and mtime),
-/// changes that without changing the code the probes are on.
-pub fn contents_id(m: &std::fs::Metadata) -> (u64, i64) {
-    use std::os::unix::fs::MetadataExt;
-    (
-        m.size(),
-        m.mtime()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(m.mtime_nsec()),
-    )
+    /// The file the probes were attached through ([`KeptFile`]).
+    pub file: Option<KeptFile>,
 }
 
 impl TlsLinks {
-    /// Keep `file` with the links, with its contents id now.
-    pub fn with_file(links: LinkIds, file: std::fs::File) -> Self {
-        let id = file.metadata().map(|m| contents_id(&m)).ok();
-        TlsLinks {
-            links,
-            file: id.map(|id| (file, id)),
-        }
-    }
-
-    /// The kept file's state, by fstat. Unreadable, or no file kept:
-    /// [`FileState::UNCHANGED`] (never release on a guess).
+    /// The kept file's state ([`KeptFile::state`]); no file kept:
+    /// [`FileState::UNCHANGED`].
     pub fn state(&self) -> FileState {
-        use std::os::unix::fs::MetadataExt;
-        let Some((f, id)) = &self.file else {
-            return FileState::UNCHANGED;
-        };
-        match f.metadata() {
-            Ok(m) => FileState {
-                linked: m.nlink() > 0,
-                changed: contents_id(&m) != *id,
-            },
-            Err(_) => FileState::UNCHANGED,
-        }
+        self.file
+            .as_ref()
+            .map_or(FileState::UNCHANGED, KeptFile::state)
     }
 }
 
@@ -131,6 +193,53 @@ pub fn detach_tls_links(ebpf: &mut Ebpf, links: TlsLinks) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Re-review M1/L1/L2: a rewrite is told by the code at the probe
+    /// offsets, checked whenever size, mtime or ctime moved from the
+    /// examined baseline. A chmod (ctime only, same bytes; an overlay
+    /// copy-up likewise copies them) is no change and becomes the new
+    /// baseline; a same-size rewrite with the mtime put back (`cp -p`,
+    /// `touch -r`) changes ctime, and its bytes differ: changed; a write
+    /// away from every probe offset changes nothing the probes are on.
+    #[test]
+    fn test_kept_file_tells_a_rewrite_of_the_probed_code() {
+        use std::io::Write;
+        use std::os::unix::fs::{FileExt, PermissionsExt};
+        let path = std::env::temp_dir().join(format!("kept-{}", std::process::id()));
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(&[0x90; 256])
+            .unwrap();
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap()
+        };
+        let m = std::fs::metadata(&path).unwrap();
+        let kept = KeptFile::new(open(), Some(times_of(&m)), &[0, 64]);
+        assert_eq!(kept.state(), FileState::UNCHANGED);
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(20));
+        tick();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(kept.state(), FileState::UNCHANGED, "chmod: same bytes");
+        tick();
+        open().write_all_at(&[0xcc], 200).unwrap();
+        assert!(!kept.state().changed, "away from every probe offset");
+        tick();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let f = open();
+        f.write_all_at(&[0xc3], 64).unwrap();
+        f.set_modified(mtime).unwrap(); // touch -r / cp -p: same size and mtime
+        let st = kept.state();
+        assert!(
+            st.changed && st.linked,
+            "same size and mtime, new code: {st:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(!kept.state().linked);
+    }
 
     /// Review MEDIUM 2: entries go first (newest first), then returns, so
     /// no entry probe outlives the return probes that end its calls, in

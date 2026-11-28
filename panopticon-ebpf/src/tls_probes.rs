@@ -74,7 +74,7 @@ const HIT_WINDOW_NS: u64 = 10_000_000;
 /// copy whose bit the state was started with. A copy is detached only
 /// when its filesystem is mounted in no live namespace (a container ended)
 /// or its file was unlinked, and no process maps it, unless an equivalent
-/// copy on the same inode stays, or when its file was rewritten in place
+/// copy on the same inode stays, or when the code it is on was rewritten
 /// (proc_scanner.rs `Attached::release_unused`): a process
 /// that runs the file keeps a copy on it. A hit is lost only if every copy
 /// that ran for the previous hit on the same thread and stack pointer was

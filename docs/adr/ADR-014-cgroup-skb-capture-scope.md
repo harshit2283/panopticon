@@ -311,7 +311,7 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
   the one whose bit the state was started with (a copy is detached only
   when its filesystem is mounted in no live namespace (a container ended)
   or its file was unlinked, and no process maps it, unless an equivalent
-  copy on the inode stays, or when its file was rewritten in place, below: a process
+  copy on the inode stays, or when the code it is on was rewritten, below: a process
   running the file keeps a copy on it; a hit is lost only if every copy
   that ran for the thread's previous hit at that instruction and stack
   pointer was detached, and another attached, within those 10 ms); a miss (no cookie,
@@ -373,11 +373,17 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
   returns, its key forgotten) only after two consecutive full scans in
   which none of these holds (proc_scanner.rs `Attached::release_unused`):
   (1) a target has its key, or, without attach cookies, a target's
-  process maps the inode it landed on; (2) the filesystem the attached
-  file lives on is mounted in some live process's mount namespace (its
-  `major:minor`, found at the attach through the descriptor's `mnt_id` in
-  `/proc/<pid>/mountinfo`, against every namespace's mountinfo at each
-  scan) and the file, kept open, is still linked; (3) some process maps the
+  process maps the inode it landed on; (2) the file, kept open, is still
+  linked and its filesystem is mounted in some live process's mount
+  namespace: the mount it was opened through (the descriptor's `mnt_id`,
+  read from `/proc/self/fdinfo` before any probe goes on, so whatever
+  becomes of the process it was attached for) is in some namespace's
+  mountinfo at that scan, or the filesystem that mount showed
+  (`major:minor`, resolved from the first scan whose mountinfo had it)
+  is mounted in one. Each scan reads `/proc/<pid>/mountinfo` once per
+  mount namespace and keeps every mount id it shows with its device. A
+  mount no scan ever showed (a one-shot client's container that ended
+  before the next scan) is mounted nowhere; (3) some process maps the
   device and inode its own target mapped, in any executable mapping
   `/proc/<pid>/maps` shows (deleted files, files the agent could not open
   or examine, processes in a root it cannot use), unless an attach kept
@@ -388,19 +394,35 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
   at their next run), a container's while its root overlay is mounted
   (the container runs), and a replaced or deleted file while any process
   still runs it. A mount namespace's inode number is reused as soon as it
-  is freed, so it cannot tell a container that ended; a filesystem's
-  device number cannot be reused while the attach's open file pins it.
-  Whatever holds, an attach whose file was rewritten in place (its size
-  or mtime changed, through the kept descriptor) is released in that scan
-  (`panopticon_tls_released_changed_total`): its probes are at offsets of
-  the old contents; the new contents have a new key and are attached
-  again. Rule (3)
+  is freed, so it cannot tell a container that ended (it only dedups the
+  mountinfo reads of one scan); a mount id and a filesystem's device
+  number cannot be reused while the attach's open file pins them.
+  Whatever holds, an attach whose probed code changed is released in
+  that scan (`panopticon_tls_released_changed_total`): before the attach
+  the bytes at every probe offset are read through the kept descriptor,
+  and the examined file's (size, mtime, ctime) kept; at each scan a fstat
+  that differs from those (a rewrite, `cp -p` and `touch -r` included,
+  which put size and mtime back but not ctime) reads the bytes again; any
+  difference releases the attach (its probes sit on other instructions;
+  the new contents have a new key and are attached again). The same bytes
+  (a chmod, an overlay copy-up, which copies them) become the new
+  baseline and keep the attach. A change released this way is released
+  whatever rule (3) says: the probes on the old inode are wrong for every
+  process mapping it. Rule (3)
   keeps the probes of a process attached before its file was copied up
   (it runs the lower inode, maps shows its mapping unchanged); its
   equivalence releases, on RHEL, where maps show one layer inode for
   every container of an image, the copies of containers that ended while
-  a live container's attach serves that inode. An attach whose filesystem
-  could not be found is kept while its file is linked. A Go retry record
+  a live container's attach serves that inode. An attach whose mount id
+  could not be read (fdinfo unreadable) is kept while its file is linked,
+  and counted (`panopticon_tls_mount_unknown_total`). Two setups keep an
+  ended container's attach until the container is removed rather than
+  when it stops: a process whose mount namespace still holds the
+  container's filesystem (an observer with the host root bind-mounted
+  `rprivate`, e.g. `-v /:/host`, which keeps a copy of every overlay
+  mount made before it started), and storage drivers whose containers
+  share one superblock (btrfs, vfs), where the filesystem stays mounted
+  for the host. A Go retry record
   goes when no examined process maps its file. The set is
   bounded: 4,096 attaches and 65,536 probes (past either no attach is
   started, counted in `panopticon_tls_attach_refused_full_total`), 4,096
@@ -409,7 +431,8 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
   (`panopticon_tls_detach_failed_total`). Each attach holds its file
   open, which keeps an ended container's root filesystem until the
   release (two scans). Lab: `tests/oracle/run_tls_churn.sh` (a
-  long-running and 40 short-lived containers of one Go TLS image) and
+  long-running and short-lived containers of one Go TLS image, some whose
+  process is killed as soon as its attach begins) and
   the root test `tls_release_detaches`. Before, every
   attach, its probes and their descriptors stayed for the agent's life:
   one per container mount, so a node with container churn grew them

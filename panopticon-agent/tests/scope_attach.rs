@@ -4118,7 +4118,14 @@ fn tls_release_detaches() {
                 .unwrap();
             links.push((prog.to_string(), id));
         }
-        tls_links::TlsLinks::with_file(links, File::open("/proc/self/exe").unwrap())
+        tls_links::TlsLinks {
+            links,
+            file: Some(tls_links::KeptFile::new(
+                File::open("/proc/self/exe").unwrap(),
+                None,
+                &[],
+            )),
+        }
     };
     let call = std::hint::black_box(
         panop_test_ssl_write_release as extern "C" fn(u64, *const u8, i32) -> i32,

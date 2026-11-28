@@ -3,7 +3,12 @@
 # `Attached::release_unused`): a long-running container of a Go TLS image
 # (go_tls_oracle.go, the run_overlay.sh image) is attached and must stay
 # attached; then N short-lived containers of that image are started one at
-# a time (`docker run --rm`), each living past a TLS scan, and killed.
+# a time (`docker run --rm`), each living past a TLS scan, and killed;
+# then N_GONE containers whose only process is gone before its attach is
+# finished (re-review H1, a one-shot TLS client's container): the moment
+# the agent places the first uprobe for it (a new perf event or BPF link
+# descriptor in the agent), the container's process is killed, which ends
+# the container.
 # Each container's root overlay is a filesystem of its own: when it ends,
 # that filesystem is mounted in no namespace, its attach is released
 # within two scans, and the agent's uprobe descriptors come back. Checks:
@@ -18,13 +23,14 @@
 # the long-running one's landed inode: there they attach nothing and the
 # checks hold trivially (printed).
 #
-# Usage: sudo tests/oracle/run_tls_churn.sh [containers=40] [max_extra=4]
+# Usage: sudo tests/oracle/run_tls_churn.sh [containers=40] [max_extra=4] [gone=20]
 # Needs: root, docker (or DOCKER=podman), a built agent
 # (target/release/panopticon-agent), go to build the oracle (or ORACLE=a
-# statically linked go_tls_oracle).
+# statically linked go_tls_oracle; go still builds the killer below).
 set -euo pipefail
 N=${1:-40}
 MAX_EXTRA=${2:-4}
+N_GONE=${3:-20}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 AGENT=${AGENT:-$ROOT/target/release/panopticon-agent}
@@ -44,12 +50,55 @@ cleanup() {
 }
 trap cleanup EXIT
 
+GO=${GO:-$(command -v go || echo /usr/local/go/bin/go)}
 if [[ -n ${ORACLE:-} ]]; then
   cp "$ORACLE" "$OUT/o"
 else
-  GO=${GO:-$(command -v go || echo /usr/local/go/bin/go)}
   CGO_ENABLED=0 "$GO" build -o "$OUT/o" "$HERE/go_tls_oracle.go"
 fi
+# killer AGENT_PID PID: kills PID as soon as the agent holds more uprobe
+# descriptors (perf events, BPF links) than when it started, i.e. once an
+# attach has begun; gives up after 15 s.
+mkdir -p "$OUT/killer"
+cat >"$OUT/killer/main.go" <<'GO'
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func probes(dir string) int {
+	n := 0
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		l, err := os.Readlink(dir + "/" + e.Name())
+		if err == nil && (strings.Contains(l, "perf_event") || strings.Contains(l, "bpf_link")) {
+			n++
+		}
+	}
+	return n
+}
+
+func main() {
+	dir := "/proc/" + os.Args[1] + "/fd"
+	pid, _ := strconv.Atoi(os.Args[2])
+	base := probes(dir)
+	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); {
+		if probes(dir) > base {
+			syscall.Kill(pid, syscall.SIGKILL)
+			fmt.Println("killed")
+			return
+		}
+	}
+	fmt.Println("timeout")
+}
+GO
+(cd "$OUT/killer" && CGO_ENABLED=0 GO111MODULE=off "$GO" build -o "$OUT/killer/killer" main.go)
 mkdir -p "$OUT/root"
 cp "$OUT/o" "$OUT/root/o"
 tar -C "$OUT/root" -cf "$OUT/img.tar" .
@@ -91,6 +140,14 @@ for i in $(seq 1 "$N"); do
   a=$(metric panopticon_tls_attached_files)
   ((a > MAX)) && MAX=$a
 done
+KILLED=0
+for i in $(seq 1 "$N_GONE"); do
+  C=$($DOCKER run --rm -d --network host "$IMG" /o server "127.0.0.1:$((21000 + i))")
+  [[ $("$OUT/killer/killer" "$AP" "$($DOCKER inspect -f '{{.State.Pid}}' "$C")") == killed ]] && KILLED=$((KILLED + 1))
+  $DOCKER wait "$C" >/dev/null 2>&1 || true
+  a=$(metric panopticon_tls_attached_files)
+  ((a > MAX)) && MAX=$a
+done
 # Every ended container's attach released within two scans of its
 # filesystem going (docker's teardown of a killed --rm container can take
 # a few seconds): wait up to 30 s for the count to come back.
@@ -104,7 +161,7 @@ REL=$(($(metric panopticon_tls_released_files_total) - BASE_REL))
 FDS=$(probe_fds)
 MADE=$(($(agent_log | grep -c 'TLS uprobes attached' || true) - BASE_LINES))
 LONG_ATTACHES=$(agent_log | grep 'TLS uprobes attached' | grep -c "pid=$LONG_PID " || true)
-echo "CHURN containers=$N attached_during=$MADE released=$REL max_attaches=$MAX end_attaches=$END uprobe_fds=$FDS long_running_attaches=$LONG_ATTACHES"
+echo "CHURN containers=$N gone_during_attach=$KILLED/$N_GONE attached_during=$MADE released=$REL max_attaches=$MAX end_attaches=$END uprobe_fds=$FDS long_running_attaches=$LONG_ATTACHES"
 status=0
 ((MAX <= BASE + MAX_EXTRA)) || { echo "FAIL: $MAX attaches at once (baseline $BASE, max extra $MAX_EXTRA)"; status=1; }
 ((END == BASE)) || { echo "FAIL: $END attaches after the churn, baseline $BASE"; status=1; }

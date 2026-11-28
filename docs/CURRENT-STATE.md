@@ -380,8 +380,14 @@ production-hardened compliance platform.
     two scans in a row, the filesystem its file lives on is mounted in no
     live mount namespace (its container ended) or the file was unlinked,
     and no process maps it in any executable mapping, deleted ones
-    included; or at once when its file was rewritten in place (ADR-014
-    gives the exact rule). Host files on disk stay attached for the
+    included; or at once when the code at a probe offset was rewritten
+    (ADR-014 gives the exact rule). The mount is read from the attached
+    file itself before the attach, so a process that exits during its
+    attach (a one-shot client) is released with its container too. An
+    ended container's attach stays until the container is removed, not
+    when it stops, while some namespace still mounts its filesystem: an
+    observer with the host root bind-mounted `rprivate` (`-v /:/host`),
+    or the btrfs and vfs storage drivers. Host files on disk stay attached for the
     agent's life, as before, whichever process they were attached for (a
     `libssl` only cron jobs or a sandboxed service load included); a
     container's while it runs; a replaced library while old processes
@@ -399,10 +405,13 @@ production-hardened compliance platform.
     released. Detach on a real kernel (no emission after, descriptors
     closed, a re-attach emits once) is the lab test
     `tls_release_detaches`, and release under real container churn
-    `tests/oracle/run_tls_churn.sh` (40 `docker run --rm` containers of a
-    Go TLS image beside a long-running one: on 6.8, every churn attach
-    released, at most two above the baseline at once, uprobe descriptors
-    back to the baseline, the long-running container attached once); both
+    `tests/oracle/run_tls_churn.sh` (`docker run --rm` containers of a Go
+    TLS image beside a long-running one, killed after a scan, and
+    containers whose process is killed as soon as its attach begins: on
+    6.8, 10 and 20 of them, all 30 churn attaches released, at most two
+    above the baseline at once, uprobe descriptors back to the baseline,
+    the long-running container attached once; the previous build kept 7
+    of the 20 whose process was gone, with 357 extra descriptors); both
     run on 6.8 so far.
   - TLS exchanges carry their socket addresses and join the service graph:
     validated via the `sock_send/recv_length` tracepoints (kernel 6.3+) and
