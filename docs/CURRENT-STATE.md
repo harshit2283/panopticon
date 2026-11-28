@@ -185,6 +185,11 @@ production-hardened compliance platform.
   a pod with no such directory, or with several, is not captured, logged
   as an error once per pod and reason and counted, on every
   re-resolution, in `panopticon_pod_filter_unresolved_total{reason}`.
+  When the Kubernetes API has not answered for twice the re-list interval
+  (at least 60 s), pod names are dropped but `pod_filter` keeps the pods it
+  last selected (new pods wait for the API), shown in `/readyz` and
+  `panopticon_k8s_metadata_stale` (unit-tested against a fake API server,
+  not yet on a cluster).
   Static pods are not supported (kubelet names their cgroup by the
   manifest's hash). Replay (`--replay-bench`) refuses every
   scope setting. The `client_pid` / `server_pid` export fields, filled
@@ -660,7 +665,8 @@ production-hardened compliance platform.
 - IPv6 capture
 - Kubernetes identity validated on a real cluster (and for IPv6 pods)
 - Broad TLS library support beyond the current OpenSSL and partial Go paths
-- Full runtime hot-reload for all tunable settings
+- Full runtime hot-reload for all tunable settings (a SIGHUP reload that
+  changes a setting it does not apply is rejected, naming it)
 - Complete connection-state cleanup on process exit
 - Tamper-evident audit logging
 - Production-grade Kubernetes hardening and policy guidance

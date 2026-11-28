@@ -36,6 +36,10 @@ pub struct AgentMetrics {
     pub kernel_drops: Counter<u64>,
     pub drops_export_full: Counter<u64>,
     pub worker_panics: Counter<u64>,
+    pub worker_restarts: Counter<u64>,
+    pub reader_restarts: Counter<u64>,
+    /// 1 while Kubernetes metadata is stale (the API has not answered).
+    pub k8s_metadata_stale: Gauge<u64, AtomicU64>,
     pub tcp_segments_ignored: Counter<u64>,
     pub tcp_reorder_held: Counter<u64>,
     pub tcp_reorder_gaps: Counter<u64>,
@@ -131,6 +135,29 @@ impl AgentMetrics {
             "Parser or PII steps that panicked on captured data and were skipped; \
              the worker keeps running. Any increase is a bug worth reporting",
             worker_panics.clone(),
+        );
+
+        let worker_restarts = Counter::<u64>::default();
+        registry.register(
+            "panopticon_worker_restarts",
+            "Workers that panicked outside a guarded step and restarted with empty \
+             connection state (the rest of that batch counted in drops_parser_error). \
+             Any increase is a bug worth reporting",
+            worker_restarts.clone(),
+        );
+        let reader_restarts = Counter::<u64>::default();
+        registry.register(
+            "panopticon_reader_restarts",
+            "Ring buffer drain threads that panicked and were restarted. Any increase \
+             is a bug worth reporting",
+            reader_restarts.clone(),
+        );
+        let k8s_metadata_stale: Gauge<u64, AtomicU64> = Gauge::default();
+        registry.register(
+            "panopticon_k8s_metadata_stale",
+            "1 while the Kubernetes API has not answered for the staleness bound: \
+             pod names are dropped (DNS/IP names) and pod_filter keeps the pods last seen",
+            k8s_metadata_stale.clone(),
         );
 
         let tcp_segments_ignored = Counter::<u64>::default();
@@ -288,6 +315,9 @@ impl AgentMetrics {
             kernel_drops,
             drops_export_full,
             worker_panics,
+            worker_restarts,
+            reader_restarts,
+            k8s_metadata_stale,
             tcp_segments_ignored,
             tcp_reorder_held,
             tcp_reorder_gaps,
@@ -395,6 +425,16 @@ impl AgentMetrics {
             stats.worker_panics.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        self.worker_restarts.inner().store(
+            stats.worker_restarts.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.reader_restarts.inner().store(
+            stats.reader_restarts.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.k8s_metadata_stale
+            .set(u64::from(stats.k8s_metadata_stale.load(Ordering::Relaxed)));
         self.tcp_segments_ignored.inner().store(
             stats.tcp_segments_ignored.load(Ordering::Relaxed),
             Ordering::Relaxed,

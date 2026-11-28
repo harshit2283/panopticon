@@ -157,6 +157,19 @@ pub struct EventStats {
     /// raised cap.
     pub conn_cap_packets: AtomicU64,
     pub conn_cap_cut: AtomicU64,
+    /// Workers restarted after a panic outside every `guarded` step: the
+    /// rest of that batch was dropped and the worker's connection state
+    /// started over (its connections continue as joined late).
+    pub worker_restarts: AtomicU64,
+    /// Ring drain threads restarted after a panic.
+    pub reader_restarts: AtomicU64,
+    /// Events the kernel could not write to the PerfEventArray (its
+    /// `lost` count; the pre-5.8 path). The tick adds it to `kernel_drops`.
+    pub perf_lost: AtomicU64,
+    /// Kubernetes metadata is stale (the API has not answered for the
+    /// staleness bound): pod names dropped, `pod_filter` frozen at the
+    /// pods last seen. Refreshed by the tick.
+    pub k8s_metadata_stale: AtomicBool,
 }
 
 impl EventStats {
@@ -190,6 +203,10 @@ impl EventStats {
             conn_cap_truncated_before_raise: AtomicU64::new(0),
             conn_cap_packets: AtomicU64::new(0),
             conn_cap_cut: AtomicU64::new(0),
+            worker_restarts: AtomicU64::new(0),
+            reader_restarts: AtomicU64::new(0),
+            perf_lost: AtomicU64::new(0),
+            k8s_metadata_stale: AtomicBool::new(false),
         }
     }
 }
@@ -232,6 +249,10 @@ fn below_floor(event: &DataEvent, floor: u32) -> bool {
 pub struct RateLimiter {
     tokens: AtomicU64,
     max_tokens: u64,
+    /// Refill ticks so far: tick `t` adds the `t`-th tenth of the rate,
+    /// rounded so that ten ticks add exactly `max_tokens` (a rate under 10
+    /// would otherwise add `max / 10 = 0` every tick and never refill).
+    ticks: AtomicU64,
 }
 
 impl RateLimiter {
@@ -241,6 +262,7 @@ impl RateLimiter {
         Self {
             tokens: AtomicU64::new(max_events_per_sec),
             max_tokens: max_events_per_sec,
+            ticks: AtomicU64::new(0),
         }
     }
 
@@ -273,7 +295,10 @@ impl RateLimiter {
     /// for smoother rate limiting instead of bursty once-per-second refill.
     pub fn refill(&self) {
         if self.max_tokens > 0 {
-            let refill_amount = self.max_tokens / 10; // 10 ticks per second
+            // 10 ticks per second; this tick's share of the rate.
+            let t = self.ticks.fetch_add(1, Ordering::Relaxed) % 10;
+            let share = |t: u64| (self.max_tokens as u128 * t as u128 / 10) as u64;
+            let refill_amount = share(t + 1) - share(t);
             loop {
                 let current = self.tokens.load(Ordering::Relaxed);
                 let new_val = current.saturating_add(refill_amount).min(self.max_tokens);
@@ -467,7 +492,11 @@ async fn consume_ringbufs(
         std::thread::Builder::new()
             .name(format!("ring-drain-{shard}"))
             .spawn(move || {
-                let result = drain_thread(ring, (shard, shards), &reader, &stop);
+                let mut ring = ring;
+                let result =
+                    supervise_reader(shard, &reader.stats, &stop, READER_RESTART_BACKOFF, || {
+                        drain_thread(&mut ring, (shard, shards), &reader, &stop)
+                    });
                 let _ = exit_tx.send(result);
             })
             .context("Failed to spawn a ring buffer drain thread")?;
@@ -476,6 +505,49 @@ async fn consume_ringbufs(
     match exit_rx.recv().await {
         Some(Err(e)) => Err(e),
         _ => Err(anyhow::anyhow!("RingBuf drain thread exited")),
+    }
+}
+
+/// First wait before a panicked drain thread runs its loop again; doubled
+/// per consecutive panic, up to [`READER_RESTART_BACKOFF_MAX`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const READER_RESTART_BACKOFF: Duration = Duration::from_millis(100);
+const READER_RESTART_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// Run a drain thread's loop `body` (it owns no state a panic could leave
+/// half-updated: the ring stays with the caller) until it returns. A panic
+/// in it is counted in `reader_restarts`, logged, and the loop runs again
+/// after a backoff: unsupervised, the shard would stop being read, its
+/// ring would fill and every record of its sockets would become a kernel
+/// drop for the rest of the agent's life, while the other shards kept the
+/// agent looking healthy.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn supervise_reader(
+    shard: usize,
+    stats: &EventStats,
+    stop: &AtomicBool,
+    first_backoff: Duration,
+    mut body: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut backoff = first_backoff;
+    loop {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut body)) {
+            Ok(result) => return result,
+            Err(_) => {
+                stats.reader_restarts.fetch_add(1, Ordering::Relaxed);
+                // The panic hook already printed where.
+                tracing::error!(
+                    shard,
+                    retry_in_ms = backoff.as_millis() as u64,
+                    "ring buffer drain thread panicked; restarting it"
+                );
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(READER_RESTART_BACKOFF_MAX);
+            }
+        }
     }
 }
 
@@ -491,7 +563,7 @@ async fn consume_ringbufs(
 /// agent isn't woken 500 times a second.
 #[cfg(target_os = "linux")]
 fn drain_thread(
-    mut ring: RingBuf<aya::maps::MapData>,
+    ring: &mut RingBuf<aya::maps::MapData>,
     (shard, shards): (usize, usize),
     reader: &ReaderCtx,
     stop: &AtomicBool,
@@ -531,7 +603,7 @@ fn drain_thread(
             }
             return Err(err).context("epoll_wait on ring buffer");
         }
-        let drained = drain_ringbuf(&mut ring, &mut scratch, reader, shard, shards);
+        let drained = drain_ringbuf(ring, &mut scratch, reader, shard, shards);
         // Woken by the kernel: traffic is flowing, keep the tight bound.
         interval = if woken > 0 {
             RINGBUF_DRAIN_INTERVAL
@@ -650,7 +722,12 @@ impl<'a> Admission<'a> {
             self.stale += 1;
             return;
         }
-        if !rate_limiter.try_acquire() {
+        // Lifecycle records (a socket's close, `SSL_new`) carry no payload
+        // and reach no sink; they only end a key's state. Never rate
+        // limited: a dropped `TlsNew` would let the next object at that
+        // address carry on the previous one's parser state.
+        let lifecycle = matches!(event.event_type, EventType::SockClose | EventType::TlsNew);
+        if !lifecycle && !rate_limiter.try_acquire() {
             self.stats.events_dropped.fetch_add(1, Ordering::Relaxed);
             self.stats.drops_rate_limit.fetch_add(1, Ordering::Relaxed);
             return;
@@ -849,11 +926,22 @@ async fn consume_perf_array(
             .open(cpu, Some(256))
             .with_context(|| format!("Failed to open perf buffer for CPU {}", cpu))?;
         let tx = event_tx.clone();
-        reader_handles.push(tokio::spawn(
-            async move { perf_reader_task(cpu, buf, tx).await },
-        ));
+        let stats = Arc::clone(&reader.stats);
+        reader_handles.push(tokio::spawn(async move {
+            perf_reader_task(cpu, buf, tx, &stats).await
+        }));
     }
     drop(event_tx);
+    /// The per-CPU readers end with this future (shutdown drops it).
+    struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            for h in &self.0 {
+                h.abort();
+            }
+        }
+    }
+    let _readers = AbortOnDrop(reader_handles.iter().map(|h| h.abort_handle()).collect());
 
     info!(
         cpus = reader_handles.len(),
@@ -886,6 +974,7 @@ async fn perf_reader_task(
     cpu: u32,
     buf: PerfEventArrayBuffer<aya::maps::MapData>,
     event_tx: mpsc::Sender<DataEvent>,
+    stats: &EventStats,
 ) -> Result<()> {
     let mut async_fd: AsyncFd<PerfEventArrayBuffer<aya::maps::MapData>> = AsyncFd::new(buf)?;
     let event_size = std::mem::size_of::<DataEvent>();
@@ -901,27 +990,52 @@ async fn perf_reader_task(
             .read_events(&mut buffers)
             .with_context(|| format!("Failed to read perf events for CPU {}", cpu))?;
 
-        if events.lost > 0 {
-            warn!(cpu, lost = events.lost, "PerfEventArray lost events");
-        }
-
-        for data in buffers.iter().take(events.read) {
-            let Some(event) = parse_data_event_bytes(data) else {
-                continue;
-            };
-            if event_tx.try_send(event).is_err() {
-                dropped_on_backpressure += 1;
-                if dropped_on_backpressure.is_power_of_two() {
-                    warn!(
-                        cpu,
-                        dropped_on_backpressure,
-                        "PerfEventArray relay channel full, dropping events"
-                    );
-                }
-            }
-        }
+        relay_perf_events(
+            cpu,
+            buffers.iter().take(events.read).map(|b| b.as_ref()),
+            events.lost as u64,
+            &event_tx,
+            stats,
+            &mut dropped_on_backpressure,
+        );
 
         guard.clear_ready();
+    }
+}
+
+/// Hand one PerfEventArray read to the relay channel, counting what is lost:
+/// the kernel's `lost` records (it could not write them) in `perf_lost`
+/// (added to `kernel_drops`), and records the full relay channel refuses
+/// as `drops_channel_full`, like a full worker channel.
+#[cfg(target_os = "linux")]
+fn relay_perf_events<'a>(
+    cpu: u32,
+    records: impl Iterator<Item = &'a [u8]>,
+    lost: u64,
+    event_tx: &mpsc::Sender<DataEvent>,
+    stats: &EventStats,
+    dropped_on_backpressure: &mut u64,
+) {
+    if lost > 0 {
+        stats.perf_lost.fetch_add(lost, Ordering::Relaxed);
+        warn!(cpu, lost, "PerfEventArray lost events");
+    }
+    for data in records {
+        let Some(event) = parse_data_event_bytes(data) else {
+            continue;
+        };
+        if event_tx.try_send(event).is_err() {
+            stats.events_dropped.fetch_add(1, Ordering::Relaxed);
+            stats.drops_channel_full.fetch_add(1, Ordering::Relaxed);
+            *dropped_on_backpressure += 1;
+            if dropped_on_backpressure.is_power_of_two() {
+                warn!(
+                    cpu,
+                    dropped_on_backpressure = *dropped_on_backpressure,
+                    "PerfEventArray relay channel full, dropping events"
+                );
+            }
+        }
     }
 }
 
@@ -955,19 +1069,36 @@ impl Drop for TrackedConnections {
     }
 }
 
+/// What a worker keeps between batches: its connection table and reorder
+/// window. Replaced whole when a step outside `guarded` panics.
+struct WorkerState {
+    manager: TrackedConnections,
+    reorder: crate::reorder::ReorderWindow,
+    last_sweep: Instant,
+}
+
+impl WorkerState {
+    fn new(ctx: &WorkerTaskContext) -> Self {
+        Self {
+            manager: TrackedConnections {
+                manager: ConnectionFsmManager::with_topics(
+                    ctx.max_connections_tracked,
+                    ctx.kafka_topics.clone(),
+                ),
+                stats: Arc::clone(&ctx.stats),
+            },
+            reorder: crate::reorder::ReorderWindow::default(),
+            last_sweep: Instant::now(),
+        }
+    }
+}
+
 pub(crate) async fn worker_task(
     worker_id: usize,
     mut rx: mpsc::Receiver<EventBatch>,
     ctx: WorkerTaskContext,
 ) {
-    let manager = TrackedConnections {
-        manager: ConnectionFsmManager::with_topics(
-            ctx.max_connections_tracked,
-            ctx.kafka_topics.clone(),
-        ),
-        stats: Arc::clone(&ctx.stats),
-    };
-    let mut last_sweep = Instant::now();
+    let mut state = WorkerState::new(&ctx);
     // Never longer than the idle timeout itself (5 s at most), and on a
     // timer, not only when a batch arrives: a connection whose close never
     // came (lost in a full ring, raced by its first packet, or withheld
@@ -985,9 +1116,8 @@ pub(crate) async fn worker_task(
     // copied in; past payload_len it keeps earlier bytes, never read.
     // SAFETY: all-zero is a valid DataEvent (every enum has a 0 variant).
     let mut scratch: Box<DataEvent> = Box::new(unsafe { std::mem::zeroed() });
-    let mut reorder = crate::reorder::ReorderWindow::default();
     loop {
-        let deadline = reorder.deadline();
+        let deadline = state.reorder.deadline();
         let batch = tokio::select! {
             b = rx.recv() => match b {
                 Some(b) => b,
@@ -1000,99 +1130,185 @@ pub(crate) async fn worker_task(
                 tokio::time::Instant::from_std(deadline.unwrap_or_else(Instant::now))
             ), if deadline.is_some() => EventBatch::default(),
         };
-        for record in batch.records() {
-            if !read_data_event_into(record, &mut scratch) {
-                continue;
-            }
-            let cookie = connection_key(&scratch);
-            // A close record (sockops STATE_CB, the header only) is sent for
-            // a socket the kernel emitted a packet record for and that is in
-            // scope when it closes, stamped with that generation (admitted
-            // like any record): it frees the connection's state and reaches
-            // no sink. Counted processed (it is consumed here).
-            //
-            // A TlsNew record (SSL_new returned the object, every mode):
-            // any earlier object at that address was destroyed, so the key's
-            // connection ends and the next one starts with no state. Kept in
-            // the raw dump, so a replay ends the same connections.
-            match scratch.event_type {
-                EventType::SockClose => {}
-                EventType::TlsNew => {
-                    if let Some(raw) = ctx.raw_capture.as_ref()
-                        && ctx.privacy.get() == PrivacyMode::Full
-                    {
-                        raw.record(&scratch);
-                    }
-                    ctx.stats.events_processed.fetch_add(1, Ordering::Relaxed);
-                    end_connection(&ctx, &manager, cookie);
-                    continue;
-                }
-                // The kernel made every scope decision (DESIGN §8): nothing
-                // is filtered, held or cut here.
-                _ => {
-                    arrive_event(worker_id, &ctx, &scratch, cookie);
-                    reorder.offer(
-                        &manager,
-                        cookie,
-                        &scratch,
-                        Instant::now(),
-                        &ctx.stats,
-                        &mut |e: &DataEvent| process_event(worker_id, &ctx, &manager, e, cookie),
-                    );
-                    continue;
-                }
-            }
-            ctx.stats.events_processed.fetch_add(1, Ordering::Relaxed);
-            // What the connection still holds goes first, holes and all.
-            reorder.flush(&manager, cookie, &ctx.stats, &mut |e: &DataEvent| {
-                process_event(worker_id, &ctx, &manager, e, cookie)
-            });
-            end_connection(&ctx, &manager, cookie);
-        }
-        if !reorder.is_empty() {
-            reorder.expire(
-                &manager,
-                Instant::now(),
-                &ctx.stats,
-                &mut |c: u64, e: &DataEvent| process_event(worker_id, &ctx, &manager, e, c),
+        // The parser and PII steps are `guarded` one by one; this catches
+        // a panic anywhere else (reorder window, connection table, capture
+        // cap). An unwound task would never run again: its channel would
+        // close and every event routed to it would be counted as
+        // `drops_channel_full`, which reads as overload. The state the
+        // panic left half-updated is dropped; the worker goes on with a
+        // fresh one, its connections continuing as joined late (closed-set
+        // values only until they resynchronise).
+        let mut done = 0usize;
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_batch(
+                worker_id,
+                &ctx,
+                &mut state,
+                &batch,
+                &mut scratch,
+                sweep_interval,
+                &mut done,
+            )
+        }));
+        if run.is_err() {
+            restart_worker_state(
+                worker_id,
+                &ctx,
+                &mut state,
+                batch.len().saturating_sub(done),
             );
-        }
-
-        // Periodic idle connection sweep
-        if last_sweep.elapsed() >= sweep_interval {
-            let evicted = manager.evict_idle(ctx.idle_timeout);
-            // Raised connections this worker evicted (idle, or at capacity
-            // since the last sweep) give their kernel entries back.
-            if let Some(c) = &ctx.conn_cap {
-                c.sweep(
-                    worker_id,
-                    |cookie| manager.contains(cookie),
-                    ctx.idle_timeout,
-                );
-            }
-            if evicted > 0 {
-                ctx.stats
-                    .active_connections
-                    .fetch_sub(evicted as u64, Ordering::Relaxed);
-                ctx.stats
-                    .evictions_idle
-                    .fetch_add(evicted as u64, Ordering::Relaxed);
-                debug!(worker_id, evicted, "Evicted idle connections");
-            }
-            last_sweep = Instant::now();
         }
     }
 
-    reorder.flush_all(&manager, &ctx.stats, &mut |c: u64, e: &DataEvent| {
-        process_event(worker_id, &ctx, &manager, e, c)
-    });
+    let flushed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let WorkerState {
+            manager, reorder, ..
+        } = &mut state;
+        let manager = &*manager;
+        reorder.flush_all(manager, &ctx.stats, &mut |c: u64, e: &DataEvent| {
+            process_event(worker_id, &ctx, manager, e, c)
+        });
+    }));
+    if flushed.is_err() {
+        restart_worker_state(worker_id, &ctx, &mut state, 0);
+    }
     debug!(worker_id, "Worker shutting down");
+}
+
+/// After a panic outside `guarded`: count it, count the batch's records
+/// not yet taken as dropped, and start over with fresh state.
+fn restart_worker_state(
+    worker_id: usize,
+    ctx: &WorkerTaskContext,
+    state: &mut WorkerState,
+    lost: usize,
+) {
+    ctx.stats.worker_panics.fetch_add(1, Ordering::Relaxed);
+    ctx.stats.worker_restarts.fetch_add(1, Ordering::Relaxed);
+    if lost > 0 {
+        ctx.stats
+            .events_dropped
+            .fetch_add(lost as u64, Ordering::Relaxed);
+        ctx.stats
+            .drops_parser_error
+            .fetch_add(lost as u64, Ordering::Relaxed);
+    }
+    // The panic hook already printed where; the payload may quote data.
+    tracing::error!(
+        worker = worker_id,
+        dropped = lost,
+        "worker panicked outside a guarded step; it restarts with empty \
+         connection state (its connections continue as joined late)"
+    );
+    *state = WorkerState::new(ctx);
+}
+
+/// One batch, then the timed work (reorder expiry, idle sweep). `done`
+/// counts the records taken so far (what a panic leaves is dropped).
+fn run_batch(
+    worker_id: usize,
+    ctx: &WorkerTaskContext,
+    state: &mut WorkerState,
+    batch: &EventBatch,
+    scratch: &mut DataEvent,
+    sweep_interval: Duration,
+    done: &mut usize,
+) {
+    let WorkerState {
+        manager,
+        reorder,
+        last_sweep,
+    } = state;
+    let manager = &*manager;
+    for record in batch.records() {
+        *done += 1;
+        if !read_data_event_into(record, scratch) {
+            continue;
+        }
+        let cookie = connection_key(scratch);
+        // A close record (sockops STATE_CB, the header only) is sent for
+        // a socket the kernel emitted a packet record for and that is in
+        // scope when it closes, stamped with that generation (admitted
+        // like any record): it frees the connection's state and reaches
+        // no sink. Counted processed (it is consumed here).
+        //
+        // A TlsNew record (SSL_new returned the object, every mode):
+        // any earlier object at that address was destroyed, so the key's
+        // connection ends and the next one starts with no state. Kept in
+        // the raw dump, so a replay ends the same connections.
+        match scratch.event_type {
+            EventType::SockClose => {}
+            EventType::TlsNew => {
+                if let Some(raw) = ctx.raw_capture.as_ref()
+                    && ctx.privacy.get() == PrivacyMode::Full
+                {
+                    raw.record(scratch);
+                }
+                ctx.stats.events_processed.fetch_add(1, Ordering::Relaxed);
+                end_connection(ctx, manager, cookie);
+                continue;
+            }
+            // The kernel made every scope decision (DESIGN §8): nothing
+            // is filtered, held or cut here.
+            _ => {
+                arrive_event(worker_id, ctx, scratch, cookie);
+                reorder.offer(
+                    manager,
+                    cookie,
+                    scratch,
+                    Instant::now(),
+                    &ctx.stats,
+                    &mut |e: &DataEvent| process_event(worker_id, ctx, manager, e, cookie),
+                );
+                continue;
+            }
+        }
+        ctx.stats.events_processed.fetch_add(1, Ordering::Relaxed);
+        // What the connection still holds goes first, holes and all.
+        reorder.flush(manager, cookie, &ctx.stats, &mut |e: &DataEvent| {
+            process_event(worker_id, ctx, manager, e, cookie)
+        });
+        end_connection(ctx, manager, cookie);
+    }
+    if !reorder.is_empty() {
+        reorder.expire(
+            manager,
+            Instant::now(),
+            &ctx.stats,
+            &mut |c: u64, e: &DataEvent| process_event(worker_id, ctx, manager, e, c),
+        );
+    }
+
+    // Periodic idle connection sweep
+    if last_sweep.elapsed() >= sweep_interval {
+        let evicted = manager.evict_idle(ctx.idle_timeout);
+        // Raised connections this worker evicted (idle, or at capacity
+        // since the last sweep) give their kernel entries back.
+        if let Some(c) = &ctx.conn_cap {
+            c.sweep(
+                worker_id,
+                |cookie| manager.contains(cookie),
+                ctx.idle_timeout,
+            );
+        }
+        if evicted > 0 {
+            ctx.stats
+                .active_connections
+                .fetch_sub(evicted as u64, Ordering::Relaxed);
+            ctx.stats
+                .evictions_idle
+                .fetch_add(evicted as u64, Ordering::Relaxed);
+            debug!(worker_id, evicted, "Evicted idle connections");
+        }
+        *last_sweep = Instant::now();
+    }
 }
 
 /// Raw dump, count and log of one admitted event, as it arrives (before
 /// the reorder window, `reorder.rs`).
 fn arrive_event(worker_id: usize, ctx: &WorkerTaskContext, event: &DataEvent, cookie: u64) {
     crate::test_hooks::pause(crate::test_hooks::WORKER_BEFORE_SINK, &ctx.io_gate);
+    crate::test_hooks::panic_point(crate::test_hooks::WORKER_UNGUARDED, &ctx.io_gate);
     // Read per event (an atomic load): a reload may have tightened it.
     let privacy = ctx.privacy.get();
     let log_events = ctx.log_events && privacy != PrivacyMode::MetricsOnly;
@@ -1239,9 +1455,10 @@ fn end_connection(ctx: &WorkerTaskContext, manager: &ConnectionFsmManager, cooki
 }
 
 /// Run one parser / PII step so that a panic in it (a bug reachable from
-/// captured bytes) costs that step, not the worker: an unwound tokio task
-/// never restarts, and every event routed to it afterwards would be lost as
-/// `drops_channel_full`. Counted in `worker_panics`; None when it panicked.
+/// captured bytes) costs that step, not the worker's other connections.
+/// Counted in `worker_panics`; None when it panicked. A panic anywhere else
+/// in the worker (reorder window, connection table, capture cap) is caught
+/// per batch by `worker_task`, which restarts with fresh state.
 /// The release profile unwinds (no `panic = "abort"`), so this applies there.
 fn guarded<T>(stats: &EventStats, worker_id: usize, f: impl FnOnce() -> T) -> Option<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
@@ -3809,5 +4026,203 @@ mod tests {
             1000,
         );
         assert!(result.is_none());
+    }
+
+    /// L1: a rate under 10 events/s refilled `max / 10 = 0` tokens per
+    /// tick, so after the first `max` events every event was dropped
+    /// forever. Over one second's ten ticks the full rate comes back.
+    #[test]
+    fn test_rate_limiter_refills_rates_under_ten() {
+        for max in [1u64, 5, 9, 15] {
+            let rl = RateLimiter::new(max);
+            for _ in 0..max {
+                assert!(rl.try_acquire());
+            }
+            assert!(!rl.try_acquire());
+            let mut allowed = 0;
+            for _ in 0..10 {
+                rl.refill();
+                while rl.try_acquire() {
+                    allowed += 1;
+                }
+            }
+            assert_eq!(allowed, max, "max_events_per_sec = {max}");
+        }
+    }
+
+    /// L2: with a hole held, a record that fills the connection's window
+    /// releases what is held (its hole counted), then goes on itself; when
+    /// that record has a hole of its own (here the other side's), it is a
+    /// gap for the parser too and is counted.
+    #[test]
+    fn reorder_window_full_counts_the_arriving_records_hole() {
+        use crate::reorder::{HOLD_BYTES_PER_CONN, ReorderWindow};
+        let m = ConnectionFsmManager::new(16);
+        let stats = EventStats::new();
+        let mut w = ReorderWindow::default();
+        let mut n = 0;
+        let mut sink = |e: &DataEvent| {
+            n += 1;
+            feed_event(&m, e, connection_key(e), &stats, 0, false, None);
+        };
+        let t0 = Instant::now();
+        let get = at_off(redis_pkt(true, 1000, 5000, 0, GET), 0);
+        let glen = GET.len() as u32;
+        w.offer(&m, connection_key(&get), &get, t0, &stats, &mut sink);
+        let reply = at_off(redis_pkt(false, 5000, 1000 + glen, 0, b"$1\r\nv\r\n"), 0);
+        w.offer(&m, connection_key(&reply), &reply, t0, &stats, &mut sink);
+        let mut ahead = at_off(redis_pkt(false, 5007 + 1024, 1000 + glen, 0, b"x"), 1031);
+        ahead.orig_len = (HOLD_BYTES_PER_CONN - 100) as u32;
+        w.offer(&m, connection_key(&ahead), &ahead, t0, &stats, &mut sink);
+        assert!(!w.is_empty());
+        // The client's next request, 500 bytes past its next byte.
+        let mut client = at_off(
+            redis_pkt(true, 1000 + glen + 500, 5008 + 1024, 0, GET),
+            (glen + 500) as u64,
+        );
+        client.orig_len = 200;
+        w.offer(&m, connection_key(&client), &client, t0, &stats, &mut sink);
+        assert!(w.is_empty());
+        assert_eq!(n, 4);
+        assert_eq!(stats.tcp_reorder_gaps.load(Ordering::Relaxed), 2);
+    }
+
+    /// L3: lifecycle records (a socket's close, `SSL_new`) reach no sink
+    /// and only end a key's state. Rate-limited away, a reused TLS key
+    /// would carry the previous object's parser state into the next one.
+    #[test]
+    fn rate_limit_never_drops_lifecycle_records() {
+        let (tx, mut rx) = mpsc::channel::<EventBatch>(4);
+        let handle = Arc::new(crate::pipeline::PipelineHandle {
+            gate: IoGate::new(),
+            senders: vec![tx],
+        });
+        let slot = arc_swap::ArcSwap::new(handle);
+        let floor = AdmissionFloor::default();
+        let stats = EventStats::new();
+        let rl = RateLimiter::new(1);
+        assert!(rl.try_acquire());
+        let mut born = ssl_event(Direction::Egress, b"");
+        born.event_type = EventType::TlsNew;
+        let mut closed = redis_pkt(true, 1000, 5000, 0, b"");
+        closed.event_type = EventType::SockClose;
+        let data = ssl_event(Direction::Egress, b"x");
+        let mut a = Admission::new(&slot, &floor, &stats, 0, 1);
+        for e in [&born, &closed, &data] {
+            a.offer(e, &rl);
+        }
+        a.finish();
+        let batch = rx.try_recv().expect("a batch");
+        assert_eq!(batch.records().count(), 2);
+        assert_eq!(stats.drops_rate_limit.load(Ordering::Relaxed), 1);
+    }
+
+    fn test_worker_ctx(stats: &Arc<EventStats>) -> WorkerTaskContext {
+        WorkerTaskContext {
+            stats: Arc::clone(stats),
+            idle_timeout: Duration::from_secs(30),
+            log_events: false,
+            max_connections_tracked: 16,
+            pii_engine: None,
+            json_export: None,
+            otlp_export: None,
+            audit_log: None,
+            graph_builder: None,
+            raw_capture: None,
+            max_body_bytes: 4096,
+            privacy: Arc::new(PrivacyGate::new(PrivacyMode::Redacted)),
+            io_gate: IoGate::new(),
+            kafka_topics: Default::default(),
+            conn_cap: None,
+        }
+    }
+
+    /// M3: a panic outside every `guarded` step used to end the worker
+    /// task for good: its channel closed, and every later event routed to
+    /// it was counted `drops_channel_full`, which reads as overload. The
+    /// worker restarts with fresh state, counted.
+    #[tokio::test]
+    async fn worker_survives_a_panic_outside_guarded_steps() {
+        let stats = Arc::new(EventStats::new());
+        let ctx = test_worker_ctx(&stats);
+        let gate = Arc::clone(&ctx.io_gate);
+        let (tx, rx) = mpsc::channel::<EventBatch>(4);
+        let worker = tokio::spawn(worker_task(0, rx, ctx));
+        crate::test_hooks::arm_panic(crate::test_hooks::WORKER_UNGUARDED, &gate);
+        let e = redis_pkt(true, 1000, 5000, 0, GET);
+        for _ in 0..2 {
+            let mut b = EventBatch::default();
+            b.push(&e);
+            b.push(&e);
+            // The worker may be gone: then the send fails (that was the bug).
+            let _ = tx.send(b).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while stats.events_processed.load(Ordering::Relaxed) < 2
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!worker.is_finished(), "the worker task ended");
+        // The panicking batch's other record is dropped with it; the next
+        // batch is processed.
+        assert_eq!(stats.events_processed.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.worker_restarts.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.drops_parser_error.load(Ordering::Relaxed), 1);
+        drop(tx);
+        worker.await.unwrap();
+    }
+
+    /// M3: a drain thread whose loop panics runs again (counted) instead
+    /// of leaving its shard unread; its own result still ends it.
+    #[test]
+    fn reader_restarts_after_a_panic() {
+        let stats = EventStats::new();
+        let stop = AtomicBool::new(false);
+        let mut runs = 0;
+        let r = supervise_reader(3, &stats, &stop, Duration::from_millis(1), || {
+            runs += 1;
+            if runs < 3 {
+                panic!("test: drain loop panic");
+            }
+            Ok(())
+        });
+        assert!(r.is_ok());
+        assert_eq!(runs, 3);
+        assert_eq!(stats.reader_restarts.load(Ordering::Relaxed), 2);
+        let err = supervise_reader(0, &stats, &stop, Duration::from_millis(1), || {
+            Err(anyhow::anyhow!("epoll failed"))
+        });
+        assert!(err.is_err());
+    }
+
+    /// L4: the PerfEventArray path counted neither the kernel's lost
+    /// records nor the relay channel's refusals (a local log counter only).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn perf_relay_counts_what_it_loses() {
+        let stats = EventStats::new();
+        let (tx, mut rx) = mpsc::channel::<DataEvent>(1);
+        let e = redis_pkt(true, 1000, 5000, 0, GET);
+        // SAFETY: DataEvent is plain old data; viewed as its bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&e as *const DataEvent).cast::<u8>(),
+                std::mem::size_of::<DataEvent>(),
+            )
+        };
+        let mut dropped = 0;
+        relay_perf_events(
+            0,
+            [bytes, bytes, bytes].into_iter(),
+            7,
+            &tx,
+            &stats,
+            &mut dropped,
+        );
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(stats.perf_lost.load(Ordering::Relaxed), 7);
+        assert_eq!(stats.drops_channel_full.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.events_dropped.load(Ordering::Relaxed), 2);
     }
 }

@@ -3,7 +3,8 @@
 //! Serves on `metrics_bind` address (e.g. "0.0.0.0:9090"):
 //! - `/healthz`  — liveness probe (always 200)
 //! - `/readyz`   — readiness probe (200 once probes are attached; 503 during
-//!   shutdown and after capture was stopped for good)
+//!   shutdown and after capture was stopped for good; the body notes
+//!   caught panics, restarts and stale Kubernetes metadata)
 //! - `/metrics`  — Prometheus text exposition format
 //! - `/debug/state` — JSON dump of internal state
 
@@ -65,7 +66,10 @@ async fn healthz() -> &'static str {
 /// observable via `panopticon_events_received_total` instead.
 ///
 /// Parser / PII panics are caught per step and the workers keep running, so
-/// they do not make the agent unready; the body reports how many there were.
+/// they do not make the agent unready; the body reports how many there were,
+/// and how many workers or ring readers restarted after a panic outside
+/// those steps. Stale Kubernetes metadata (the API has not answered) is
+/// reported in the body too: capture goes on with the pods last seen.
 ///
 /// After a fatal scope publication failure capture is stopped for good (the
 /// kernel disarmed, the pipeline revoked) and the agent reports not ready
@@ -73,10 +77,25 @@ async fn healthz() -> &'static str {
 /// recurs, and the stop must err toward not capturing.
 async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     let panics = state.stats.worker_panics.load(Ordering::Relaxed);
-    let note = if panics > 0 {
-        format!(" (worker panics caught: {panics})")
-    } else {
+    let restarts = state.stats.worker_restarts.load(Ordering::Relaxed)
+        + state.stats.reader_restarts.load(Ordering::Relaxed);
+    let mut notes = Vec::new();
+    if panics > 0 {
+        notes.push(format!("worker panics caught: {panics}"));
+    }
+    if restarts > 0 {
+        notes.push(format!("worker or reader restarts: {restarts}"));
+    }
+    if state.stats.k8s_metadata_stale.load(Ordering::Relaxed) {
+        notes.push(
+            "kubernetes metadata stale: pod names dropped, pod_filter keeps the pods last seen"
+                .to_string(),
+        );
+    }
+    let note = if notes.is_empty() {
         String::new()
+    } else {
+        format!(" ({})", notes.join("; "))
     };
     if state.stats.capture_stopped.load(Ordering::Relaxed) {
         (
@@ -128,6 +147,9 @@ async fn debug_state(State(state): State<AppState>) -> Json<serde_json::Value> {
         "active_connections": active,
         "worker_count": state.worker_count,
         "worker_panics": worker_panics,
+        "worker_restarts": state.stats.worker_restarts.load(Ordering::Relaxed),
+        "reader_restarts": state.stats.reader_restarts.load(Ordering::Relaxed),
+        "k8s_metadata_stale": state.stats.k8s_metadata_stale.load(Ordering::Relaxed),
         "drops": {
             "rate_limit": drops_rate,
             "channel_full": drops_channel,
@@ -227,6 +249,30 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         assert_eq!(&body[..], b"ready (worker panics caught: 3)");
+    }
+
+    /// M1 / M3: restarts and stale Kubernetes metadata are reported, the
+    /// agent stays ready (capture goes on).
+    #[tokio::test]
+    async fn test_readyz_reports_restarts_and_stale_metadata() {
+        let state = make_test_state();
+        state.ready.store(true, Ordering::Relaxed);
+        state.stats.reader_restarts.fetch_add(1, Ordering::Relaxed);
+        state
+            .stats
+            .k8s_metadata_stale
+            .store(true, Ordering::Relaxed);
+        let resp = make_app(state)
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            &body[..],
+            &b"ready (worker or reader restarts: 1; kubernetes metadata stale: pod names \
+               dropped, pod_filter keeps the pods last seen)"[..]
+        );
     }
 
     #[tokio::test]

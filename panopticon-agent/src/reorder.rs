@@ -112,8 +112,12 @@ impl ReorderWindow {
         }
         let bytes = self.conns.get(&cookie).map_or(0, |q| q.bytes);
         if bytes + event.orig_len as u64 > HOLD_BYTES_PER_CONN || self.records >= HOLD_RECORDS {
-            // Window full: what is held goes on with its hole, then this.
+            // Window full: what is held goes on with its hole, then this,
+            // a gap too if a hole is still open in front of it.
             self.flush(m, cookie, stats, process);
+            if hole(m, cookie, event).is_some() {
+                stats.tcp_reorder_gaps.fetch_add(1, Ordering::Relaxed);
+            }
             return process(event);
         }
         let q = self.conns.entry(cookie).or_default();
