@@ -24,6 +24,9 @@ use std::path::Path;
 use panopticon_common::DataEvent;
 use panopticon_common::parse_data_event_bytes;
 
+#[cfg(test)]
+mod synthetic;
+
 /// Magic bytes identifying a Panopticon capture file.
 const MAGIC: &[u8; 6] = b"PNCAP\x01";
 
