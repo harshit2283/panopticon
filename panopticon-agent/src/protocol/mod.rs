@@ -463,22 +463,22 @@ pub(crate) fn state_held() -> usize {
 /// The most one connection may hold now (review M-b): its own cap while
 /// the process budget is at most half spent; past half, an equal share
 /// of the second half among the connections holding state (`charged`
-/// counts this one), at least [`PARSER_STATE_FAIR_FLOOR`]. One process
-/// opening many connections cannot then take the rest of the budget
-/// from every other connection on the node: it spends at most what its
-/// connections' shares add up to.
+/// counts this one), with no floor, so the shares of the connections
+/// holding state at one time add up to that half. A share is taken when
+/// a connection grows: connections that grew while few held state keep
+/// more than a later share, so one process opening connections over
+/// time can still fill the budget, after which every connection keeps
+/// what it holds but cannot grow (the residual cross-tenant effect,
+/// `panopticon_parser_state_drops_total` in USER-GUIDE). What it slows
+/// is one burst of connections taking the second half at once.
 fn fair_cap(this_charged: bool) -> usize {
     let (held, limit) = budget_state();
     if held <= limit / 2 {
         return PARSER_STATE_PER_CONNECTION;
     }
     let active = charged() + usize::from(!this_charged);
-    ((limit / 2) / active.max(1)).clamp(PARSER_STATE_FAIR_FLOOR, PARSER_STATE_PER_CONNECTION)
+    ((limit / 2) / active.max(1)).min(PARSER_STATE_PER_CONNECTION)
 }
-
-/// What one connection may always grow to, however many share the
-/// budget's second half.
-pub const PARSER_STATE_FAIR_FLOOR: usize = 16 << 10;
 
 /// What one parser holds of the parser-state budget
 /// ([`PARSER_STATE_BUDGET`], [`PARSER_STATE_PER_CONNECTION`]): it holds
@@ -733,7 +733,9 @@ mod budget_tests {
         assert!(!b.hold(100 << 10), "and no more");
         let account = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut c = Held::new(&account);
-        assert!(c.grow(PARSER_STATE_FAIR_FLOOR), "the floor is always there");
+        // Three connections hold state: a third of the second half each.
+        assert!(c.grow(150 << 10), "its share");
+        assert!(!c.grow(30 << 10), "no floor past the share");
         drop((a, b, c));
         assert_eq!(state_held(), base);
         assert_eq!(charged(), charged0);

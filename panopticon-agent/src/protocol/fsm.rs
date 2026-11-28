@@ -346,7 +346,11 @@ impl TcpTracker {
         // window. A SYN before that (one carrying data, TCP Fast Open)
         // is the stream's start and goes through the window check; an
         // RST is judged as an RST below (Linux checks it first).
-        let late_syn = seg.syn && !seg.rst && self.fed[side];
+        // Nor a bare SYN (ACK clear) once the other side sent: no peer
+        // opens after the other side's data, and it would place this
+        // side's stream where a forger chose, for the connection's life.
+        let late_syn =
+            seg.syn && !seg.rst && (self.fed[side] || (seg.ack.is_none() && self.fed[1 - side]));
         let verdict = match expected {
             _ if !ack_ok || no_ack || late_syn => SegmentVerdict::Drop,
             None => SegmentVerdict::Accept { gap: 0, trim: 0 },
@@ -1319,6 +1323,29 @@ mod tests {
         };
         assert_eq!(admit_raw(&m, CLIENT, syn), SegmentVerdict::Drop);
         assert_eq!(admit_raw(&m, CLIENT, with_ack(1100, 10, 50_010)), ACCEPT);
+    }
+
+    /// Re-review: a bare SYN (ACK clear) from the side that has not sent
+    /// yet, once the other side has, is dropped: it would place that
+    /// side's stream where a forger chose. A SYN+ACK there still counts.
+    #[test]
+    fn tcp_bare_syn_from_the_silent_side_is_dropped() {
+        let m = tcp_manager();
+        let with_ack = |seq, len, ack| TcpSegment {
+            ack: Some(ack),
+            ..seg(seq, len)
+        };
+        assert_eq!(admit_raw(&m, CLIENT, with_ack(1000, 100, 50_000)), ACCEPT);
+        let bare = TcpSegment {
+            syn: true,
+            ..seg(49_999, 10)
+        };
+        assert_eq!(admit_raw(&m, SERVER, bare), SegmentVerdict::Drop);
+        let syn_ack = TcpSegment {
+            syn: true,
+            ..with_ack(49_999, 10, 1100)
+        };
+        assert_eq!(admit_raw(&m, SERVER, syn_ack), ACCEPT);
     }
 
     /// Audit M1: with the other side silent so far, a segment's ACK is

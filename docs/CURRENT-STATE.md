@@ -543,9 +543,11 @@ production-hardened compliance platform.
     the connection's life. Parser state between packets is bounded at
     4 MiB per connection and 256 MiB per agent for PostgreSQL, MySQL,
     Redis, HTTP/2 and AMQP, with counted drops; past half the agent
-    budget a connection grows only to an equal share of the rest, so
-    one process cannot take it all, though many connections of one
-    process still shrink every connection's share. HTTP/1.1 and Kafka
+    budget a connection grows only to an equal share of the rest among
+    the connections then holding state. That slows one process taking
+    the rest but does not prevent it: shares are taken as connections
+    grow, so one process opening connections over time can still fill
+    the budget, and then no connection on the node can grow (counted). HTTP/1.1 and Kafka
     keep their per-connection queue bounds only. Unit-tested; not yet
     measured under load. Redis scans a value fed in small segments once
     (linear); HTTP/1.1 parses a header block fed in small segments once

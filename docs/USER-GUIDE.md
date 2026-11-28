@@ -1483,7 +1483,9 @@ another endpoint's own Metadata named, and it cannot rename a topic
 another endpoint named for a Fetch to any other broker: the
 disagreement leaves the ID in hex (a forger can turn a name into hex,
 not into another name). It can name an ID on its own only where no
-other endpoint named it, so only an ID it knows: topic IDs are 128-bit
+other endpoint map still held names it (the maps age, so on an idle
+pipeline a flood can evict the genuine maps first), and only an ID it
+knows: topic IDs are 128-bit
 UUIDs, which any client authorised on the cluster reads from Metadata
 (v10+), and anyone who sees the cluster's traffic reads on the wire.
 
@@ -1667,7 +1669,7 @@ leave the node, use `metrics_only`.
 | `panopticon_drops_export_full_total` | Parsed exchanges the JSON writer could not keep up with (slow disk) |
 | `panopticon_drops_parser_error_total` | Streams a parser gave up on |
 | `panopticon_parser_oversized_messages_total` | Messages larger than a parser's 256 KiB stream buffer (a large row, value, statement or HTTP/2 frame), skipped by their length; the exchange is still exported, without what was skipped (§5.3) |
-| `panopticon_parser_state_drops_total` | Times a parser dropped state it would have kept because its connection's (4 MiB) or the agent's (256 MiB) parser-state budget was spent: a body not kept, a statement kept as its keyword, a queued command kept by name (§5.3); also a Kafka topic-ID map that evicted or refused an entry. Past half the 256 MiB budget a connection may grow only to an equal share of the second half (at least 16 KiB): one process's connections cannot take the whole budget, but many of them shrink every connection's share. Steady growth means many connections hold large unanswered state |
+| `panopticon_parser_state_drops_total` | Times a parser dropped state it would have kept because its connection's (4 MiB) or the agent's (256 MiB) parser-state budget was spent: a body not kept, a statement kept as its keyword, a queued command kept by name (§5.3); also a Kafka topic-ID map that evicted or refused an entry. Past half the 256 MiB budget a connection may grow only to an equal share of the second half among the connections then holding state (no floor). Shares are taken as connections grow, so one process opening connections over time can still fill the budget; every connection on the node then keeps what it holds but cannot grow, and each refusal counts here. Steady growth means many connections hold large unanswered state |
 | `panopticon_tcp_segments_ignored_total` | TCP segments not parsed: retransmissions of bytes already parsed (normal on lossy links), or segments and RSTs outside the connection's sequence window (forged, or stale). Only the next expected bytes of each direction reach the parsers, once |
 | `panopticon_tcp_reorder_held_total` | TCP records held briefly because their bytes arrived ahead of the next expected byte: the records of two packets of one socket, captured on two CPUs at once, can reach the agent interleaved. Held with the rest of that connection's records (at most 5 ms, 128 KiB per connection, 1,024 records per worker) until the missing bytes arrive |
 | `panopticon_tcp_reorder_gaps_total` | Records that went on with the hole before them still open (the hold's time or space bound was reached, or the hole was wider than 64 KiB): the missing bytes are taken as lost, a gap for the parser (§5.3) |
