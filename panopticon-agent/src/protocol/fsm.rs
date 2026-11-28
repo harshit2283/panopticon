@@ -232,8 +232,10 @@ pub type Endpoint = (u32, u16);
 /// segment still be taken as genuine: about the largest receive window Linux
 /// opens by default (`tcp_rmem`). A blind (off-path) forger has to land both
 /// numbers in range, like RFC 5961 asks of a receiver: about 1 in 2^17 per
-/// guess. A segment further ahead is still accepted once the receiver has
-/// acknowledged up to it.
+/// guess. Clearing the ACK flag does not skip the second check: a segment
+/// without ACK, SYN or RST is dropped, as Linux drops it. A segment
+/// further ahead is still accepted once the receiver has acknowledged up
+/// to it.
 const TCP_WINDOW: u32 = 8 << 20;
 
 /// The sequence-relevant fields of one captured TCP segment.
@@ -298,15 +300,23 @@ impl TcpTracker {
         // is: it may lag by data in flight, or lead by data the agent
         // missed. Further ahead only on a segment exactly at the next byte
         // (after a long loss), which a blind forger cannot hit.
-        let ack_ok = match (seg.ack, self.next[1 - side]) {
+        // With the other side silent so far, what this side acknowledged
+        // before is where that stream is.
+        let ack_ok = match (seg.ack, self.next[1 - side].or(self.acked[1 - side])) {
             (Some(ack), Some(other)) => {
                 let d = seq_diff(ack, other);
                 d.unsigned_abs() < TCP_WINDOW || (d > 0 && expected == Some(data_seq))
             }
             _ => true,
         };
+        // Past the handshake every segment carries ACK: Linux discards one
+        // that has neither ACK, SYN nor RST before reading its bytes or
+        // its FIN (`tcp_rcv_established`, `tcp_rcv_state_process`). Without
+        // this a blind forger who clears ACK skips the acknowledgment check
+        // and only has to land its sequence number in the window.
+        let no_ack = seg.ack.is_none() && !seg.syn && !seg.rst;
         let verdict = match expected {
-            _ if !ack_ok => SegmentVerdict::Drop,
+            _ if !ack_ok || no_ack => SegmentVerdict::Drop,
             None => SegmentVerdict::Accept { gap: 0, trim: 0 },
             // An RST is judged by its own sequence number, as the receiver
             // judges it: the raw `seq`, not moved past a SYN flag it carries
@@ -432,7 +442,8 @@ pub struct ConnectionFsmManager {
     /// Stream origins of connections whose first payload has not arrived.
     origins: DashMap<u64, Origin>,
     max_connections: usize,
-    /// The pipeline's Kafka topic ID map, given to every Kafka parser.
+    /// The pipeline's Kafka topic ID maps: each Kafka parser gets its
+    /// connection's broker endpoint's ([`super::kafka::KafkaTopics::for_broker`]).
     topics: super::kafka::KafkaTopics,
 }
 
@@ -528,7 +539,15 @@ impl ConnectionFsmManager {
             evicted = self.evict_oldest_batch();
         }
 
-        let fsm: Box<dyn ProtocolFsm> = Box::new(ProtocolFsmAdapter::new(protocol, &self.topics));
+        let origin = self.origins.remove(&conn_id).map(|(_, o)| o);
+        // The SYN+ACK's sender is the server, whatever the payload said.
+        let server = origin
+            .and_then(|o| o.server.map(|(ep, _)| ep))
+            .or(server);
+        let fsm: Box<dyn ProtocolFsm> = Box::new(ProtocolFsmAdapter::new(
+            protocol,
+            &self.topics.for_broker(server),
+        ));
         let mut entry = ConnectionEntry {
             fsm,
             last_seen: Instant::now(),
@@ -540,10 +559,8 @@ impl ConnectionFsmManager {
             tls: false,
             role: false,
         };
-        if let Some((_, origin)) = self.origins.remove(&conn_id) {
-            // The SYN+ACK's sender is the server, whatever the payload said.
-            if let Some((ep, _)) = origin.server {
-                entry.server = Some(ep);
+        if let Some(origin) = origin {
+            if origin.server.is_some() {
                 entry.role = true;
                 entry.fsm.direction_from_role();
             }
@@ -619,7 +636,10 @@ impl ConnectionFsmManager {
     /// replaced, so no replacement can drop either.
     fn replace_parser(&self, entry: &mut ConnectionEntry) {
         let protocol = entry.fsm.protocol();
-        entry.fsm = Box::new(ProtocolFsmAdapter::new(protocol, &self.topics));
+        entry.fsm = Box::new(ProtocolFsmAdapter::new(
+            protocol,
+            &self.topics.for_broker(entry.server),
+        ));
         if entry.tls {
             entry.fsm.tls_unproven_start();
         }
@@ -1002,7 +1022,22 @@ mod tests {
         m
     }
 
-    fn admit(m: &ConnectionFsmManager, src: Endpoint, s: TcpSegment) -> SegmentVerdict {
+    /// Admit `s` as the genuine peer sends it: a data segment without an
+    /// acknowledgment of its own carries ACK for what the other side sent
+    /// (or acknowledged) so far. [`admit_raw`] sends it as given.
+    fn admit(m: &ConnectionFsmManager, src: Endpoint, mut s: TcpSegment) -> SegmentVerdict {
+        if s.ack.is_none() && !s.syn && !s.rst {
+            let e = m.connections.get(&1).unwrap();
+            let other = match e.direction_of(src, Direction::Ingress) {
+                Direction::Egress => 1,
+                Direction::Ingress => 0,
+            };
+            s.ack = Some(e.tcp.next[other].or(e.tcp.acked[other]).unwrap_or(0));
+        }
+        admit_raw(m, src, s)
+    }
+
+    fn admit_raw(m: &ConnectionFsmManager, src: Endpoint, s: TcpSegment) -> SegmentVerdict {
         m.admit_segment(1, src, Direction::Ingress, s).unwrap()
     }
 
@@ -1011,7 +1046,12 @@ mod tests {
     #[test]
     fn tcp_retransmissions_are_dropped_and_overlaps_trimmed() {
         let m = tcp_manager();
-        assert_eq!(admit(&m, CLIENT, seg(1000, 100)), ACCEPT);
+        // The client acknowledges the server's first byte, 5,000,000.
+        let first = TcpSegment {
+            ack: Some(5_000_000),
+            ..seg(1000, 100)
+        };
+        assert_eq!(admit(&m, CLIENT, first), ACCEPT);
         assert_eq!(admit(&m, CLIENT, seg(1100, 100)), ACCEPT);
         // Exact and partial retransmissions of bytes already parsed.
         assert_eq!(admit(&m, CLIENT, seg(1000, 100)), SegmentVerdict::Drop);
@@ -1166,6 +1206,64 @@ mod tests {
             "lagging that far is never genuine"
         );
         assert_eq!(admit(&m, CLIENT, with_ack(1100, 10, 50_010)), ACCEPT);
+    }
+
+    /// Audit M1: once the handshake is done Linux discards a segment that
+    /// carries neither ACK, SYN nor RST (`tcp_rcv_established`,
+    /// `tcp_rcv_state_process`), so its bytes never reach the receiver. A
+    /// blind forger who clears ACK must not get away with guessing the
+    /// sequence number alone: data, a FIN or a bare segment at the next
+    /// byte or inside the window is dropped. A RST without ACK is still
+    /// judged by its sequence number, and a SYN (Fast Open data) needs no
+    /// ACK.
+    #[test]
+    fn tcp_segment_without_ack_is_dropped() {
+        let m = tcp_manager();
+        let with_ack = |seq, len, ack| TcpSegment {
+            ack: Some(ack),
+            ..seg(seq, len)
+        };
+        assert_eq!(admit(&m, CLIENT, with_ack(1000, 100, 50_000)), ACCEPT);
+        assert_eq!(admit(&m, SERVER, with_ack(50_000, 10, 1100)), ACCEPT);
+        let no_ack = |seq, len| seg(seq, len);
+        // In the window, ahead of the next byte (a gap the parser would
+        // account for), and at the next byte.
+        assert_eq!(
+            admit_raw(&m, CLIENT, no_ack(1100 + 4096, 100)),
+            SegmentVerdict::Drop
+        );
+        assert_eq!(admit_raw(&m, CLIENT, no_ack(1100, 100)), SegmentVerdict::Drop);
+        let fin = TcpSegment {
+            fin: true,
+            ..no_ack(1100, 0)
+        };
+        assert_eq!(admit_raw(&m, CLIENT, fin), SegmentVerdict::Drop);
+        // The stream is where it was: the genuine next segment fits.
+        assert_eq!(admit(&m, CLIENT, with_ack(1100, 10, 50_010)), ACCEPT);
+        assert_eq!(admit_raw(&m, CLIENT, rst(1110)), ACCEPT);
+    }
+
+    /// Audit M1: with the other side silent so far, a segment's ACK is
+    /// checked against what this side acknowledged before.
+    #[test]
+    fn tcp_ack_is_checked_against_earlier_acks_when_the_peer_is_silent() {
+        let m = tcp_manager();
+        let with_ack = |seq, len, ack| TcpSegment {
+            ack: Some(ack),
+            ..seg(seq, len)
+        };
+        assert_eq!(admit(&m, CLIENT, with_ack(1000, 100, 7_000_000)), ACCEPT);
+        // Ahead of the next byte, with an acknowledgment far ahead or far
+        // behind: a guess, not the client.
+        assert_eq!(
+            admit(&m, CLIENT, with_ack(1150, 10, 7_000_000 + 2 * TCP_WINDOW)),
+            SegmentVerdict::Drop
+        );
+        assert_eq!(
+            admit(&m, CLIENT, with_ack(1100, 10, 7_000_000 - 2 * TCP_WINDOW)),
+            SegmentVerdict::Drop
+        );
+        assert_eq!(admit(&m, CLIENT, with_ack(1100, 10, 7_000_000)), ACCEPT);
     }
 
     #[test]

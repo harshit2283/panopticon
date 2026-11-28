@@ -498,7 +498,10 @@ production-hardened compliance platform.
     nothing,
     and every leg prints the
     agent's loss counters and `raise_packet_cap` counters). Compressed Kafka record batches are
-    not decoded, and Kafka is recognised on port 9092 only.
+    not decoded, and Kafka is recognised on port 9092 only. Topic IDs
+    are named per broker endpoint (USER-GUIDE §5.3): a Fetch v13+ from a
+    broker whose own Metadata response was not seen exports the topic ID
+    in hex. Not yet rescored by `run_messaging.sh` since that change.
   - Pairing and late joins (USER-GUIDE §5.3). MySQL error text is never
     exported: an error adds only its code and SQLSTATE. MySQL replies
     pair with commands only for commands whose replies are modelled
@@ -643,8 +646,9 @@ production-hardened compliance platform.
     Redis AUTH and Kafka client ids; withheld SQL statements and AMQP
     metadata are covered by unit tests only.
 - Service graphing:
-  - DNS/IP-based identity works. DNS names come only from answers to
-    queries seen on the same flow, are validated hostnames, last at most an
+  - DNS/IP-based identity works. DNS names come only from answers sent
+    by the flow's server side to queries seen on the same flow (A records
+    of the query name or its CNAME chain), are validated hostnames, last at most an
     hour, and are dropped when they hold PII (except in `full`); there is no
     list of trusted resolvers, so a workload can still name an address of
     its choosing through a resolver it runs. The audit log records the

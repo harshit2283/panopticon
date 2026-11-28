@@ -684,7 +684,7 @@ One JSON object per completed exchange. A real record (body shortened):
 | `request_body` | HTTP request body (POST/PUT/PATCH, forms) as text, at most `max_body_bytes`, after redaction |
 | `response_size_bytes` | Full body size, even when the body was larger than what was kept |
 | `headers` | Header names and values as sent on the wire (HTTP, HTTP/2 and gRPC metadata including `:path`; DNS `qtype`) |
-| `dns_answers` | DNS responses: the A records (`name`, `ip` as a 32-bit integer, `ttl_secs`) that answer a query seen on the same flow. They name services in the graph |
+| `dns_answers` | DNS responses: the A records (`name`, `ip` as a 32-bit integer, `ttl_secs`) that answer a query seen on the same flow, sent by its server side, owned by the query name or its CNAME chain. They name services in the graph |
 | `src_*`, `dst_*` | Addresses of the packet that completed the exchange (usually the response). Addresses are IPv4 as a 32-bit integer (`2130706433` = `127.0.0.1`). |
 | `pid` | TLS exchanges: the process whose TLS calls were captured |
 | `src_workload`, `dst_workload` | Kubernetes identity of `src_addr` / `dst_addr` (§5.6), e.g. `payments/checkout`. Present only with Kubernetes identity on and the address known to the API. |
@@ -1082,8 +1082,9 @@ What is exported then:
     (`<field withheld>`); any other path goes to the usual rules (keyed
     query values masked);
   - Kafka: a Metadata response names topic IDs on its own connection
-    only, never for the pipeline's other connections (names learned on
-    other connections still resolve on it);
+    only, never for the pipeline's other connections; and a TLS
+    connection, which has no broker endpoint, resolves only the names its
+    own Metadata responses gave;
   - DNS: never parsed over TLS. DNS over TLS (port 853) is not decoded,
     and a TLS connection to port 53 is not read as DNS.
   A parser restarted after lost bytes keeps its connection's TLS rule.
@@ -1466,6 +1467,15 @@ makes the connection unsynced for the rest of its life: records keep
 a known API name (`Unknown` for any other key, without its number) and
 the sizes only (no `api_version`, which is frame bytes too), and its
 Metadata responses name no topic ID for the other connections.
+Topic IDs (Fetch v13+ carries IDs, not names) are named per broker
+endpoint: a Metadata response names IDs only for connections to the
+same server address and port, because Kafka is detected by port and any
+process can answer a Metadata request on 9092 with a real topic's ID
+under a name of its choosing. A Fetch from a broker whose own Metadata
+response the agent has not seen exports the topic as its ID in hex.
+The maps are bounded (1,024 broker endpoints, 16,384 IDs per endpoint,
+65,536 in all); past a bound new IDs are not learned and nothing
+learned is cleared.
 
 **DNS** responses are paired by transaction ID and query name, never by
 order. Over UDP every datagram is a whole message, so there is no
@@ -1733,7 +1743,10 @@ and in the event log's `src_workload` / `dst_workload`:
 | Anything else | DNS name seen in traffic, else `ip:port` (servers) / `ip` (clients) | `10.0.0.9:5432` |
 
 A DNS name is taken only from an answer to a query seen on the same flow
-(same transaction ID and question name), only if it is a plain hostname
+(same transaction ID and question name), sent by the flow's server side
+(an "answer" the querying socket sends itself names nothing), from A
+records of the query name or of a CNAME target reached from it, only if
+it is a plain hostname
 (not an address, nor anything shaped like the names above), for at most an
 hour whatever its TTL, and, unless the mode is `full`, only if it holds no
 PII. Any process can still look up a name of its choosing at a resolver it

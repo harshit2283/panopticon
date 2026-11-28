@@ -29,9 +29,10 @@
 //! unsynced for good (`KafkaParser::unsynced`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::fsm::StreamBuffer;
+use super::fsm::{Endpoint, StreamBuffer};
 use super::{Direction, L7Message, ParseResult, Protocol, ProtocolParser};
 
 // ── Constants ────────────────────────────────────────────────────────────
@@ -53,8 +54,14 @@ const MAX_RECORD_TEXT: usize = 64 * 1024;
 /// Topics listed in `path` before it is cut short.
 const MAX_PATH_TOPICS: usize = 8;
 
-/// Topic-ID → name entries remembered from Metadata responses.
+/// Topic-ID → name entries remembered in one map ([`KafkaTopics`]).
 const MAX_TOPIC_IDS: usize = 16 * 1024;
+
+/// Topic-ID → name entries remembered in all of a pipeline's maps.
+const MAX_TOPIC_IDS_TOTAL: usize = 64 * 1024;
+
+/// Broker endpoints a pipeline keeps a topic-ID map for.
+const MAX_BROKERS: usize = 1024;
 
 // ── Kafka API Keys ───────────────────────────────────────────────────────
 
@@ -192,28 +199,110 @@ fn is_flexible(api_key: i16, api_version: i16) -> bool {
 
 // ── Topic IDs ────────────────────────────────────────────────────────────
 
-type TopicNames = Arc<Mutex<HashMap<[u8; 16], String>>>;
+/// One topic-ID map, counted in its pipeline's total while it lives.
+struct Names {
+    map: HashMap<[u8; 16], String>,
+    total: Arc<AtomicUsize>,
+}
+
+impl Names {
+    fn new(total: Arc<AtomicUsize>) -> Self {
+        Self {
+            map: HashMap::new(),
+            total,
+        }
+    }
+
+    /// Name `id`. A name a broker gives an ID it already named replaces
+    /// the old one (the broker is that map's authority); a new ID past the
+    /// map's or the pipeline's bound is not learned (it reads as hex):
+    /// nothing already learned is ever cleared to make room.
+    fn insert(&mut self, id: [u8; 16], name: &str) {
+        if let Some(v) = self.map.get_mut(&id) {
+            if v != name {
+                *v = name.to_string();
+            }
+            return;
+        }
+        if self.map.len() >= MAX_TOPIC_IDS
+            || self
+                .total
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+                    (t < MAX_TOPIC_IDS_TOTAL).then_some(t + 1)
+                })
+                .is_err()
+        {
+            return;
+        }
+        self.map.insert(id, name.to_string());
+    }
+}
+
+impl Drop for Names {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.map.len(), Ordering::Relaxed);
+    }
+}
+
+/// Which map a [`KafkaTopics`] handle reads and writes.
+#[derive(Clone)]
+enum Scope {
+    /// The map of the broker at this server endpoint (`None`: a parser
+    /// whose connection has no known server, tests and standalone use).
+    Broker(Option<Endpoint>),
+    /// A map of one connection's own.
+    Local(Arc<Mutex<Names>>),
+}
 
 /// Topic ID -> name, learned from Metadata responses. Topic IDs are
-/// cluster-wide UUIDs, so names learned on one connection resolve Fetch
-/// (v13+) traffic on any other. The map is captured-derived: one per
-/// capture pipeline, shared by that pipeline's parsers and dropped with it
-/// (DESIGN §3), never process-global.
-#[derive(Clone, Default)]
+/// cluster-wide UUIDs, but a Metadata response is only as trustworthy as
+/// the peer that sent it: Kafka is detected by port, so any process can
+/// run a "broker" on 9092 and answer a Metadata request with a real
+/// topic's ID under a name of its choosing (audit M3). Names are therefore
+/// kept per broker endpoint (the server endpoint of the connection that
+/// read them): a Fetch is named only from Metadata the same broker
+/// endpoint sent, so a connection to one endpoint can neither rename nor
+/// evict the topics of another. A Fetch to a broker whose own Metadata
+/// was not seen reads its topic IDs as hex. Bounded: [`MAX_BROKERS`]
+/// endpoints, [`MAX_TOPIC_IDS`] per map, [`MAX_TOPIC_IDS_TOTAL`] in all;
+/// past a bound new IDs are not learned (nothing is cleared). The maps
+/// are captured-derived: one set per capture pipeline, shared by that
+/// pipeline's parsers and dropped with it (DESIGN §3), never
+/// process-global.
+#[derive(Clone)]
 pub struct KafkaTopics {
-    names: TopicNames,
-    /// A map read after `names` and never written: the pipeline's, behind
-    /// a connection-local map ([`Self::local_over`]).
-    shared: Option<TopicNames>,
+    brokers: Arc<Mutex<HashMap<Option<Endpoint>, Names>>>,
+    /// IDs held in every map of the pipeline, broker or local.
+    total: Arc<AtomicUsize>,
+    scope: Scope,
+}
+
+impl Default for KafkaTopics {
+    fn default() -> Self {
+        Self {
+            brokers: Default::default(),
+            total: Default::default(),
+            scope: Scope::Broker(None),
+        }
+    }
 }
 
 impl KafkaTopics {
-    /// A connection-local map that resolves through this one too but never
-    /// writes to it.
-    fn local_over(&self) -> Self {
+    /// The handle a parser of a connection to `server` uses: that broker
+    /// endpoint's map.
+    pub(crate) fn for_broker(&self, server: Option<Endpoint>) -> Self {
         Self {
-            names: Default::default(),
-            shared: Some(self.names.clone()),
+            scope: Scope::Broker(server),
+            ..self.clone()
+        }
+    }
+
+    /// A connection-local map: never read or written by another
+    /// connection.
+    fn local(&self) -> Self {
+        Self {
+            scope: Scope::Local(Arc::new(Mutex::new(Names::new(self.total.clone())))),
+            ..self.clone()
         }
     }
 
@@ -221,22 +310,38 @@ impl KafkaTopics {
         if id == [0; 16] || name.is_empty() {
             return;
         }
-        if let Ok(mut names) = self.names.lock() {
-            if names.len() >= MAX_TOPIC_IDS && !names.contains_key(&id) {
-                names.clear();
+        match &self.scope {
+            Scope::Broker(key) => {
+                if let Ok(mut brokers) = self.brokers.lock() {
+                    if !brokers.contains_key(key) && brokers.len() >= MAX_BROKERS {
+                        return;
+                    }
+                    brokers
+                        .entry(*key)
+                        .or_insert_with(|| Names::new(self.total.clone()))
+                        .insert(id, name);
+                }
             }
-            names.insert(id, name.to_string());
+            Scope::Local(names) => {
+                if let Ok(mut names) = names.lock() {
+                    names.insert(id, name);
+                }
+            }
         }
     }
 
-    /// Name for a topic ID, or its hex form if no Metadata response named it.
+    /// Name for a topic ID, or its hex form if no Metadata response in
+    /// this handle's map named it.
     fn name_for(&self, id: &[u8; 16]) -> String {
-        for map in std::iter::once(&self.names).chain(&self.shared) {
-            if let Some(name) = map.lock().ok().and_then(|n| n.get(id).cloned()) {
-                return name;
-            }
-        }
-        id.iter().map(|b| format!("{b:02x}")).collect()
+        let name = match &self.scope {
+            Scope::Broker(key) => self
+                .brokers
+                .lock()
+                .ok()
+                .and_then(|b| b.get(key).and_then(|n| n.map.get(id).cloned())),
+            Scope::Local(names) => names.lock().ok().and_then(|n| n.map.get(id).cloned()),
+        };
+        name.unwrap_or_else(|| id.iter().map(|b| format!("{b:02x}")).collect())
     }
 }
 
@@ -819,7 +924,8 @@ impl KafkaParser {
         Self::with_topics(KafkaTopics::default())
     }
 
-    /// A parser resolving topic IDs through `topics`, its pipeline's map.
+    /// A parser resolving topic IDs through `topics`, its broker's map
+    /// ([`KafkaTopics::for_broker`]).
     pub fn with_topics(topics: KafkaTopics) -> Self {
         Self {
             state: State::Idle,
@@ -833,11 +939,11 @@ impl KafkaParser {
         }
     }
 
-    /// The topic ID map a body decoded now may write to: the pipeline's,
-    /// a throwaway once frames are unproven, or on a TLS key whose start is
-    /// unproven a connection-local one read through to the pipeline's (a
-    /// forged Metadata response must not name topics on other
-    /// connections).
+    /// The topic ID map a body decoded now reads and writes: its broker
+    /// endpoint's ([`KafkaTopics::for_broker`]), a throwaway once frames
+    /// are unproven, or on a TLS key whose start is unproven a
+    /// connection-local one (a forged Metadata response must not name
+    /// topics on other connections; a TLS key has no broker endpoint).
     fn ids(&self) -> KafkaTopics {
         if self.unsynced {
             KafkaTopics::default()
@@ -1193,12 +1299,12 @@ impl ProtocolParser for KafkaParser {
     /// (no trace on a TLS key), so a frame read on it can be a forged one.
     /// Pairing is by correlation ID and record text is masked as record
     /// bytes would be, so only the topic ID map is guarded: Metadata
-    /// responses on the key write a connection-local map
-    /// ([`KafkaTopics::local_over`]), never the pipeline's (USER-GUIDE
+    /// responses on the key name topics in a connection-local map
+    /// ([`KafkaTopics::local`]) only, the one its Fetches read (USER-GUIDE
     /// §5.3, integrity limit).
     fn tls_unproven_start(&mut self) {
         if self.tls_local.is_none() {
-            self.tls_local = Some(self.topics.local_over());
+            self.tls_local = Some(self.topics.local());
         }
     }
 }
@@ -2064,8 +2170,9 @@ pub(crate) mod tests {
     }
 
     /// A forged Metadata response on such a key names no topic ID for the
-    /// pipeline: the name stays in the connection's own map, which still
-    /// reads the pipeline's names.
+    /// pipeline: the name stays in the connection's own map, the only one
+    /// the key reads (it has no broker endpoint: audit M3), so a name
+    /// another connection learned reads as hex on it.
     #[test]
     fn tls_forged_metadata_names_no_topic_id() {
         let (id, known) = ([5u8; 16], [6u8; 16]);
@@ -2076,8 +2183,12 @@ pub(crate) mod tests {
         tls_feed(&m, true, &req);
         tls_feed(&m, false, &resp);
         assert_eq!(topics.name_for(&id), "05".repeat(16));
-        // Fetches on the key resolve both names.
-        for (cid, topic, name) in [(10, id, "forged.name"), (11, known, "payments.settled")] {
+        assert_eq!(
+            topics.for_broker(Some(TLS_SERVER)).name_for(&id),
+            "05".repeat(16)
+        );
+        let hex_known = "06".repeat(16);
+        for (cid, topic, name) in [(10, id, "forged.name"), (11, known, hex_known.as_str())] {
             tls_feed(&m, true, &fetch_v16_request(cid));
             let out = tls_feed(
                 &m,
@@ -2087,5 +2198,79 @@ pub(crate) mod tests {
             assert_eq!(out.len(), 1, "{out:?}");
             assert_eq!(out[0].path.as_deref(), Some(name));
         }
+    }
+
+    // ── Topic IDs are scoped to the broker that named them (audit M3) ────
+
+    fn tcp_feed(
+        m: &crate::protocol::fsm::ConnectionFsmManager,
+        key: u64,
+        src: (u32, u16),
+        d: &[u8],
+    ) -> Vec<L7Message> {
+        use crate::protocol::fsm::FsmResult;
+        match m.process_packet_from(key, src, Direction::Egress, d, 1) {
+            Some(FsmResult::Messages(v)) => v,
+            Some(FsmResult::MessageComplete(v)) => vec![v],
+            _ => vec![],
+        }
+    }
+
+    /// The path a Fetch v16 of `id` gets on a new cleartext connection
+    /// `key` to `broker`.
+    fn fetch_path_on(
+        m: &crate::protocol::fsm::ConnectionFsmManager,
+        key: u64,
+        broker: (u32, u16),
+        id: [u8; 16],
+    ) -> Option<String> {
+        let client = (0x0A00_0009, 40000 + key as u16);
+        m.get_or_create_with_server(key, Protocol::Kafka, Some(broker));
+        tcp_feed(m, key, client, &fetch_v16_request(5));
+        let out = tcp_feed(
+            m,
+            key,
+            broker,
+            &fetch_v16_response(5, id, &record_batch(&[("k", "v")])),
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        out[0].path.clone()
+    }
+
+    /// Metadata read on a cleartext connection to one endpoint (a server a
+    /// local process runs on port 9092) names no topic ID on a connection
+    /// to another broker, nor can it wipe the names that broker gave.
+    #[test]
+    fn metadata_from_one_endpoint_names_no_topic_on_another() {
+        let (real, rogue) = ((0x0A00_0001, 9092), (0x7F00_0001, 9092));
+        let (x, y) = ([0x11u8; 16], [0x22u8; 16]);
+        let m = crate::protocol::fsm::ConnectionFsmManager::with_topics(64, KafkaTopics::default());
+        let client = (0x0A00_0009, 50000);
+        let meta = |key: u64, broker, cid, topic: &str, id| {
+            m.get_or_create_with_server(key, Protocol::Kafka, Some(broker));
+            let [req, resp] = metadata_v12_exchange(cid, topic, id);
+            tcp_feed(&m, key, client, &req);
+            tcp_feed(&m, key, broker, &resp);
+        };
+        meta(1, real, 1, "orders", y);
+        meta(2, rogue, 1, "payroll-export", x);
+        // A Fetch of X from the real broker is not named by the rogue's
+        // Metadata; Y keeps the real broker's name.
+        assert_eq!(
+            fetch_path_on(&m, 3, real, x).as_deref(),
+            Some("11".repeat(16).as_str())
+        );
+        assert_eq!(fetch_path_on(&m, 4, real, y).as_deref(), Some("orders"));
+        // A flood of IDs from the rogue does not clear the real broker's map.
+        m.get_or_create_with_server(5, Protocol::Kafka, Some(rogue));
+        for i in 0..(MAX_TOPIC_IDS as u32 + 10) {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            id[15] = 1;
+            let [req, resp] = metadata_v12_exchange(10 + i as i32, "t", id);
+            tcp_feed(&m, 5, client, &req);
+            tcp_feed(&m, 5, rogue, &resp);
+        }
+        assert_eq!(fetch_path_on(&m, 6, real, y).as_deref(), Some("orders"));
     }
 }
