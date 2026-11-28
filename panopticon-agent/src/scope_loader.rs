@@ -835,8 +835,9 @@ pub fn attach_program(ebpf: &mut Ebpf, name: &str, cgroup: &File, links: &mut Li
 ///    sched_process_exit, so every candidate exit from here on is recorded
 ///    in PID_EXITED for [`arm`];
 /// 4. the kTLS key-install markers, so no socket installs kTLS keys unmarked;
-/// 5. the VRF master flag's location (`NETDEV_OFFS`), then both capture
-///    hooks and fexit accept;
+/// 5. fexit accept (required by pid_filter: before any cgroup program, so
+///    its failure leaves none attached), the VRF master flag's location
+///    (`NETDEV_OFFS`), then both capture hooks;
 /// 6. sock_create and sockops.
 ///
 /// Nothing is initialised before [`arm`], so no socket gets state while a
@@ -889,9 +890,12 @@ pub fn attach_disarmed(
     if report.writers {
         order.extend(report.markers.iter().map(|&p| (p, restricted)));
     }
-    order.extend([(SKB_INGRESS, true), (SKB_EGRESS, true)]);
     // Required by pid_filter (require_accept_hook): never started blind.
+    // Before the cgroup programs, so a failed attach leaves none of them
+    // attached (below 5.7 they would outlive the agent). Harmless first:
+    // it acts only once armed.
     order.extend(report.accept.map(|p| (p, setup.mode & SCOPE_SEL_PID != 0)));
+    order.extend([(SKB_INGRESS, true), (SKB_EGRESS, true)]);
     if report.hold_backstop {
         order.push((TCP_DESTROY, false));
     }
