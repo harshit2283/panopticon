@@ -987,6 +987,15 @@ impl PostgresParser {
             // Rows, tags, empty statements, COPY: within the Query.
             (Front::Query, b'T' | b'D' | b'C' | b'I' | b'G' | b'H' | b'W' | b'd' | b'c') => {}
             (Front::Parse, b'1') => {
+                // Read before the pop: popping the last pending message
+                // clears `cut`, which would commit a Parse whose SQL was
+                // not kept.
+                let cancelled = match self.pending.front() {
+                    Some(Pending::Parse { id, name, .. }) => {
+                        *id <= self.cut_all || self.cut.get(name).is_some_and(|c| id <= c)
+                    }
+                    _ => unreachable!("front is a Parse"),
+                };
                 let Some(Pending::Parse {
                     id,
                     name,
@@ -1000,7 +1009,6 @@ impl PostgresParser {
                 };
                 ok.store(true, Ordering::Relaxed);
                 self.parse_left(id, &name);
-                let cancelled = id <= self.cut_all || self.cut.get(&name).is_some_and(|c| id <= *c);
                 // On an untrusted connection a ParseComplete may answer a
                 // Parse sent before capture: nothing is learned.
                 if !cancelled
@@ -3485,7 +3493,10 @@ mod oversized_tests {
     }
 
     fn ready() -> PostgresParser {
-        let mut p = PostgresParser::new();
+        ready_from(PostgresParser::new())
+    }
+
+    fn ready_from(mut p: PostgresParser) -> PostgresParser {
         let mut startup = 19u32.to_be_bytes().to_vec();
         startup.extend_from_slice(&196608u32.to_be_bytes());
         startup.extend_from_slice(b"user\0test\0\0");
@@ -3649,6 +3660,77 @@ mod oversized_tests {
         assert!(!all.contains("www") && !all.contains("v4lue"), "{all}");
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(p.prepared.is_empty(), "never learned");
+    }
+
+    /// Review: a Parse whose SQL was not kept, answered with nothing
+    /// else pending (Parse, Flush, ParseComplete), is not committed: a
+    /// later Bind of its name binds no values to the keyword left.
+    #[test]
+    fn parse_not_kept_answered_alone_is_never_committed() {
+        let mut p = ready();
+        let lit = "w".repeat(MAX_SQL_TEXT);
+        let sql = format!("UPDATE t SET a = '{lit}' WHERE b = $1");
+        let mut parse = format!("s\0{sql}\0").into_bytes();
+        parse.extend_from_slice(&0i16.to_be_bytes());
+        let mut c = msg(b'P', &parse);
+        c.extend(msg(b'H', b""));
+        feed(&mut p, &c, Direction::Egress, 1000);
+        feed(&mut p, &msg(b'1', b""), Direction::Ingress, 1500);
+        assert!(p.prepared.is_empty(), "committed: {:?}", p.prepared.keys());
+        let mut bind = b"\0s\0".to_vec();
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        bind.extend_from_slice(&1i16.to_be_bytes());
+        bind.extend_from_slice(&5i32.to_be_bytes());
+        bind.extend_from_slice(b"v4lue");
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        let mut c = msg(b'B', &bind);
+        c.extend(msg(b'E', b"\0\0\0\0\0"));
+        c.extend(msg(b'S', b""));
+        feed(&mut p, &c, Direction::Egress, 2000);
+        let mut r = msg(b'2', b"");
+        r.extend(done("UPDATE 1"));
+        let out = feed(&mut p, &r, Direction::Ingress, 3000);
+        let all = format!("{out:?}");
+        assert!(!all.contains("www") && !all.contains("v4lue"), "{all}");
+    }
+
+    /// The brief: a connection joined late stays latched through an
+    /// oversized message skipped by its length: no bound value, no row
+    /// text, nothing learned.
+    #[test]
+    fn joined_late_then_oversized_row_stays_latched() {
+        let mut late = PostgresParser::new();
+        late.joined_late();
+        let mut p = ready_from(late);
+        feed(&mut p, &msg(b'Q', b"SELECT doc FROM t\0"), Direction::Egress, 1000);
+        let mut row = vec![0, 1];
+        row.extend_from_slice(&(300_000i32).to_be_bytes());
+        row.extend(b"canary-row ".iter().cycle().take(300_000));
+        let mut resp = msg(b'T', &[0, 1, b'c', 0]);
+        resp.extend(msg(b'D', &row));
+        resp.extend(done("SELECT 1"));
+        let mut out = feed(&mut p, &resp, Direction::Ingress, 2000);
+        let stmt = "UPDATE users SET password = $1 WHERE id = 1";
+        let mut parse = format!("s\0{stmt}\0").into_bytes();
+        parse.extend_from_slice(&0i16.to_be_bytes());
+        let mut bind = b"\0s\0".to_vec();
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        bind.extend_from_slice(&1i16.to_be_bytes());
+        bind.extend_from_slice(&7i32.to_be_bytes());
+        bind.extend_from_slice(b"hunter2");
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        let mut c = msg(b'P', &parse);
+        c.extend(msg(b'B', &bind));
+        c.extend(msg(b'E', b"\0\0\0\0\0"));
+        c.extend(msg(b'S', b""));
+        feed(&mut p, &c, Direction::Egress, 3000);
+        let mut r = msg(b'1', b"");
+        r.extend(msg(b'2', b""));
+        r.extend(done("UPDATE 1"));
+        out.extend(feed(&mut p, &r, Direction::Ingress, 4000));
+        let all = format!("{out:?}");
+        assert!(!all.contains("canary") && !all.contains("hunter2"), "{all}");
+        assert!(p.untrusted && p.client_unproven && p.prepared.is_empty());
     }
 
     /// Audit M5: what a connection's parser holds is charged to the

@@ -1561,6 +1561,43 @@ mod tests {
         assert!(!p.framing_unproven && !p.server.headers_lost);
     }
 
+    /// The brief: a connection joined late (no preface seen) keeps its
+    /// framing unproven through an oversized DATA frame skipped by its
+    /// length: no body text leaves.
+    #[test]
+    fn joined_late_then_oversized_data_frame_stays_unproven() {
+        let (mut ce, mut se) = (hpack::Encoder::new(), hpack::Encoder::new());
+        let mut p = Http2Parser::new(false);
+        p.joined_late();
+        let h = encode(
+            &mut ce,
+            &[(":method", "GET"), (":path", "/big"), (":scheme", "https")],
+        );
+        let req = make_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &h);
+        let mut out = messages(p.feed(&req, Direction::Egress, 1000));
+        let mut resp = make_frame(
+            FRAME_HEADERS,
+            FLAG_END_HEADERS,
+            1,
+            &encode(
+                &mut se,
+                &[(":status", "200"), ("content-type", "text/plain")],
+            ),
+        );
+        let body: Vec<u8> = b"canary-body ".iter().cycle().take(300_000).copied().collect();
+        resp.extend(make_frame(FRAME_DATA, FLAG_END_STREAM, 1, &body));
+        for c in resp.chunks(16 * 1024) {
+            match p.feed(c, Direction::Ingress, 2000) {
+                ParseResult::Messages(m) => out.extend(m),
+                ParseResult::NeedMoreData => {}
+                ParseResult::Error(e) => panic!("{e}"),
+            }
+        }
+        let all = format!("{out:?}");
+        assert!(!all.contains("canary"), "{all}");
+        assert!(p.framing_unproven);
+    }
+
     /// Audit M5: a stream's bodies and headers are held of the
     /// parser-state budget; past it a body keeps no bytes (later ones
     /// would follow a hole: withheld), its size still counts, and the

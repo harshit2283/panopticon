@@ -469,13 +469,45 @@ impl RedisParser {
             return Some(msg);
         };
         msg.method = Some(parts[0].to_uppercase());
+        msg.latency_ns = Some(timestamp_ns.saturating_sub(req_ts));
+        // What the command does to the connection's state (its kind was
+        // decided when it was queued, also for one kept by name only).
+        match &expect {
+            Expect::Subscription(_) if !ack && !matches!(value, RespValue::Error(_)) => {
+                // Not the acknowledgement it should be: lost track.
+                self.lose_correspondence();
+                if !oversized {
+                    self.fill_command(&mut msg, &parts);
+                }
+                return Some(msg);
+            }
+            Expect::Hello(Some(v)) if !matches!(value, RespValue::Error(_)) => {
+                self.resp3 = *v == 3;
+            }
+            Expect::Reset if !matches!(value, RespValue::Error(_)) => {
+                self.resp3 = false;
+                self.subscribed = false;
+            }
+            _ => {}
+        }
         if oversized {
             // Only its name was seen: neither its key nor any argument
             // (nor so any credential context in them).
-            msg.latency_ns = Some(timestamp_ns.saturating_sub(req_ts));
             msg.payload_text = Some(reply_shape(&value));
             return Some(msg);
         }
+        let withheld = self.fill_command(&mut msg, &parts);
+        msg.payload_text = Some(if withheld {
+            super::FIELD_WITHHELD.to_string()
+        } else {
+            reply_shape(&value)
+        });
+        Some(msg)
+    }
+
+    /// The command's key and arguments into `msg`, withheld (true) when
+    /// they carry credential context.
+    fn fill_command(&self, msg: &mut L7Message, parts: &[String]) -> bool {
         if parts.len() > 1 {
             msg.path = Some(parts[1].clone());
         }
@@ -488,7 +520,7 @@ impl RedisParser {
         // F4): field by field, `SET otp:<id> <code>` would withhold the key
         // and export the code beside it. With credential context anywhere in
         // the key or arguments, neither is exported, nor the reply's shape.
-        let withheld = super::mask_credentials_enabled() && command_has_credential_context(&parts);
+        let withheld = super::mask_credentials_enabled() && command_has_credential_context(parts);
         if withheld {
             super::count_builtin();
             for field in [&mut msg.path, &mut msg.request_text].into_iter().flatten() {
@@ -496,28 +528,7 @@ impl RedisParser {
                 *field = super::FIELD_WITHHELD.to_string();
             }
         }
-        msg.latency_ns = Some(timestamp_ns.saturating_sub(req_ts));
-        match &expect {
-            Expect::Subscription(_) if !ack && !matches!(value, RespValue::Error(_)) => {
-                // Not the acknowledgement it should be: lost track.
-                self.lose_correspondence();
-                return Some(msg);
-            }
-            Expect::Hello(Some(v)) if !matches!(value, RespValue::Error(_)) => {
-                self.resp3 = *v == 3;
-            }
-            Expect::Reset if !matches!(value, RespValue::Error(_)) => {
-                self.resp3 = false;
-                self.subscribed = false;
-            }
-            _ => {}
-        }
-        msg.payload_text = Some(if withheld {
-            super::FIELD_WITHHELD.to_string()
-        } else {
-            reply_shape(&value)
-        });
-        Some(msg)
+        withheld
     }
 
     /// The value at the front of `side`'s full buffer does not fit: keep
@@ -3106,6 +3117,46 @@ mod tests {
         assert!(last.request_text.is_none());
         drop(p);
         assert_eq!(crate::protocol::state_held(), before);
+    }
+
+    /// Review: a HELLO kept by its name only (the budget refused its
+    /// arguments) still switches the connection to RESP3 when answered.
+    #[test]
+    fn hello_kept_by_name_still_switches_protocol() {
+        let limit = crate::protocol::state_held() + 1;
+        crate::protocol::STATE_BUDGET_LIMIT.with(|l| l.set(limit));
+        let mut p = RedisParser::new();
+        feed_chunks(&mut p, &resp(&["HELLO", "3"]), Direction::Egress);
+        crate::protocol::STATE_BUDGET_LIMIT
+            .with(|l| l.set(crate::protocol::PARSER_STATE_BUDGET));
+        assert!(p.pending_queue.front().is_some_and(|c| c.oversized));
+        let out = feed_chunks(&mut p, b"%1\r\n+proto\r\n:3\r\n", Direction::Ingress);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(p.resp3);
+    }
+
+    /// The brief: a connection joined late keeps no correspondence through
+    /// an oversized value skipped by its framing: its replies name no
+    /// command, and nothing of the commands or replies leaves.
+    #[test]
+    fn joined_late_then_oversized_exports_no_command_text() {
+        let mut p = RedisParser::new();
+        p.joined_late();
+        let big = "canary-arg ".repeat(30_000);
+        let mut cmds = resp(&["SET", "canary-key", &big]);
+        cmds.extend(resp(&["GET", "canary-two"]));
+        feed_chunks(&mut p, &cmds, Direction::Egress);
+        let mut replies = format!("$300000\r\n{}\r\n", "x".repeat(300_000)).into_bytes();
+        replies.extend_from_slice(b"+OK\r\n");
+        let out = feed_chunks(&mut p, &replies, Direction::Ingress);
+        assert!(p.desync);
+        let all = format!("{out:?}");
+        assert!(!all.contains("canary") && !all.contains("xxxx"), "{all}");
+        assert!(
+            out.iter()
+                .all(|m| m.method.is_none() && m.path.is_none() && m.request_text.is_none()),
+            "{all}"
+        );
     }
 
     fn feed_chunks(p: &mut RedisParser, data: &[u8], dir: Direction) -> Vec<L7Message> {

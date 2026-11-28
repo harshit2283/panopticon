@@ -476,8 +476,16 @@ impl Http1Parser {
             &mut self.server_buf
         };
         if request && !unsynced {
-            while buf.data().starts_with(b"\r\n") {
-                buf.consume(2);
+            // Bare LFs too, as httparse takes them: left in the buffer,
+            // each new one would re-parse all of them (audit M4).
+            loop {
+                if buf.data().starts_with(b"\r\n") {
+                    buf.consume(2);
+                } else if buf.data().starts_with(b"\n") {
+                    buf.consume(1);
+                } else {
+                    break;
+                }
             }
             if buf.data() == b"\r" {
                 return false;
@@ -518,6 +526,8 @@ impl Http1Parser {
         }
         let mut headers_buf = [httparse::EMPTY_HEADER; 64];
         let mut req = httparse::Request::new(&mut headers_buf);
+        #[cfg(test)]
+        tls_ruling::PARSED.with(|n| n.set(n.get() + self.client_buf.len()));
         let header_len = match req.parse(self.client_buf.data()) {
             Ok(httparse::Status::Complete(n)) => n,
             Ok(httparse::Status::Partial) => {
@@ -641,6 +651,8 @@ impl Http1Parser {
         }
         let mut headers_buf = [httparse::EMPTY_HEADER; 64];
         let mut resp = httparse::Response::new(&mut headers_buf);
+        #[cfg(test)]
+        tls_ruling::PARSED.with(|n| n.set(n.get() + self.server_buf.len()));
         let header_len = match resp.parse(self.server_buf.data()) {
             Ok(httparse::Status::Complete(n)) => n,
             Ok(httparse::Status::Partial) => {
@@ -2224,6 +2236,7 @@ mod tls_ruling {
         resp.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
         let mut p = Http1Parser::new();
         let t = std::time::Instant::now();
+        let before = PARSED.with(|n| n.get());
         let mut out = vec![];
         for (data, dir) in [(&req, Direction::Egress), (&resp, Direction::Ingress)] {
             for b in data.iter() {
@@ -2235,10 +2248,40 @@ mod tls_ruling {
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].path.as_deref(), Some("/a"));
         assert_eq!(out[0].status, Some(200));
+        // Bytes handed to httparse: a few passes over each block, not one
+        // per byte fed.
+        let parsed = PARSED.with(|n| n.get()) - before;
+        assert!(parsed < 4 * (req.len() + resp.len()), "{parsed}");
         assert!(
             t.elapsed() < std::time::Duration::from_secs(5),
             "{:?}",
             t.elapsed()
         );
+    }
+
+    /// Audit M4 (review): empty lines of bare LFs before a request line,
+    /// one per segment, are dropped as they come, not re-parsed with
+    /// every new one; the request after them still parses.
+    #[test]
+    fn bare_line_feeds_one_per_segment_cost_linear_work() {
+        let mut p = Http1Parser::new();
+        let before = PARSED.with(|n| n.get());
+        for _ in 0..200_000 {
+            p.feed(b"\n", Direction::Egress, 1);
+        }
+        p.feed(b"GET /after HTTP/1.1\r\n\r\n", Direction::Egress, 1);
+        let out = match p.feed(b"HTTP/1.1 204 No Content\r\n\r\n", Direction::Ingress, 2) {
+            ParseResult::Messages(m) => m,
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].path.as_deref(), Some("/after"));
+        let parsed = PARSED.with(|n| n.get()) - before;
+        assert!(parsed < 1_000, "{parsed}");
+    }
+
+    thread_local! {
+        /// Bytes handed to httparse on this thread.
+        pub static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 }

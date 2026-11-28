@@ -119,6 +119,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "test-only count of content-type bytes classified (a number, never a value)",
     ),
     (
+        "protocol/http1.rs",
+        "PARSED",
+        "test-only count of bytes handed to httparse (a number, never a value)",
+    ),
+    (
         "graph/aggregator.rs",
         "UUID_RE_SHARED",
         "a compiled regex from a literal",

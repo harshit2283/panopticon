@@ -2582,6 +2582,34 @@ mod tests {
         assert!(!format!("{msgs:?}").contains("xxxx"));
     }
 
+    /// The brief: a connection joined late stays untrusted through an
+    /// oversized row skipped by its length: no statement text, no row.
+    #[test]
+    fn joined_late_then_oversized_row_stays_untrusted() {
+        let mut p = MysqlParser::new();
+        p.joined_late();
+        let mut big = vec![0xFD];
+        big.extend_from_slice(&300_000u32.to_le_bytes()[..3]);
+        big.extend(b"canary-row ".iter().cycle().take(300_000));
+        let msgs = feed_all(
+            &mut p,
+            &[
+                c(0, b"\x03SELECT doc FROM t"),
+                s(1, &[0x01]),
+                s(2, b"col-doc"),
+                s(3, EOF),
+                s(4, &big),
+                s(5, EOF),
+                c(0, b"\x03SELECT 'S3CRET' FROM dual"),
+                s(1, OK),
+            ],
+        );
+        let all = format!("{msgs:?}");
+        assert!(!all.contains("canary") && !all.contains("S3CRET"), "{all}");
+        assert!(msgs.iter().all(|m| m.payload_text.is_none()), "{all}");
+        assert!(p.untrusted);
+    }
+
     /// A 300 KB COM_QUERY keeps its keyword only; a 300 KB bound value
     /// (a BLOB in COM_STMT_EXECUTE) its statement, without values; a
     /// statement prepared with text past `MAX_SQL_TEXT` binds no values.
