@@ -74,6 +74,26 @@ jobs:
             echo "== $t"; python3 -I "$t"
           done
 
+  fuzz:
+    # Every parser and the protocol detector under libFuzzer on each change,
+    # so the fuzzing claim stays about the current parsers. Short runs: a
+    # regression smoke, not a campaign (docs/BENCHMARKS.md records those).
+    name: Fuzz (parsers, detect; 120 s each)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.BPF_TOOLCHAIN }}
+      - name: Install cargo-fuzz
+        run: cargo +${{ env.BPF_TOOLCHAIN }} install cargo-fuzz --locked
+      - name: Fuzz each target
+        run: |
+          set -e
+          for t in parsers detect; do
+            cargo +${{ env.BPF_TOOLCHAIN }} fuzz run "$t" -- -max_total_time=120 -rss_limit_mb=4096
+          done
+
   build-ebpf:
     name: Build eBPF
     runs-on: ubuntu-latest
