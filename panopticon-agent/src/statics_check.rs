@@ -58,6 +58,26 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the [privacy] mask_credentials config flag",
     ),
     (
+        "protocol/mod.rs",
+        "OVERSIZED_MESSAGES",
+        "a counter of messages skipped by their length (a number)",
+    ),
+    (
+        "protocol/mod.rs",
+        "STATE_DROPS",
+        "a counter of parser-state budget drops (a number)",
+    ),
+    (
+        "protocol/mod.rs",
+        "STATE_HELD",
+        "bytes of parser state held, a number (a thread-local one in tests)",
+    ),
+    (
+        "protocol/mod.rs",
+        "STATE_BUDGET_LIMIT",
+        "the test-only parser-state budget limit (a number)",
+    ),
+    (
         "scope_select.rs",
         "POD_UNRESOLVED",
         "counters of pod_filter resolutions that left a pod uncaptured (numbers, never names)",

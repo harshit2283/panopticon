@@ -989,6 +989,13 @@ impl ProtocolParser for Http2Parser {
     fn uncertain(&self) -> bool {
         self.client.headers_lost || self.server.headers_lost
     }
+
+    /// No frame of the client side is partly buffered or being dropped
+    /// (audit L3): a client preface found here is not the inside of a
+    /// DATA payload.
+    fn at_client_boundary(&self) -> bool {
+        self.client.buf.is_empty() && self.client.discard == 0
+    }
 }
 
 /// The name of an HTTP/2 error code (RFC 9113 §7); `unknown` for any
@@ -1145,9 +1152,13 @@ mod tests {
     }
 
     /// Codex R7 #2: a segment starting with the preface bytes in the middle
-    /// of a connection (here the payload of a DATA frame whose header came
-    /// first, or after a recorded loss) replaces the parser but never
-    /// clears the uncertainty: the replacement is latched.
+    /// of a connection never clears the uncertainty. After a recorded loss
+    /// the preface (at a frame boundary) replaces the parser, latched.
+    /// Inside a DATA payload whose header came first it is payload: the
+    /// parser, mid-frame, is not replaced and its framing stays proven, so
+    /// the next stream is read as any stream of a connection seen from its
+    /// start (audit L3: replacing it there let one user's body blind the
+    /// connection's other streams for its life).
     #[test]
     fn test_preface_mid_stream_never_clears_the_latch() {
         use crate::protocol::fsm::{ConnectionFsmManager, FsmResult};
@@ -1186,8 +1197,9 @@ mod tests {
         req.extend_from_slice(&data[..FRAME_HEADER_SIZE]);
         m.process_packet(1, Direction::Egress, &req, 1);
         m.process_packet(1, Direction::Egress, &data[FRAME_HEADER_SIZE..], 2);
+        assert!(!m.connection_state(1).is_some_and(|s| s != "streaming"));
         let out = new_stream(&m, 3);
-        assert!(!out.contains("s7Kf"), "{out}");
+        assert!(out.contains("s7Kf"), "not replaced, framing proven: {out}");
 
         // A loss recorded, then the preface at a frame boundary.
         let m = ConnectionFsmManager::new(4);

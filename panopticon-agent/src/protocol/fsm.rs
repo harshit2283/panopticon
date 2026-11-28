@@ -164,6 +164,11 @@ pub trait ProtocolFsm: Send {
     fn uncertain(&self) -> bool {
         false
     }
+
+    /// See [`ProtocolParser::at_client_boundary`].
+    fn at_client_boundary(&self) -> bool {
+        true
+    }
 }
 
 pub struct ProtocolFsmAdapter {
@@ -241,6 +246,10 @@ impl ProtocolFsm for ProtocolFsmAdapter {
 
     fn uncertain(&self) -> bool {
         self.parser.uncertain()
+    }
+
+    fn at_client_boundary(&self) -> bool {
+        self.parser.at_client_boundary()
     }
 }
 
@@ -684,7 +693,12 @@ impl ConnectionFsmManager {
         // else a client preface means a new HTTP/2 connection may have
         // started; its frames and HPACK state must not be read as a
         // continuation of the old one, so the parser is replaced, latched:
-        // the preface bytes can be the inside of a DATA payload. A new
+        // the preface bytes can be frame-aligned bytes the client wrote.
+        // Only where a client frame may start, though: in the middle of a
+        // frame (a DATA payload whose bytes are a preface, aligned to a
+        // segment by one user of a shared connection) they are payload,
+        // and replacing the parser there would blind every other stream
+        // of the connection for its life (audit L3). A new
         // connection reusing a TLS key gets a new entry only when the
         // library created a new object at that address (`EventType::TlsNew`:
         // `SSL_new`), never by its bytes; a reused Go `*tls.Conn` address
@@ -696,7 +710,7 @@ impl ConnectionFsmManager {
             Direction::Ingress => 1,
         };
         let first = !entry.fed[side] && !entry.lost;
-        if preface && !first && direction == Direction::Egress {
+        if preface && !first && direction == Direction::Egress && entry.fsm.at_client_boundary() {
             self.replace_parser(entry);
             entry.fin = [false; 2];
             entry.fsm.joined_late();
@@ -1716,6 +1730,53 @@ mod tests {
         drop(entry);
         assert_ne!(fsm_ptr(&m), before, "the parser was replaced");
         assert!(m.connections.get(&1).unwrap().fsm.directions_from_role());
+    }
+
+    /// Audit L3: on a shared HTTP/2 connection one user's request body is
+    /// sized so that a segment starts, inside its DATA payload, with a
+    /// client preface. The parser is mid-frame there, so the bytes are
+    /// payload: it is not replaced (nor latched), and the next stream on
+    /// the connection still exports its path.
+    #[test]
+    fn preface_inside_a_data_payload_does_not_replace_the_parser() {
+        let pri = super::super::detect::HTTP2_PREFACE;
+        let (mut ce, mut se) = (hpack::Encoder::new(), hpack::Encoder::new());
+        let (client, server) = ((0x0A00_0002, 51000), (0x0A00_0001, 8080));
+        let m = ConnectionFsmManager::new(4);
+        m.get_or_create_with_server(1, Protocol::Http2, Some(server));
+        let req = |enc: &mut hpack::Encoder<'static>, sid, path: &str, flags: u8| {
+            let h = enc.encode(
+                [(":method", "POST"), (":path", path), (":scheme", "https")]
+                    .iter()
+                    .map(|(k, v)| (k.as_bytes(), v.as_bytes())),
+            );
+            h2_frame(0x1, 0x4 | flags, sid, &h)
+        };
+        let mut start = pri.to_vec();
+        start.extend(h2_frame(0x4, 0, 0, &[]));
+        start.extend(req(&mut ce, 1, "/upload", 0));
+        let mut payload = vec![b'a'; 10];
+        payload.extend_from_slice(pri);
+        payload.extend(vec![b'b'; 66]);
+        let data = h2_frame(0x0, 0x1, 1, &payload); // DATA, END_STREAM
+        start.extend_from_slice(&data[..9 + 10]);
+        m.process_packet_from(1, client, Direction::Egress, &start, 1);
+        m.process_packet_from(1, client, Direction::Egress, &data[9 + 10..], 2);
+        assert!(!m.connections.get(&1).unwrap().fsm.uncertain(), "not latched");
+        let status = |enc: &mut hpack::Encoder<'static>, sid| {
+            let h = enc.encode([(b":status".as_slice(), b"200".as_slice())]);
+            h2_frame(0x1, 0x4 | 0x1, sid, &h)
+        };
+        let paths = |r: Option<FsmResult>| match r {
+            Some(FsmResult::Messages(m)) => m.into_iter().map(|m| m.path).collect::<Vec<_>>(),
+            Some(FsmResult::MessageComplete(m)) => vec![m.path],
+            _ => vec![],
+        };
+        let first = paths(m.process_packet_from(1, server, Direction::Ingress, &status(&mut se, 1), 3));
+        assert_eq!(first, vec![Some("/upload".to_string())]);
+        m.process_packet_from(1, client, Direction::Egress, &req(&mut ce, 3, "/next", 0x1), 4);
+        let next = paths(m.process_packet_from(1, server, Direction::Ingress, &status(&mut se, 3), 5));
+        assert_eq!(next, vec![Some("/next".to_string())]);
     }
 
     /// A Write that begins inside a DATA payload whose bytes are a client

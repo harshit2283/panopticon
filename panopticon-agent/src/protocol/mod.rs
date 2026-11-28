@@ -321,6 +321,14 @@ pub trait ProtocolParser: Send {
     fn uncertain(&self) -> bool {
         false
     }
+
+    /// The next byte from the client is where a message (an HTTP/2
+    /// frame) may start: nothing of one is buffered or being dropped.
+    /// Anywhere else bytes that look like a connection's start are the
+    /// inside of a message.
+    fn at_client_boundary(&self) -> bool {
+        true
+    }
 }
 
 // ── Parser state bounds (audit M5, M6) ───────────────────────────────────

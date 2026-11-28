@@ -679,10 +679,21 @@ impl AmqpParser {
                 let code = r.u16().unwrap_or(0);
                 let text = r.shortstr().unwrap_or_default();
                 let status = if code == 200 { 0 } else { u32::from(code) };
-                let pending = self
-                    .channels
-                    .remove(&channel)
-                    .and_then(|mut ch| ch.pending.pop_front());
+                // On an unsynced side this "close" may be bytes of a body
+                // (audit L6): it answers the pending request it finds, as
+                // a reply would (scrubbed, as every message of that side
+                // is), but tears down nothing the other side is
+                // assembling: no channel is dropped.
+                let unsynced = self.side(direction).unsynced;
+                let pending = if unsynced {
+                    self.channels
+                        .get_mut(&channel)
+                        .and_then(|ch| ch.pending.pop_front())
+                } else {
+                    self.channels
+                        .remove(&channel)
+                        .and_then(|mut ch| ch.pending.pop_front())
+                };
                 let mut m = match pending {
                     Some(p) => {
                         let mut m = p.msg;
@@ -696,7 +707,7 @@ impl AmqpParser {
                 m.status = Some(status);
                 m.headers.push(("reply_text".into(), text));
                 out.push(m);
-                if class_id == 10 {
+                if class_id == 10 && !unsynced {
                     self.channels.clear();
                 }
             }
@@ -716,8 +727,9 @@ impl AmqpParser {
                     // Server-named queue.
                     m_out.path = r.shortstr();
                 }
-                if (c, m) == (20, 41) || (c, m) == (10, 51) {
-                    // Client-initiated close: the channel is gone.
+                if ((c, m) == (20, 41) || (c, m) == (10, 51)) && !self.side(direction).unsynced {
+                    // Client-initiated close: the channel is gone (not on
+                    // an unsynced side's word: audit L6).
                     if c == 10 {
                         self.channels.clear();
                     } else {
@@ -1109,6 +1121,32 @@ mod tests {
         );
         assert_eq!(m[0].content_type.as_deref(), Some("application/json"));
         assert_eq!(m[0].request_size_bytes, body.len() as u64);
+    }
+
+    /// Audit L6: once the server side lost sync, a "Channel.Close" or
+    /// "Connection.Close" read there may be bytes of a delivered body. It
+    /// does not drop the client's publish being assembled on that channel.
+    #[test]
+    fn close_on_an_unsynced_side_drops_no_client_state() {
+        for (class, closing) in [(20u16, 40u16), (10, 50)] {
+            let mut p = connected();
+            let mut args = 0u16.to_be_bytes().to_vec();
+            args.extend(s("x"));
+            args.extend(s("rk"));
+            args.push(0);
+            let mut start = method(1, 60, 40, &args);
+            start.extend(header(1, 10, Some("text/plain")));
+            start.extend(frame(FRAME_BODY, 1, b"abcd"));
+            assert!(msgs(p.feed(&start, Direction::Egress, 1)).is_empty());
+            p.server.unsynced = true;
+            let mut close = 200u16.to_be_bytes().to_vec();
+            close.extend(s("bye"));
+            close.extend([0, 0, 0, 0]);
+            p.feed(&method(1, class, closing, &close), Direction::Ingress, 2);
+            let m = msgs(p.feed(&frame(FRAME_BODY, 1, b"efghij"), Direction::Egress, 3));
+            assert_eq!(m.len(), 1, "{class}.{closing}");
+            assert_eq!(m[0].request_text.as_deref(), Some("abcdefghij"));
+        }
     }
 
     /// Audit M5: past the process's parser-state budget a body keeps no
