@@ -16,6 +16,10 @@ mod scope_loader;
 #[allow(dead_code)]
 mod go_read;
 
+#[path = "../src/platform/tls_links.rs"]
+#[allow(dead_code)]
+mod tls_links;
+
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -4095,4 +4099,138 @@ fn tls_copied_up_file_attached_again() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
     println!("COPYUP OK");
+}
+
+static RELEASE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stand-in for `SSL_write` for the release test (a static of its own,
+/// see `panop_test_ssl_write_plain2`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn panop_test_ssl_write_release(_ssl: u64, _buf: *const u8, num: i32) -> i32 {
+    std::hint::black_box(&RELEASE_CALLS).store(3, std::sync::atomic::Ordering::Relaxed);
+    std::hint::black_box(num)
+}
+
+/// The agent's descriptors that hold a uprobe: perf events and BPF links.
+fn probe_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            std::fs::read_link(e.path()).is_ok_and(|l| {
+                let l = l.to_string_lossy();
+                l.contains("perf_event") || l.contains("bpf_link")
+            })
+        })
+        .count()
+}
+
+/// Release of a TLS attach (tls_links.rs `detach_tls_links`, what the
+/// scanner runs when proc_scanner.rs `Attached::release_unused` releases
+/// one): an `SSL_write` stand-in with its return probe and entry probe
+/// attached as the agent attaches them (return first) emits one record per
+/// call; after the release it emits none and the probes' descriptors are
+/// closed; attached again, it emits once per call (no copy left behind).
+/// Standalone: needs root, no fixture.
+#[test]
+#[ignore = "needs root on a Linux lab kernel"]
+fn tls_release_detaches() {
+    use aya::programs::uprobe::{UProbeAttachLocation, UProbeAttachPoint};
+    let _lab = LAB.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/panopticon-ebpf"));
+    let mut ebpf = EbpfLoader::new().load(bytes).expect("object and maps load");
+    set(&mut ebpf, CONFIG_CAPTURE_ENABLED, 1);
+    set(&mut ebpf, CONFIG_USE_RINGBUF, 1);
+    set(&mut ebpf, CONFIG_RING_SHARD_MASK, 0);
+    set(&mut ebpf, CONFIG_SCOPE_GEN, 1);
+    set(&mut ebpf, CONFIG_SCOPE_MODE, 0); // unscoped full: writes emit at entry
+    let mut ring = RingBuf::try_from(ebpf.take_map("DATA_EVENTS_0").unwrap()).unwrap();
+    for prog in ["ssl_write_ret", "ssl_write_entry"] {
+        let p: &mut aya::programs::UProbe = ebpf.program_mut(prog).unwrap().try_into().unwrap();
+        p.load().unwrap();
+    }
+    let me = std::process::id();
+    let attach = |ebpf: &mut Ebpf| -> tls_links::TlsLinks {
+        let mut links = tls_links::LinkIds::new();
+        for prog in ["ssl_write_ret", "ssl_write_entry"] {
+            let p: &mut aya::programs::UProbe = ebpf.program_mut(prog).unwrap().try_into().unwrap();
+            let id = p
+                .attach(
+                    UProbeAttachPoint {
+                        location: UProbeAttachLocation::Symbol("panop_test_ssl_write_release"),
+                        cookie: None,
+                    },
+                    "/proc/self/exe",
+                    Some(me),
+                )
+                .unwrap();
+            links.push((prog.to_string(), id));
+        }
+        tls_links::TlsLinks {
+            links,
+            file: Some(tls_links::KeptFile::new(
+                File::open("/proc/self/exe").unwrap(),
+                None,
+                &[],
+            )),
+        }
+    };
+    let call = std::hint::black_box(
+        panop_test_ssl_write_release as extern "C" fn(u64, *const u8, i32) -> i32,
+    );
+    let count = |ring: &mut RingBuf<MapData>| {
+        drain_tls(ring)
+            .iter()
+            .filter(|e| e.payload_bytes() == b"release!")
+            .count()
+    };
+    let base = probe_fds();
+    let _ = drain_tls(&mut ring);
+
+    let links = attach(&mut ebpf);
+    assert_eq!(
+        links.state(),
+        tls_links::FileState::UNCHANGED,
+        "the test binary is on disk, unchanged"
+    );
+    let held = probe_fds();
+    assert!(
+        held > base,
+        "the probes hold descriptors ({base} -> {held})"
+    );
+    for _ in 0..3 {
+        call(0x6300, b"release!".as_ptr(), 8);
+    }
+    assert_eq!(count(&mut ring), 3, "attached: one record per call");
+
+    assert_eq!(
+        tls_links::detach_order(links.links.iter().map(|(p, _)| (p.clone(), ())).collect())
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect::<Vec<_>>(),
+        ["ssl_write_entry", "ssl_write_ret"],
+        "the entry probe goes before its return probe"
+    );
+    assert_eq!(tls_links::detach_tls_links(&mut ebpf, links), (2, 0));
+    assert_eq!(
+        probe_fds(),
+        base,
+        "released: the probes' descriptors are closed"
+    );
+    for _ in 0..3 {
+        call(0x6300, b"release!".as_ptr(), 8);
+    }
+    assert_eq!(count(&mut ring), 0, "released: nothing emitted");
+
+    let links = attach(&mut ebpf);
+    for _ in 0..3 {
+        call(0x6300, b"release!".as_ptr(), 8);
+    }
+    assert_eq!(count(&mut ring), 3, "attached again: one record per call");
+    assert_eq!(tls_links::detach_tls_links(&mut ebpf, links), (2, 0));
+    assert_eq!(probe_fds(), base);
+    println!(
+        "RELEASE OK: detached probes emit nothing, their descriptors closed; reattach emits once"
+    );
 }

@@ -399,7 +399,10 @@ production-hardened compliance platform.
   - OpenSSL via a shared `libssl` (including the `_ex` API) is validated
     against ground truth: 100% recall from both client and server processes
     (`tests/oracle/run_tls.sh`). Statically linked TLS libraries are not
-    found. A workload's mapped file is first pinned without being opened
+    found: an official nodejs.org `node` binary (OpenSSL linked in) is
+    not captured (v22.12.0, 2026-11-28: no record of its HTTPS client or
+    server, while a Python client of the same server, on the shared
+    `libssl`, was). A workload's mapped file is first pinned without being opened
     (`O_PATH`, resolved inside the workload's own root with `openat2`; a
     kernel without `openat2` gets no workload file opened, and every lab
     kernel, RHEL 8.10 included, has it), and that same file is opened for
@@ -467,9 +470,46 @@ production-hardened compliance platform.
     anonymous device, which can forge an attached key on kernels whose
     maps show the overlay's inode (needs `/dev/fuse` and user namespaces,
     denied by default Docker and Kubernetes); copies that grow with every
-    ctime change, whose cookies repeat past 63 on one uprobe; and a
-    process still running a deleted (replaced) library, skipped until it
-    restarts.
+    ctime change while processes still map the file, whose cookies repeat
+    past 63 on one uprobe; and a process still running a deleted
+    (replaced) library, skipped until it restarts.
+  - An attach is released (probes detached, key forgotten) only when, for
+    two scans in a row, the filesystem its file lives on is mounted in no
+    live mount namespace (its container ended) or the file was unlinked,
+    and no process maps it in any executable mapping, deleted ones
+    included; or at once when the code at a probe offset was rewritten
+    (ADR-014 gives the exact rule). The mount is read from the attached
+    file itself before the attach, so a process that exits during its
+    attach (a one-shot client) is released with its container too. An
+    ended container's attach stays until the container is removed, not
+    when it stops, while some namespace still mounts its filesystem: an
+    observer with the host root bind-mounted `rprivate` (`-v /:/host`),
+    or the btrfs and vfs storage drivers. Host files on disk stay attached for the
+    agent's life, as before, whichever process they were attached for (a
+    `libssl` only cron jobs or a sandboxed service load included); a
+    container's while it runs; a replaced library while old processes
+    still run it. Container churn no longer grows the agent's uprobes and
+    descriptors: unit-tested with 10,000 containers in sequence (two
+    attaches kept, against 10,000 and 70,000 probes before), and measured
+    on 6.8 with 40 short-lived processes each on its own libssl copy,
+    deleted after use (all 40 released, at most 9 attaches at once,
+    descriptors 107 to 116 after; before, 163 to 642 and nothing
+    released), while a copy that stays on disk, loaded by one short run,
+    stayed attached and covered the next run. Each attach keeps
+    its file open (one descriptor). Bounded at 4,096 attaches and 65,536
+    probes; past either, new TLS files are not attached
+    (`panopticon_tls_attach_refused_full_total`) until others are
+    released. Detach on a real kernel (no emission after, descriptors
+    closed, a re-attach emits once) is the lab test
+    `tls_release_detaches`, and release under real container churn
+    `tests/oracle/run_tls_churn.sh` (`docker run --rm` containers of a Go
+    TLS image beside a long-running one, killed after a scan, and
+    containers whose process is killed as soon as its attach begins: on
+    6.8, 10 and 20 of them, all 30 churn attaches released, at most two
+    above the baseline at once, uprobe descriptors back to the baseline,
+    the long-running container attached once; the previous build kept 7
+    of the 20 whose process was gone, with 357 extra descriptors); both
+    run on 6.8 so far.
   - TLS exchanges carry their socket addresses and join the service graph:
     validated via the `sock_send/recv_length` tracepoints (kernel 6.3+) and
     via the fentry fallback (RHEL 8 and 9); the kprobe fallback for kernels

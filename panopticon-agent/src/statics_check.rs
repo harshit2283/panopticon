@@ -53,6 +53,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "per-binary TLS verdicts from ELF files on disk, not from traffic",
     ),
     (
+        "platform/proc_scanner.rs",
+        "TLS_ATTACH_COUNTS",
+        "counters of TLS uprobe attaches kept, released and refused (numbers, never names)",
+    ),
+    (
         "export/otlp.rs",
         "OFFSET",
         "the monotonic-to-wall clock offset",
