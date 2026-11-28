@@ -34,8 +34,10 @@ mutable per-release status table.
 - Multi-kernel CI is a load-and-capture smoke layer on upstream (mainline)
   kernels, not exhaustive protocol correctness across every kernel: 5.4 must
   be refused, 5.10 to 6.8 must load and capture one request; its 5.14 leg is
-  upstream, not RHEL 9. Use `docs/CURRENT-STATE.md` for the current validated
-  kernel and platform coverage.
+  upstream, not RHEL 9. Upstream 5.10 is refused at load today
+  (`docs/CURRENT-STATE.md`, "Linux kernel support"), so that leg fails.
+  Use `docs/CURRENT-STATE.md` for the current validated kernel and platform
+  coverage.
 
 ## TLS Constraints
 

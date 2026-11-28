@@ -255,8 +255,9 @@ production-hardened compliance platform.
 
 - Linux kernel support:
   - Validated: upstream 5.15, 6.8 and 7.0, and RHEL 8.10 (4.18) and 9.8
-    (5.14) with their backports. Unscoped capture loads on upstream 5.8+
-    (5.8-5.14 not validated, below). The restricted modes need more:
+    (5.14) with their backports. Unscoped capture is meant to load on
+    upstream 5.8+, but 5.8-5.14 is not validated and upstream 5.10 is
+    measured to refuse (below). The restricted modes need more:
     every one needs the kTLS key-install marker (an fentry program calling
     `bpf_sk_storage_get`, upstream 5.11+), and `pid_filter` also the
     accept hook (fexit `inet_csk_accept`, which also calls
@@ -272,9 +273,15 @@ production-hardened compliance platform.
     to load (ring buffer, 5.5+ helpers) but is not validated: no lab gate
     kernel is in that range, those kernels lack attach cookies (so the
     `_dedup` TLS probes fall back), and verifier headroom there is
-    unmeasured. `multi-kernel.yml` now runs a load-and-capture smoke on
-    upstream 5.10 and 5.14 (added, not yet run in CI); until it passes this
-    range is partial, not supported.
+    unmeasured. `multi-kernel.yml` runs a load-and-capture smoke on
+    upstream 5.10 and 5.14. On the build VM (2026-11-28, under virtme-ng
+    without KVM, as the workflow runs it) 5.14.21 loaded and captured, and
+    5.10.275 refused to start: `scope_skb_ingress` does not load (verifier:
+    "BPF_STX uses reserved fields", i.e. its `BPF_ADD|BPF_FETCH` atomics,
+    upstream 5.12+ from upstream history). So unscoped capture does not
+    load on upstream 5.10 today, and the 5.8+ floor above is unproven below
+    5.12. Not yet run in CI; until both legs pass this range is partial,
+    not supported.
   - RHEL 8 and 9 are supported: their 4.18 and 5.14 kernels carry the BPF
     ring buffer and 5.5+ probe-read helpers. Measured on Rocky Linux 8.10
     (4.18.0-553) and 9.8 (5.14.0-687), SELinux enforcing with no AVC denials
@@ -399,7 +406,8 @@ production-hardened compliance platform.
   - Upstream 4.15-5.7 is unsupported: the PerfEventArray fallback exists
     in code, but the object always creates a RingBuf map and uses 5.5+
     helpers, so it fails to load or is refused. `multi-kernel.yml` checks
-    that upstream 5.4 is refused (added, not yet run in CI).
+    that upstream 5.4 is refused (passed on the build VM 2026-11-28: no BPF
+    ring buffer; not yet run in CI).
   - ARM64 support exists but validation remains limited; no arm64 image yet.
 - TLS plaintext capture:
   - OpenSSL via a shared `libssl` (including the `_ex` API) is validated
@@ -851,7 +859,15 @@ production-hardened compliance platform.
   - Multi-kernel coverage is a load-and-capture smoke layer on upstream
     kernels (5.4 must be refused; 5.10, 5.14, 5.15, 6.1 and 6.8 must load
     and capture one known HTTP/1.1 request), not complete feature
-    validation. Its 5.14 leg is upstream mainline, not RHEL 9.
+    validation. Its 5.14 leg is upstream mainline, not RHEL 9. Each leg
+    boots the Ubuntu mainline image together with its modules package:
+    virtme-ng mounts the host rootfs over 9p, and 9p, 9pnet_virtio and
+    overlayfs are modules in those configs. Until 2026-11-28 the job
+    fetched the image alone, so every leg panicked at boot ("VFS: Unable
+    to mount root fs") and the smoke never ran. On the build VM
+    (2026-11-28) 5.4 is refused and 5.14, 5.15, 6.1 and 6.8 load and
+    capture; 5.10 fails, refused at load (see "Linux kernel support"
+    above). Not yet run in CI.
   - The scope, sampling, overlay and kernel-matrix suites run in the lab
     gate only (see "The lab gate"), not in any workflow.
 

@@ -81,6 +81,9 @@ jobs:
           pip install virtme-ng
           cargo +${{ env.BPF_TOOLCHAIN }} install bpf-linker --locked --version ${{ env.BPF_LINKER_VERSION }}
 
+      # Fetches the image and the modules packages; exports KERNEL_IMAGE
+      # (boot/vmlinuz-KVER under /tmp/kernel, next to lib/modules/KVER). vng
+      # needs the modules: 9p and overlayfs are modules in these configs.
       - name: Download kernel
         env:
           KERNEL_VERSION: ${{ matrix.kernel }}
@@ -99,7 +102,7 @@ jobs:
           EXPECT: ${{ matrix.expect }}
         run: |
           set -o pipefail
-          vng --run /tmp/kernel/vmlinuz \
+          vng --run "$KERNEL_IMAGE" \
             --disable-kvm \
             --disable-microvm \
             --user root \

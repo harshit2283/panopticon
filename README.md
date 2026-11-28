@@ -60,7 +60,7 @@ current release report.
 | Capability | MVP Status | Notes |
 |---|---|---|
 | Linux x86_64 on upstream kernel 5.15+ | Supported | Validated by the lab gate on 5.15, 6.8 and 7.0 ([current state](docs/CURRENT-STATE.md), "The lab gate"). Every mode, restricted ones included. |
-| Linux x86_64 on upstream kernel 5.8-5.14 | Partial | Unscoped capture is expected to load (BPF ring buffer, 5.5+ helpers) but not validated: no lab gate kernel in this range, and these kernels lack attach cookies. Restricted modes (`pid_filter`, `cgroup_filter`/`pod_filter`, `connection_sample`, `head_only`) need upstream 5.11+ and `pid_filter` 5.12+ (tracing programs calling `bpf_sk_storage_get` and `bpf_get_socket_cookie`; versions from upstream history, not measured); below that the agent refuses them at start. The multi-kernel workflow adds a load-and-capture smoke on 5.10 and 5.14 (added, not yet run in CI). |
+| Linux x86_64 on upstream kernel 5.8-5.14 | Partial | Unscoped capture is expected to load (BPF ring buffer, 5.5+ helpers) but not validated: no lab gate kernel in this range, and these kernels lack attach cookies. Restricted modes (`pid_filter`, `cgroup_filter`/`pod_filter`, `connection_sample`, `head_only`) need upstream 5.11+ and `pid_filter` 5.12+ (tracing programs calling `bpf_sk_storage_get` and `bpf_get_socket_cookie`; versions from upstream history, not measured); below that the agent refuses them at start. The multi-kernel workflow runs a load-and-capture smoke on 5.10 and 5.14: on a VM 5.14 loads and captures, and 5.10 is refused (`scope_skb_ingress` uses `BPF_ADD\|BPF_FETCH` atomics, upstream 5.12+); not yet run in CI. |
 | RHEL 8 / 9 (Rocky Linux 8.10 on 4.18, 9.8 on 5.14) | Supported | Red Hat backports the BPF ring buffer and the 5.5+ probe-read helpers. On 8.10 the messaging, protocol and TLS oracles pass at the default config (the 2026-11-28 lab gate, a manual run whose results are not committed; see "The lab gate" in [current state](docs/CURRENT-STATE.md); Kafka under the stricter past-body-cap rule with the deterministic Kafka workload), AMQP deliveries included (AMQP, Kafka and every protocol but HTTP/1.1 capture whole packets by default, `raise_packet_cap`). On 9.8 the eBPF program matrix (`scope_attach`) loads and the capture-scope oracle passes; the HTTP, HTTPS, protocol and messaging oracles (Kafka, AMQP, DNS 100%) pass in the 2026-11-28 lab gate. Kafka fetch records past the export body cap (`max_body_bytes`) are not exported by design and are reported apart by the messaging oracle when their place past the cut is proven, by the pads of the records before them or, when the run lost nothing, as the records after the cut (see [current state](docs/CURRENT-STATE.md)). |
 | Linux x86_64 on upstream kernel 4.15-5.7 | Unsupported | A PerfEventArray fallback path exists, but the eBPF object always creates a RingBuf map and uses 5.5+ helpers, so it fails to load or is refused on kernels without them. |
 | Linux ARM64 | Partial | Build/runtime path exists, but validation coverage is still limited. |
@@ -173,7 +173,10 @@ The multi-kernel workflow is a load-and-capture smoke layer on upstream
 (Ubuntu mainline) kernels under virtme-ng: 5.4 must be refused, and 5.10,
 5.14 (upstream, no RHEL backports), 5.15, 6.1 and 6.8 must load and capture a
 known HTTP/1.1 request. It checks no scope rule, TLS path or protocol beyond
-that request.
+that request. Each leg boots the mainline image with its modules package (the
+guest mounts the host over 9p, a module in those configs). On a VM 5.4 is
+refused and 5.14, 5.15, 6.1 and 6.8 pass; 5.10 fails, refused at load (see
+`docs/CURRENT-STATE.md`); not yet run in CI.
 
 ## Security Guidance
 
