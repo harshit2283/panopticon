@@ -15,6 +15,11 @@ dashmap = { version = "6", default-features = false }
 tracing = "0.1"
 httparse = { version = "1", default-features = false }
 hpack = { package = "hpack-patched", version = "0.3.0", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
+regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
+zeroize = { version = "1", features = ["derive"] }
+arc-swap = { version = "1", default-features = false }
 panopticon-common = { path = "../panopticon-common" }
 
 # Standalone workspace: the fuzz crate is built with nightly + sanitizers and

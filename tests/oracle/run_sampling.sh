@@ -13,7 +13,7 @@
 #                 pid_filter_listener at its default ("acceptor"): bytes
 #                 that reach an accepted socket before accept() returns are
 #                 held in the kernel and released to the listed acceptor
-#                 (the pre-accept hold, DESIGN §3.1), so every HTTP
+#                 (the pre-accept hold, ADR-014), so every HTTP
 #                 connection is captured from offset 0 and every exchange
 #                 is exported with method and path (all of them, not a
 #                 recall); TLS (uprobes, in the process) at full recall;
@@ -121,7 +121,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=oracle \
 # first byte only on a listener a listed process created under the agent,
 # and drops the bytes before accept() on one that predates it. Under the
 # default acceptor rule (pid_servers) the bytes before accept() are held
-# in the kernel on any listener (the pre-accept hold, DESIGN §3.1). The
+# in the kernel on any listener (the pre-accept hold, ADR-014). The
 # servers also start inside their own cgroup, so their sockets carry it for
 # life (cgroup_filter). The hold-until-ready is a shell that execs the
 # server, so $! stays the server's pid.

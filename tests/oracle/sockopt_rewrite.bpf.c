@@ -1,7 +1,7 @@
 // A foreign cgroup/setsockopt program that rewrites a call's level and
 // option: setsockopt(SOL_TCP, 1000, buf) becomes setsockopt(SOL_TLS,
 // TLS_RX, buf), so a kTLS key is installed by a call the application made
-// at another level (DESIGN T-21: the key-install marker sees the level the
+// at another level (T-21: the key-install marker sees the level the
 // kernel goes on with). Used by panopticon-agent/tests/scope_attach.rs
 // (SOCKOPT_REWRITE_OBJ). Build:
 //   clang-18 -O2 -g -target bpf -I/usr/include/x86_64-linux-gnu -c sockopt_rewrite.bpf.c

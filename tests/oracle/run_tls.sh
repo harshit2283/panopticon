@@ -18,7 +18,9 @@
 # a latched TLS key in full). Every TLS key starts latched, so HTTP/2 over
 # TLS decodes no header (docs/adr/ADR-014-cgroup-skb-capture-scope.md):
 # both go-h2 stacks report recall without gating it, and are gated instead
-# (score.py --withheld) on no raw PII in the export, on no record matching a
+# (score.py --withheld --min-records=MIN_RECALL) on at least MIN_RECALL of
+# the requests exported as HTTP/2 records in each process view, on no raw
+# PII in the export, on no record matching a
 # request (its path decoded), and on no record of any protocol carrying a
 # path, status, content type or header. go-h2 also checks that
 # no address was reused (tls_conns.py --distinct), go-h2-reuse that no
@@ -145,11 +147,11 @@ for stack in $STACKS; do
   case $stack in
     go-h2)
       "$PY" -I "$HERE/tls_conns.py" "$D/truth.jsonl" "$D/server_conns.txt" --distinct || status=1
-      gate=(0 --withheld) ;;
+      gate=(0 --withheld "--min-records=$MIN_RECALL") ;;
     go-h2-reuse)
       "$PY" -I "$HERE/tls_conns.py" "$D/truth.jsonl" "$D/server_conns.txt" \
         --reused-latched "$D/client.jsonl" || status=1
-      gate=(0 --withheld) ;;
+      gate=(0 --withheld "--min-records=$MIN_RECALL") ;;
   esac
   for view in client server; do
     echo "== $stack, $view process view"

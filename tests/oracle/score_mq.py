@@ -23,7 +23,20 @@ status (Kafka error code, AMQP reply code, DNS rcode); for DNS the query
 type and answers (an IPv4 answer redacted to <IP_V4> by the PII policy
 counts as present); for batched Kafka produce whether every record of the
 batch is in the export; PII visibility; and leaks (raw PII values anywhere in
-the export). Exits non-zero below MIN_RECALL or on any leak.
+the export). With MIN_RECALL, exits non-zero on any leak, or when for any
+operation kind (each gated on its own, so a rare kind such as AMQP
+Basic.Return cannot hide behind the others):
+  - recall is below MIN_RECALL,
+  - method, path or status accuracy, over every matching record (each
+    view), is below MIN_RECALL,
+  - DNS: query-type or answer accuracy (every matching record) is below
+    MIN_RECALL,
+  - PII visibility (operations found that sent PII whose records all carry
+    a PII finding) is below MIN_RECALL;
+and when the client-sent Basic.Ack records are fewer than MIN_RECALL of
+VIEWS (--views, default 1) times the acks sent, or more than that product.
+`test_score_fields.py` checks these gates, `test_score_mq.py` the Kafka
+past-body-cap rule.
 
 Kafka Fetch and the body cap: the agent exports at most `max_body_bytes` of
 a Fetch response's record text (event_loop.rs `scan_with_body_cap`), and
@@ -83,7 +96,7 @@ the file run_messaging.sh passes the agent), else the agent's default
 agent clamps it.
 
 Usage: score_mq.py TRUTH AGENT_JSONL [MIN_RECALL] [--agent-config PATH]
-                   [--metrics PATH]
+                   [--metrics PATH] [--views N]
 """
 import collections
 import json
@@ -110,6 +123,11 @@ agent_config = None
 if "--agent-config" in args:
     at = args.index("--agent-config")
     agent_config = args[at + 1]
+    del args[at:at + 2]
+views = 1
+if "--views" in args:
+    at = args.index("--views")
+    views = int(args[at + 1])
     del args[at:at + 2]
 metrics_path = None
 if "--metrics" in args:
@@ -350,6 +368,7 @@ scored = [t for t in truth if t["kind"] != "count"]
 counts = [t for t in truth if t["kind"] == "count"]
 print(f"{proto}: truth={len(scored)} operations, agent records={len(records)}")
 status = 0
+gate_failures = []
 total_found = total = total_past = 0
 for kind in sorted({t["kind"] for t in scored}):
     ops = [t for t in scored if t["kind"] == kind]
@@ -371,9 +390,10 @@ for kind in sorted({t["kind"] for t in scored}):
     dups = sum(len(seen[t["id"]]) > 1 for t in found)
     nf = max(len(found), 1)
     first = {t["id"]: seen[t["id"]][0] for t in found}
-    verb = sum((first[t["id"]].get("method") or "") == t["verb"] for t in found)
-    path = sum(path_ok(t, first[t["id"]]) for t in found)
-    st = sum((first[t["id"]].get("status") or 0) == t["status"] for t in found)
+    # Fields are checked on every matching record (each view), not the first.
+    verb = sum(all((e.get("method") or "") == t["verb"] for e in seen[t["id"]]) for t in found)
+    path = sum(all(path_ok(t, e) for e in seen[t["id"]]) for t in found)
+    st = sum(all((e.get("status") or 0) == t["status"] for e in seen[t["id"]]) for t in found)
     past_note = (f" lost={ops_n - len(found)} past body cap={len(past)}"
                  if proto == "kafka" and kind == "fetch" else "")
     print(f"  {kind}: recall={len(found)/max(ops_n, 1):.1%} ({len(found)}/{ops_n}){past_note} "
@@ -382,6 +402,12 @@ for kind in sorted({t["kind"] for t in scored}):
         print(f"    past body cap (not exported by design, not counted as lost): {len(past)}: "
               + " ".join(sorted(past, key=lambda i: seq(i.split(":")[-1]))))
     ops = [t for t in ops if t["id"] not in past]
+    if min_recall is not None:
+        if len(found) / max(ops_n, 1) < min_recall:
+            gate_failures.append(f"{kind} recall {len(found)}/{ops_n} below {min_recall:.0%}")
+        for field, ok in (("method", verb), ("path", path), ("status", st)):
+            if found and ok / nf < min_recall:
+                gate_failures.append(f"{kind} {field} accuracy {ok}/{len(found)} below {min_recall:.0%}")
     bad = collections.Counter(
         (t["verb"], first[t["id"]].get("method"), t["status"], first[t["id"]].get("status"))
         for t in found
@@ -406,23 +432,36 @@ for kind in sorted({t["kind"] for t in scored}):
                        for t in batches)
         print(f"    batches with every record exported: {complete}/{len(batches)}")
     if proto == "dns":
-        qt = sum(dict(map(tuple, first[t["id"]].get("headers") or [])).get("qtype") == t["qtype"]
-                 for t in found)
+        qt = sum(all(dict(map(tuple, e.get("headers") or [])).get("qtype") == t["qtype"]
+                     for e in seen[t["id"]]) for t in found)
         # IPv4 answers are redacted to <IP_V4> by the default PII policy.
         def has(text, a):
             return a in text or (IPV4.fullmatch(a) is not None and "<IP_V4>" in text)
-        ans = sum(all(has(first[t["id"]].get("payload_text") or "", a) for a in t["answers"])
+        ans = sum(all(has(e.get("payload_text") or "", a) for e in seen[t["id"]] for a in t["answers"])
                   for t in found)
         print(f"    qtype={qt/nf:.1%} answers={ans/nf:.1%} (IPv4 answers may be redacted)")
-    with_pii = [t for t in ops if t["pii"]]
+        if min_recall is not None and found:
+            for field, ok in (("query type", qt), ("answers", ans)):
+                if ok / nf < min_recall:
+                    gate_failures.append(f"dns {field} accuracy {ok}/{len(found)} below {min_recall:.0%}")
+    with_pii = [t for t in found if t["pii"]]
     if with_pii:
-        flagged = sum(any((e.get("pii") or {}).get("entities") for e in seen[t["id"]])
+        flagged = sum(all((e.get("pii") or {}).get("entities") for e in seen[t["id"]])
                       for t in with_pii)
-        print(f"    PII visibility: flagged in {flagged}/{len(with_pii)} operations that sent PII")
+        print(f"    PII visibility: flagged (in every record) in {flagged}/{len(with_pii)} "
+              f"operations found that sent PII")
+        if min_recall is not None and flagged / len(with_pii) < min_recall:
+            gate_failures.append(f"{kind} PII visibility {flagged}/{len(with_pii)} below {min_recall:.0%}")
 
 for t in counts:
     n = sum(1 for e in records if e.get("method") == t["verb"] and e.get("direction") == "egress")
-    print(f"  {t['verb']} sent by the client: agent={n} truth={t['count']}")
+    # Exact: mq_oracle.py counts each basic_ack it sends (one frame each,
+    # never `multiple`), and the broker's publisher-confirm Basic.Acks are
+    # not client-sent, so they are not counted here.
+    want = views * t["count"]
+    print(f"  {t['verb']} sent by the client: agent={n} truth={t['count']} x {views} view(s)")
+    if min_recall is not None and not min_recall * want <= n <= want:
+        gate_failures.append(f"{t['verb']} records {n} for {t['count']} sent x {views} view(s)")
 
 if untokened:
     print("  records without a token, by method:", dict(untokened.most_common(8)))
@@ -436,3 +475,7 @@ if min_recall is not None and leaks:
     sys.exit(f"{len(leaks)} raw PII values reached the export")
 if min_recall is not None and total_found / max(total, 1) < min_recall:
     sys.exit(f"recall {total_found/max(total,1):.1%} below required {min_recall:.1%}")
+for f in gate_failures:
+    print(f"  FAIL: {f}")
+if gate_failures:
+    sys.exit(f"{len(gate_failures)} gate(s) failed: {gate_failures[0]}")

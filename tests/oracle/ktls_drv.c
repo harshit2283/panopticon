@@ -1,4 +1,4 @@
-// Kernel TLS fixtures for run_scope.sh (DESIGN T-21). One loopback
+// Kernel TLS fixtures for run_scope.sh (T-21). One loopback
 // connection A on PORT, both ends in this process; built static, 64- and
 // 32-bit (the 32-bit build reaches the kernel through the compat paths):
 //

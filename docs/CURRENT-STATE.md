@@ -13,10 +13,21 @@ production-hardened compliance platform.
 
 - Shared ABI types and user-space logic are covered by Rust unit tests.
 - Parser and exporter tests run with `cargo test -p panopticon-agent`.
-- Cleartext integration traffic validates HTTP/1.1, MySQL, PostgreSQL, Redis,
-  and Kafka in the integration harness.
+- The cleartext integration harness (`tests/integration/`) is a smoke check
+  without ground truth: it fails when HTTP/1.1, MySQL, PostgreSQL, Redis or
+  (when its traffic ran) Kafka produces no record, when more than 1% of HTTP
+  records lack a method or path, when no Email or SSN is detected, or when a
+  planted raw PII value reaches the (redacted) export. It measures no recall
+  or field accuracy; the oracles below do.
 - Prometheus and OTLP exporter behavior has unit-test coverage.
-- Host-mode TLS E2E exists for local Linux debugging.
+- Host-mode TLS E2E exists for local Linux debugging. It checks existence
+  only: at least one OpenSSL and one Go TLS record.
+- The oracle scorers' gates have negative controls (`tests/oracle/test_score.py`,
+  `test_score_modes.py`, `test_score_fields.py`, `test_score_mq.py`,
+  `tests/load/test_score_load.py`, `tests/k8s/test_score_k8s.py`): each builds a
+  fixture where a claim is false (a socket's view missing, a field wrong in
+  one view, a planted value in a sink) and checks that the scorer fails.
+  They run in `ci.yml` ("Oracle scorer self-tests").
 - Capture is by `cgroup_skb` programs on the host's cgroup v2 root, the
   only backend: every local socket, in every network namespace, with every
   scope decision made in the kernel per socket
@@ -26,12 +37,22 @@ production-hardened compliance platform.
   load and overhead figures below were measured with TC unless they say
   `cgroup_skb` or name the scope tests, and have not been re-run since.
 - HTTP/1.1 capture is scored against a ground-truth traffic generator on a
-  veth (server-side view, keep-alive, chunked and >4KB bodies): 100% recall
-  across 15,000+ exchanges (`tests/oracle/`, see `BENCHMARKS.md`).
+  veth (keep-alive, chunked and >4KB bodies): 100% recall
+  across 15,000+ exchanges (`tests/oracle/`, see `BENCHMARKS.md`). With
+  `cgroup_skb` each exchange is exported from the client's socket and from
+  the server's; `run.sh` now gates both views (`score.py --views=2`: every
+  request exported exactly twice, so a missing view or a duplicate fails),
+  and method, status and response size over every record. On 6.8
+  (2026-11-28, build VM, 1,000 requests): 100% in both views, 0
+  duplicates, field accuracy 100% over 2,000 records, every POST body
+  captured and redacted in both views.
 - Redis, PostgreSQL (simple, extended, prepared), MySQL (text protocol
   and prepared statements, plaintext) and gRPC are scored the same way:
   100% recall, PII flagged in every request that carried it, and no raw
-  PII values in the export (`tests/oracle/run_protocols.sh`; on 7.0, 6.8,
+  PII values in the export (`tests/oracle/run_protocols.sh`, which now
+  gates PII visibility, the error flag (databases) and `grpc-status` over
+  every record in both views as well as recall; with those gates, 100%
+  on 6.8 on 2026-11-28 at 300 operations; recall on 7.0, 6.8,
   RHEL 9 and RHEL 8 on 2026-11-21; on 5.15 the other protocols were 100%
   that day and gRPC 0%, fixed on 2026-11-22: 100% in three of three runs
   on 5.15, two of two on 6.8 and on 7.0, and three of three on RHEL 8 on
@@ -52,13 +73,26 @@ production-hardened compliance platform.
   in HTTP and OpenSSL TLS traffic (bodies, query strings, headers, a
   Content-Type parameter, an X-Vault-Token, a JWT behind an overlapping
   `access_token=`) and in Redis AUTH / HELLO AUTH and Kafka client ids,
-  searched for in every output (export, raw dump and
-  its pcap conversion, audit log, agent log at debug level, `/metrics`,
+  searched for in every output (export, OTLP spans received by a stand-in
+  collector, `--log-events` lines, raw dump and its pcap conversion
+  (decoded by tshark), audit log, agent log at every level, `/metrics`,
   `/debug/state`): values appear only where the mode allows, recall 100%
   (`tests/oracle/run_modes.sh`, kernel 7.0; on 7.0, 6.8, 5.15 and RHEL 9
   with `cgroup_skb`, where the Redis AUTH / HELLO and Kafka ApiVersions
   legs count 600 records for 300 operations: one per socket, client and
-  server, both on the node).
+  server, both on the node). Not run on RHEL 8. Since 2026-11-28 the run
+  gates export recall in both views of each exchange, PII audit recall per
+  leg and category against what was planted times the views (no cap: a
+  shortfall or an excess fails), the debug-level log in `redacted` and
+  `metrics_only`, OTLP spans and `--log-events` in `full` and `redacted`
+  (each must carry the requests, or its cleanliness proves nothing), and
+  that `metrics_only` refuses to start with `--log-events` or `[otlp]`
+  enabled. With those gates on 6.8 (2026-11-28, build VM, 300 requests per
+  leg) every mode passed: in `redacted` the OTLP spans (22-25 export calls
+  per run), the `--log-events` lines and the debug log held none of 3,829
+  planted values, and the audit log matched exactly (HTTP and TLS legs
+  1,914 Email and 114 SSN detections each, the Kafka and DNS leg 600 Email
+  and 2 SSN).
 - The capture-scope settings are checked the same way, with every sink on
   (`tests/oracle/run_sampling.sh`, on 7.0, 6.8, 5.15, RHEL 9 and RHEL 8,
   2026-11-21): `pid_filter` naming the
@@ -111,7 +145,9 @@ production-hardened compliance platform.
   seen on a VRF device) only with
   `capture_loopback = true` (default false; it covers packets only: TLS
   plaintext over loopback is scoped by process either way). IPv6 is not
-  captured. Large TCP packets (GSO, TSO, GRO) are captured in 4 KiB records
+  captured: the programs drop IPv6 packets and count them in a map no
+  metric exposes; IPv6 TLS plaintext (uprobes) and v4-mapped sockets are
+  untested. Large TCP packets (GSO, TSO, GRO) are captured in 4 KiB records
   up to `max_packet_bytes` (default 16384, at most 65536); bytes past it
   are counted, not captured. That costs kernel time in the sending
   application and ring space: at 200 KB bodies on 200 connections (7.0,
@@ -201,23 +237,38 @@ production-hardened compliance platform.
   from TC's connect / accept probes, are gone; packet events in the raw
   dump carry the kernel's `owner_tgid` / `acceptor_tgid`.
 - All parsers are fuzzed with libFuzzer (`fuzz/`): 16M+ executions without a
-  crash after the fixes in this release.
+  crash after the fixes in this release; the last recorded campaign predates
+  later HTTP/1, PostgreSQL, MySQL and Redis changes, and at 287cb12 the
+  fuzz crate no longer compiled (missing dependencies, a changed
+  `ProtocolFsmAdapter::new`). Fixed 2026-11-28: 30 s runs on the build VM
+  (6.8) gave 1.4M `parsers` and 14.9M `detect` executions without a crash.
+  `ci.yml` now runs each target for 120 s on every change, a regression
+  smoke rather than a campaign (added, not yet run in CI).
 
 ## Partial
 
 - Linux kernel support:
-  - 5.8+ is the supported floor for unscoped capture. The restricted
-    modes need more: every one needs the kTLS key-install marker (an
-    fentry program calling `bpf_sk_storage_get`, upstream 5.11+), and
-    `pid_filter` also the accept hook (fexit `inet_csk_accept`, which
-    also calls `bpf_get_socket_cookie`, upstream 5.12+). The agent
-    refuses the mode at start when they do not load. Those versions come
-    from upstream history: no kernel between 5.8 and 5.14 is in the lab
-    gate, whose lowest upstream kernel is 5.15. The messaging, protocol and TLS oracles
+  - Validated: upstream 5.15, 6.8 and 7.0, and RHEL 8.10 (4.18) and 9.8
+    (5.14) with their backports. Unscoped capture loads on upstream 5.8+
+    (5.8-5.14 not validated, below). The restricted modes need more:
+    every one needs the kTLS key-install marker (an fentry program calling
+    `bpf_sk_storage_get`, upstream 5.11+), and `pid_filter` also the
+    accept hook (fexit `inet_csk_accept`, which also calls
+    `bpf_get_socket_cookie`, upstream 5.12+). The agent refuses the mode
+    at start when they do not load. Those versions come from upstream
+    history, not measured: the lab gate's lowest upstream kernel is 5.15.
+    The messaging, protocol and TLS oracles
     (`run_messaging.sh`, `run_protocols.sh`, `run_tls.sh`) pass on 5.15,
     6.8 and 7.0, and on RHEL 8.10 (2026-11-26, at the default config); the
     program matrix (`scope_attach`) loads on those and RHEL 9.8 (also
-    loaded on 6.18).
+    loaded on 6.18). These were manual lab runs (see "The lab gate").
+  - Upstream 5.8-5.14 (Debian 11 and AL2's 5.10, for example) is expected
+    to load (ring buffer, 5.5+ helpers) but is not validated: no lab gate
+    kernel is in that range, those kernels lack attach cookies (so the
+    `_dedup` TLS probes fall back), and verifier headroom there is
+    unmeasured. `multi-kernel.yml` now runs a load-and-capture smoke on
+    upstream 5.10 and 5.14 (added, not yet run in CI); until it passes this
+    range is partial, not supported.
   - RHEL 8 and 9 are supported: their 4.18 and 5.14 kernels carry the BPF
     ring buffer and 5.5+ probe-read helpers. Measured on Rocky Linux 8.10
     (4.18.0-553) and 9.8 (5.14.0-687), SELinux enforcing with no AVC denials
@@ -307,13 +358,25 @@ production-hardened compliance platform.
     every loss counter 0; AMQP and DNS 100%.
     On RHEL 9 an earlier run had passed (100%, one at 85%) before the
     AMQP fail-closed change; the 2026-11-28 run above is the current one.
+    Open failure: at CI size (300 operations, seed 7) on 6.8 (build VM,
+    2026-11-28) the Kafka leg failed, on main and with the stricter
+    per-kind gates alike: `Fetch` 261/266 (the held cut phase 6 of 11),
+    overall 98.9%, below 99%; `capture_truncated` was 91, so no record
+    could be excused as past the body cap. AMQP and DNS passed every gate
+    (per kind, reply and rcode, DNS type and answers, Ack counts).
+    The messaging oracle now gates each operation kind on its own (recall,
+    method, path or topic, status or error code, PII visibility), DNS
+    query type and answers, and the client's `Basic.Ack` count in both
+    views, not only recall summed over kinds.
   - RHEL 9's `sock:sock_send_length` / `sock_recv_length` tracepoints have a
     different record layout (an extra `common_preempt_lazy_count` field moves
     every field by 8 bytes). The agent checks each tracepoint's tracefs
     `format` against the offsets its programs read and uses fentry instead
     when they differ.
-  - Upstream 4.15-5.7 does not load today: the PerfEventArray fallback exists
-    in code, but the object always creates a RingBuf map and uses 5.5+ helpers.
+  - Upstream 4.15-5.7 is unsupported: the PerfEventArray fallback exists
+    in code, but the object always creates a RingBuf map and uses 5.5+
+    helpers, so it fails to load or is refused. `multi-kernel.yml` checks
+    that upstream 5.4 is refused (added, not yet run in CI).
   - ARM64 support exists but validation remains limited; no arm64 image yet.
 - TLS plaintext capture:
   - OpenSSL via a shared `libssl` (including the `_ex` API) is validated
@@ -670,15 +733,79 @@ production-hardened compliance platform.
     its choosing through a resolver it runs. The audit log records the
     address beside the name (`service_addr`).
   - Kubernetes-aware identity (`namespace/workload`, `svc:namespace/service`,
-    `node:name`) is implemented and tested against a fake API server only;
-    not yet validated on a real cluster.
+    `node:name`) is implemented and tested against a fake API server in
+    unit tests, and on a kind cluster: `.github/workflows/k8s.yml`
+    (`tests/k8s/run_kind.sh`: three kind nodes sharing one kernel, IPv4 +
+    IPv6 dual-stack, a server and a client pod on different workers, the
+    chart's DaemonSet in `redacted` mode) gates cross-node IPv4 attribution
+    of both ends by workload on both nodes and fails if IPv6 starts being
+    captured. Measured on the build VM (Ubuntu 24.04, 6.8, kind v0.24,
+    Kubernetes 1.31) 2026-11-28 (not yet run in CI): IPv4 200/200
+    requests named `k8sora/server` and `k8sora/client` on both nodes; IPv4
+    to an AF_INET6 `[::]` listener (v4-mapped) 200/200 exported and named
+    (reported, not gated); IPv6 0/200 (known gap). A new pod's first
+    traffic is exported without its own workload name until the agent's pod
+    watch has its IP: in a run that sent from the client pod as soon as it
+    started, its first 16 of 200 requests (about 0.7 s) on both nodes
+    carried no `dst_workload`; the job waits 10 s (`SETTLE_SECS`) before
+    sending, so it scores steady-state attribution, not that lag. Not
+    covered: other CNIs, kube-proxy modes, real cloud node images, API
+    scale.
 - CI coverage:
-  - Multi-kernel coverage is a smoke layer, not complete feature validation.
+  - Multi-kernel coverage is a load-and-capture smoke layer on upstream
+    kernels (5.4 must be refused; 5.10, 5.14, 5.15, 6.1 and 6.8 must load
+    and capture one known HTTP/1.1 request), not complete feature
+    validation. Its 5.14 leg is upstream mainline, not RHEL 9.
+  - The scope, sampling, overlay and kernel-matrix suites run in the lab
+    gate only (see "The lab gate"), not in any workflow.
+
+## The lab gate
+
+The kernel-level evidence (the scope rules, sampling, overlay and TLS copy
+rules, the `scope_attach` program matrix, and every oracle on each supported
+kernel) comes from lab VMs, not CI: GitHub runners have one kernel and no
+RHEL. `tests/lab/gate.sh` defines the gate. Run inside a provisioned lab VM
+(`tests/lab/provision.sh`) from a source checkout, it builds or takes the
+artifacts (`-b`), then runs each suite alone with a timeout:
+
+| Suite | What runs |
+|---|---|
+| `matrix` | `scope_attach --ignored` (every program through the verifier, scope and hold rules, TLS copies, Go TLS reads, overlay copy-up) |
+| `unit` | the agent's unit tests, release build |
+| `http`, `modes`, `tls`, `protocols`, `messaging` | `run.sh`, `run_modes.sh`, `run_tls.sh`, `run_protocols.sh`, `run_messaging.sh` (as in CI, at gate sizes) |
+| `sampling` | `run_sampling.sh` (`pid_filter`, pre-accept hold, `connection_sample`, `head_only`, `cgroup_filter`) |
+| `lab` | `scope_lab.py all` (the socket and packet scope tests) |
+| `overlay` | `run_overlay.sh` (TLS probes through overlayfs copies) |
+| `scope` | `run_scope.sh` with no scenario: this host's whole set (`SCENARIOS_V2` with cgroup2, `SCENARIOS_V1` on a cgroup v1 host such as RHEL 8; `run_scope.sh OUT --list` prints it), k3s scenarios included |
+
+`e2e_host`, `e2e_compose` and `integration` run only when named. A suite
+passes only when it exits 0, prints no `SKIP` for a case the gate requires
+on that kernel, and leaves nothing behind (agents, netns, containers, bpffs
+pins, k3s); a dirty VM stops the gate. Required `scope_attach` cases
+(`SCOPE_ATTACH_REQUIRE`): `ktls_rewrite` and `relisten` always, `dedup` on
+upstream 5.15 and later or RHEL 9, `vrf` where the vrf module exists; any other skip prints
+`SKIP <case>` and is listed in the result. A `scope_lab.py` test that ends
+PARTIAL fails unless `ALLOW_PARTIAL` names it, and a suite not run fails
+the gate unless `ALLOW_SKIP` names it. Nothing is retried. The gate exits
+non-zero unless every suite passed, and writes `OUT/summary.md`. A summary
+is a gate result only when the artifacts were built (`-b`) from the same
+clean commit the scripts run from (`ART/BUILT_FROM`; `GATE_SHA` names the
+commit of a source archive without `.git`); otherwise it is marked NOT A
+GATE RESULT and the gate fails.
+
+Results are committed as `docs/gate-results/<sha>-<kernel>.md`, one file per
+VM (`docs/gate-results/README.md`). The gate kernels are upstream 7.0, 6.8
+and 5.15 and Rocky Linux 9.8 (5.14) and 8.10 (4.18). Every dated lab result
+in this document before this script existed (up to and including the
+2026-11-28 runs) was a manual run of the same suites whose logs were not
+committed; those claims cannot be re-verified from the repository until a
+gate result for them is committed.
 
 ## Not Done
 
 - IPv6 capture
-- Kubernetes identity validated on a real cluster (and for IPv6 pods)
+- Kubernetes identity validated on a production cluster (beyond kind), and
+  for IPv6 pods
 - Broad TLS library support beyond the current OpenSSL and partial Go paths
 - Full runtime hot-reload for all tunable settings (a SIGHUP reload that
   changes a setting it does not apply is rejected, naming it)

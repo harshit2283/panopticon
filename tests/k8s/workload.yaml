@@ -1,0 +1,54 @@
+# Server for tests/k8s/run_kind.sh (client-job.yaml is the client).
+# run_kind.sh substitutes SERVER_NODE and IMAGE (a python image).
+#   server  Deployment on SERVER_NODE: HTTP/1.1 on 0.0.0.0:8080 (IPv4) and
+#           on [::]:8086 (an AF_INET6 listener: IPv6, and IPv4 as
+#           v4-mapped addresses)
+#   client  Job on CLIENT_NODE: requests to the server pod's own IPs, each
+#           with a unique id, written to its log as ground truth
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: k8sora
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: server
+  namespace: k8sora
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: server}
+  template:
+    metadata:
+      labels: {app: server}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: SERVER_NODE
+      containers:
+        - name: server
+          image: IMAGE
+          command: ["python3", "-u", "-c"]
+          args:
+            - |
+              import http.server, socket, threading
+              class H(http.server.BaseHTTPRequestHandler):
+                  protocol_version = "HTTP/1.1"
+                  def do_GET(self):
+                      b = b"ok"
+                      self.send_response(200)
+                      self.send_header("Content-Length", "2")
+                      self.end_headers()
+                      self.wfile.write(b)
+                  def log_message(self, *a):
+                      pass
+              class V6(http.server.ThreadingHTTPServer):
+                  address_family = socket.AF_INET6
+              v4 = http.server.ThreadingHTTPServer(("0.0.0.0", 8080), H)
+              v6 = V6(("::", 8086), H)
+              threading.Thread(target=v6.serve_forever, daemon=True).start()
+              print("serving", flush=True)
+              v4.serve_forever()
+          readinessProbe:
+            tcpSocket: {port: 8080}
+            periodSeconds: 1

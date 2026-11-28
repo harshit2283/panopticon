@@ -10,6 +10,8 @@ PY=python3
 
 if command -v apt-get >/dev/null; then
   sudo apt-get update -qq
+  # tshark: run_modes.sh decodes the full-mode pcap with it (required).
+  echo "wireshark-common wireshark-common/install-setuid boolean false" | sudo debconf-set-selections
   # clang-18/llvm-18 as in CI where the release ships them (noble); older
   # releases get their default clang/llvm. The eBPF build itself links with
   # bpf-linker against the nightly's own LLVM, so either works.
@@ -17,7 +19,7 @@ if command -v apt-get >/dev/null; then
   apt-cache policy clang-18 | grep -q "Candidate: [0-9]" || llvm=(clang llvm)
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq "${llvm[@]}" libelf-dev "linux-headers-$(uname -r)" \
     pkg-config libssl-dev openssl build-essential curl git rsync \
-    golang-go docker.io python3-pip python3-venv iproute2 util-linux >/dev/null
+    golang-go docker.io python3-pip python3-venv iproute2 util-linux tshark gcc-multilib libbpf-dev "linux-tools-$(uname -r)" >/dev/null
 else
   # Rocky/RHEL 8 and 9: clang/llvm from AppStream (llvm-toolset), EPEL and
   # CRB/PowerTools enabled, python3.11 (RHEL 8's python36 is too old for the
@@ -29,7 +31,7 @@ else
   sudo dnf config-manager --set-enabled "$crb"
   sudo dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
   sudo dnf install -yq clang llvm elfutils-libelf-devel pkgconf-pkg-config openssl-devel openssl \
-    gcc gcc-c++ make curl git rsync tar python3.11 iproute util-linux \
+    gcc gcc-c++ make curl git rsync tar python3.11 iproute util-linux wireshark-cli bpftool libbpf-devel glibc-static glibc-devel.i686 glibc-static.i686 \
     docker-ce docker-ce-cli containerd.io
   sudo dnf install -yq "kernel-devel-$(uname -r)" || echo "no kernel-devel for $(uname -r); not needed to build"
   sudo systemctl enable --now docker

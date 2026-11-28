@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end lab oracle for the cgroup_skb capture: the socket and
-packet tests of the capture-scope design (DESIGN §10): T-1, T-3, T-4, T-7,
-T-8, T-9, T-11, T-12, T-13, T-14, T-15, T-17, T-20 and T-22.
+packet tests of the capture-scope design (ADR-014): T-1, T-3, T-4, T-7,
+T-8, T-9, T-11, T-12, T-13, T-14, T-15, T-17, T-20, T-22 and T-23. The T-n ids
+are the lab suites' own test numbers (each test's docstring says what it
+checks); run_scope.sh holds T-2, T-5, T-6, T-10, T-16, T-18 and T-21.
 
 Each test runs its own agent(s) (privacy
 mode full) with every sink on: the JSON export, the raw capture, the PII
@@ -13,15 +15,15 @@ leak checks search every sink file and every captured socket view (each
 socket's payloads concatenated, so a marker split across packets is found).
 
 Usage: sudo python3 tests/oracle/scope_lab.py TEST... | all
-       (t1 t3 t4 t7 t8 t9 t11 t12 t13 t14 t15 t17 t20 t22)
-Env:   AGENT        agent binary (default /tmp/b1/agent)
-       OUT          results directory (default /tmp/b1/out)
+       (t1 t3 t4 t7 t8 t9 t11 t12 t13 t14 t15 t17 t20 t22 t23)
+Env:   AGENT        agent binary (default target/release/panopticon-agent)
+       OUT          results directory (default /tmp/scope_lab)
        METRICS      metrics bind (default 127.0.0.1:29191)
        PORT_BASE    first TCP/UDP port (default 21000; up to +999 used)
        ORACLE_NET   netns subnets are 10.99.(ORACLE_NET + i).0/24 (default 201)
        NS_PREFIX    prefix for netns, veth, cgroup and chain names (default b1)
        HELPERS      directory with tcp_repair, tcp_repair32 (T-22, T-11) and
-                    sk_storage_count.bpf.o (T-12) (default /tmp/b1); see
+                    sk_storage_count.bpf.o (T-12) (required); see
                     tcp_repair.c and sk_storage_count.bpf.c for how to build
        T1_CONNS     T-1 connections (default 20000)
        BIG_GIB      T-13 large stream size per direction (default 4.4)
@@ -49,15 +51,16 @@ import time
 import traceback
 import urllib.request
 
-AGENT = os.environ.get("AGENT", "/tmp/b1/agent")
-OUT = os.environ.get("OUT", "/tmp/b1/out")
+AGENT = os.environ.get("AGENT", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                             "..", "..", "target", "release", "panopticon-agent"))
+OUT = os.environ.get("OUT", "/tmp/scope_lab")
 METRICS = os.environ.get("METRICS", "127.0.0.1:29191")
 PORT = int(os.environ.get("PORT_BASE", "21000"))
 NET = int(os.environ.get("ORACLE_NET", "201"))
 PFX = os.environ.get("NS_PREFIX", "b1")
-HELPERS = os.environ.get("HELPERS", "/tmp/b1")
+HELPERS = os.environ.get("HELPERS", "")
 CG = "/sys/fs/cgroup"
-# The cgroup selector needs the host's unified cgroup2 (DESIGN §3.2); RHEL 8
+# The cgroup selector needs the host's unified cgroup2 (ADR-014); RHEL 8
 # has a v1 layout and the agent refuses it there.
 UNIFIED = os.path.exists(CG + "/cgroup.controllers")
 UNKNOWN = (1 << 64) - 1
@@ -851,7 +854,7 @@ def prefork_clients(port, run, count):
 
 def prefork_case(t, run, mode, listed, port, rule="creator"):
     """One pre-fork run; `listed` is "M" or "A"; `rule` is
-    pid_filter_listener. Checks per DESIGN §3.1: under the acceptor rule the
+    pid_filter_listener. Checks per ADR-014: under the acceptor rule the
     bytes a connection sends before accept() returns are held in the kernel
     and released to the listed acceptor only (the pre-accept hold); under the
     creator rule nothing is held, so a listed acceptor's REQ1 is lost."""
@@ -1292,7 +1295,7 @@ def t11_actor(p, port_srv, helpers):
             a, _ = ls.accept()
             # A kTLS key install (TLS_TX, AES-GCM-128) after the ULP: the
             # marker is set on entry to any SOL_TLS setsockopt, whatever the
-            # result. A ULP without keys is not marked (DESIGN §3.5).
+            # result. A ULP without keys is not marked (ADR-014).
             try:
                 c.setsockopt(socket.IPPROTO_TCP, TCP_ULP, b"tls")
             except OSError:
@@ -1478,7 +1481,7 @@ def t11(t):
     case(ag, "sampled_out", "20 segments at sample_rate 0", sampled, 20)
     ag.stop()
 
-    # ring_full is the existing KERNEL_DROPS (DESIGN §5): unscoped full, the
+    # ring_full is the existing KERNEL_DROPS (ADR-014): unscoped full, the
     # agent stopped, 2 GiB of loopback traffic into rings nobody reads.
     ag = Agent(t, "ring_full", "").start()
 
@@ -1670,7 +1673,7 @@ def t13(t):
             # Under loss a view can miss head bytes and that is allowed (it errs
             # toward not capturing): a segment that completes the handshake
             # because the bare ACK was lost reaches the hook with the listener
-            # (DESIGN §2.1), and it is never sent again.
+            # (ADR-014), and it is never sent again.
             t.note(what)
     past = ids_past(ag.hay(), lambda g: g[0] in "CS" and len(g) == 6, n)
     t.check(not past, "no stream record past N, retransmissions included (%s)" % past[:3])
@@ -1707,7 +1710,7 @@ def t13(t):
     past = ids_past(ag.hay(), lambda g: g[0] in "DE" and len(g) == 6, n)
     t.check(not past, "after the forged segments, no genuine record past N (%s)" % past[:3])
     check_absent(t, ag, [b"B1T13FORGEDHI"], "forged data at offset N + 500")
-    t.note("forged data at offset 100 (below N) captured: %s (allowed: integrity, DESIGN §3.3)"
+    t.note("forged data at offset 100 (below N) captured: %s (allowed: integrity, ADR-014)"
            % bool(ag.found([b"B1T13FORGEDLO"])))
     t.note("blind forged data at a random sequence captured: %s"
            % bool(ag.found([b"B1T13FORGEDRND"])))
@@ -1808,7 +1811,7 @@ def t14(t):
             if e["event_type"] != "TcPacket":
                 continue
             cport = e["src_port"] if e["dst_port"] == port else e["dst_port"]
-            # By tuple: at rate 1 (unscoped full, DESIGN §3.4) sockets carry no role.
+            # By tuple: at rate 1 (unscoped full, ADR-014) sockets carry no role.
             role = "client" if (e["direction"] == "Egress") == (e["dst_port"] == port) else "server"
             kept[role][cport] += e["payload"]
         partial = [(role, cp) for role in kept for cp, b in kept[role].items()
@@ -1947,7 +1950,7 @@ def t20(t):
     the second connection's socket in any restricted mode; captured in
     unscoped full."""
     port1, port2 = PORT + 200, PORT + 201
-    # sample_rate 1 is unscoped full (DESIGN §3.4); 0.9999 is the restricted
+    # sample_rate 1 is unscoped full (ADR-014); 0.9999 is the restricted
     # sampling mode, keeping a socket with probability 0.9999.
     runs = [("unscoped_full", ""), ("pid", None), ("sample", 'sampling_mode = "connection_sample"\n'
             'sample_rate = 0.9999'), ("head", 'sampling_mode = "head_only"\nhead_only_bytes = 4096')]
@@ -2187,6 +2190,13 @@ def main():
         names = list(TESTS)
     if not names or any(n not in TESTS for n in names):
         sys.exit("usage: scope_lab.py TEST... | all (%s)" % " ".join(TESTS))
+    if not HELPERS:
+        sys.exit("HELPERS is not set (the directory with tcp_repair, tcp_repair32 and "
+                 "sk_storage_count.bpf.o)")
+    # A test that could not run all its checks ends PARTIAL, and a PARTIAL
+    # fails the run unless its name is in ALLOW_PARTIAL: a skipped check is
+    # never reported as a pass.
+    allow_partial = set(os.environ.get("ALLOW_PARTIAL", "").split())
     status = 0
     for name in names:
         t = Test(name)
@@ -2205,13 +2215,14 @@ def main():
                 except Exception:
                     pass
         result = "fail" if t.fail else (t.skip if t.skip else "pass")
-        status |= bool(t.fail)
+        status |= bool(t.fail) or (bool(t.skip) and name not in allow_partial)
         os.makedirs(os.path.join(OUT, name), exist_ok=True)
         with open(os.path.join(OUT, name, "result.json"), "w") as f:
             json.dump({"test": name, "kernel": os.uname().release, "result": result,
                        "failures": t.fail, "notes": t.notes, "secs": round(time.time() - t0)},
                       f, indent=1)
-        print("==== %s: %s (%d s)" % (name, result.upper(), time.time() - t0), flush=True)
+        allowed = " (allowed by ALLOW_PARTIAL)" if t.skip and name in allow_partial else ""
+        print("==== %s: %s%s (%d s)" % (name, result.upper(), allowed, time.time() - t0), flush=True)
     sys.exit(status)
 
 
