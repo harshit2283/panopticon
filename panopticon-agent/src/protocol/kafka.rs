@@ -13,7 +13,8 @@
 //! arrives (Produce with `acks=0` gets no response and is exported on the
 //! request). For Produce, Fetch and Metadata the body is decoded for:
 //! - `path`: the topic(s) — for Fetch v13+ (topic IDs only) names are
-//!   resolved from IDs seen in Metadata responses;
+//!   resolved from IDs seen in Metadata responses of the same broker
+//!   endpoint ([`KafkaTopics`]);
 //! - `status`: the first non-zero error code (top-level, topic or partition);
 //! - `request_text` / `payload_text`: record keys and values of produced /
 //!   fetched record batches (uncompressed batches only), for PII scanning.
