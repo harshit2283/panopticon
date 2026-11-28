@@ -147,25 +147,6 @@ pub fn detect_kernel_caps() -> Result<KernelCapabilities> {
     })
 }
 
-/// `map_pin_path` is refused. No map holds state that is valid for another
-/// run: a pinned DATA_EVENTS ring hands the next run records captured under
-/// the previous run's scope, which it would export whatever its own scope,
-/// and a pinned CONFIG lets a second agent on the same path rewrite a
-/// running agent's capture scope. Any revival must keep every ring and
-/// scope map unpinned and take the instance lock before the first CONFIG
-/// write.
-fn refuse_map_pinning(config: &AgentConfig) -> Result<()> {
-    if let Some(path) = &config.map_pin_path {
-        anyhow::bail!(
-            "refusing map_pin_path = \"{path}\": eBPF map pinning is not supported (a pinned \
-             ring would hand the next run records captured under this run's scope, and a \
-             pinned CONFIG would be shared by every agent using the path); remove \
-             map_pin_path from the config"
-        );
-    }
-    Ok(())
-}
-
 /// Load eBPF programs and attach the capture programs (cgroup_skb and the
 /// scope writers, which refuse to start if one is missing) and the TLS and
 /// process hooks (each failure logs and continues). Returns the loaded
@@ -176,7 +157,6 @@ pub fn load_and_attach(
     pid_candidates: Option<Vec<scope_loader::Candidate>>,
     pods: &[crate::scope_select::SelectedPod],
 ) -> Result<LoadedPrograms> {
-    refuse_map_pinning(config)?;
     let mut ebpf = load_ebpf_bytes().map_err(|e| {
         if caps.has_ringbuf {
             e
@@ -1415,19 +1395,5 @@ CapPrm:\t00000000ffffffff
         let bitmask = 0u64; // no caps
         let missing = check_capabilities_with_bitmask(false, bitmask);
         assert_eq!(missing, vec!["CAP_SYS_ADMIN"]);
-    }
-
-    /// `map_pin_path` refuses to start, naming the setting and why; unset
-    /// passes.
-    #[test]
-    fn map_pin_path_is_refused() {
-        let mut config = AgentConfig::default();
-        assert!(refuse_map_pinning(&config).is_ok());
-        config.map_pin_path = Some("/sys/fs/bpf/panopticon".into());
-        let e = refuse_map_pinning(&config).unwrap_err().to_string();
-        assert!(
-            e.contains("refusing map_pin_path") && e.contains("remove map_pin_path"),
-            "{e}"
-        );
     }
 }

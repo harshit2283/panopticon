@@ -336,7 +336,7 @@ pub struct AgentConfig {
     pub capture_raw_max_bytes: u64,
 
     // ── Map pinning ─────────────────────────────────
-    /// Refused if set (loader.rs `refuse_map_pinning`): no eBPF map is
+    /// Refused if set (`refuse_map_pinning`): no eBPF map is
     /// pinned. Kept as a key so a config that sets it fails with the reason.
     pub map_pin_path: Option<String>,
 }
@@ -1082,8 +1082,28 @@ pub fn credential_rules(config: &AgentConfig) -> anyhow::Result<crate::protocol:
     .map_err(|e| anyhow::anyhow!("[credentials] patterns: {e}"))
 }
 
+/// `map_pin_path` is refused, at startup and on reload (both validate here).
+/// No map holds state that is valid for another run: a pinned DATA_EVENTS
+/// ring hands the next run records captured under the previous run's
+/// scope, which it would export whatever its own scope, and a pinned
+/// CONFIG lets a second agent on the same path rewrite a running agent's
+/// capture scope. Any revival must keep every ring and scope map unpinned
+/// and take the instance lock before the first CONFIG write.
+fn refuse_map_pinning(config: &AgentConfig) -> anyhow::Result<()> {
+    if let Some(path) = &config.map_pin_path {
+        anyhow::bail!(
+            "refusing map_pin_path = \"{path}\": eBPF map pinning is not supported (a pinned \
+             ring would hand the next run records captured under this run's scope, and a \
+             pinned CONFIG would be shared by every agent using the path); remove \
+             map_pin_path from the config"
+        );
+    }
+    Ok(())
+}
+
 fn validate_config(config: &AgentConfig) -> anyhow::Result<()> {
     credential_rules(config)?;
+    refuse_map_pinning(config)?;
     if config.max_worker_count == 0 {
         return Err(anyhow::anyhow!("max_worker_count must be >= 1"));
     }
@@ -1292,6 +1312,37 @@ pub fn apply_privacy(config: &mut AgentConfig) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// `map_pin_path` is refused by config validation, which the startup
+    /// load and every SIGHUP reload run (main.rs `load_config`), before
+    /// anything is attached or Kubernetes is waited on.
+    #[test]
+    fn map_pin_path_is_refused_at_startup_and_on_reload() {
+        let e = super::load_config_from_str("map_pin_path = \"/sys/fs/bpf/panopticon\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("refusing map_pin_path") && e.contains("remove map_pin_path"),
+            "{e}"
+        );
+        assert!(
+            super::load_config_from_str("")
+                .unwrap()
+                .map_pin_path
+                .is_none()
+        );
+        // A reload reads the file the same way: a running agent's config
+        // without the key, then a reload that adds it, is rejected.
+        let dir = std::env::temp_dir().join(format!("panopticon-pin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.toml");
+        std::fs::write(&path, "").unwrap();
+        assert!(super::load_config(path.to_str().unwrap()).is_ok());
+        std::fs::write(&path, "map_pin_path = \"/sys/fs/bpf/x\"\n").unwrap();
+        let e = super::load_config(path.to_str().unwrap()).unwrap_err();
+        assert!(e.to_string().contains("refusing map_pin_path"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]
@@ -1356,7 +1407,6 @@ mod tests {
             json_export_path = "/tmp/events.jsonl"
             pii_audit_log_path = "/tmp/pii_audit.jsonl"
             metrics_bind = "0.0.0.0:9090"
-            map_pin_path = "/sys/fs/bpf/panopticon"
 
             [privacy]
             mode = "full"
@@ -1407,10 +1457,6 @@ mod tests {
             Some("/tmp/pii_audit.jsonl")
         );
         assert_eq!(config.metrics_bind.as_deref(), Some("0.0.0.0:9090"));
-        assert_eq!(
-            config.map_pin_path.as_deref(),
-            Some("/sys/fs/bpf/panopticon")
-        );
         assert!(config.otlp.enabled);
         assert_eq!(config.otlp.endpoint, "http://collector:4317");
         assert_eq!(config.otlp.service_name, "panopticon-prod");
