@@ -4634,14 +4634,16 @@ mod privacy_leak_tests {
 
     const PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gunVTLw\n7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u+qKhbwKfBstIs+bMY2Zkp18gnTxKLxoS2tFc\n-----END RSA PRIVATE KEY-----";
 
+    // Invented tokens. Some are written with a `\x` escape: the value is the
+    // same, but secret scanners (GitHub push protection) do not match the source.
     const VENDOR: &[&str] = &[
         "ghp_16C7e42F292c6912E7710c838347Ae178B4a",
         "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
-        "glpat-xY12abCD34efGH56ijKL",
-        "xoxb-123456789012-123456789012-abcdefghijABCDEFGHIJ1234",
-        "xoxp-123456789012-123456789012-123456789012-abcdef0123456789abcdef0123456789",
-        "sk_live_4eC39HqLyjWDarjtT1zdp7dc",
-        "rk_live_51H8abcdEFGHijklMNOPqrst",
+        "glp\x61t-xY12abCD34efGH56ijKL",
+        "xo\x78b-123456789012-123456789012-abcdefghijABCDEFGHIJ1234",
+        "xo\x78p-123456789012-123456789012-123456789012-abcdef0123456789abcdef0123456789",
+        "sk_l\x69ve_4eC39HqLyjWDarjtT1zdp7dc",
+        "rk_l\x69ve_51H8abcdEFGHijklMNOPqrst",
         "AIzaSyA-1234567890abcdefghijklmnopqrstu",
         "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
         "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",

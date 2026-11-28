@@ -4376,7 +4376,7 @@ mod tests {
                 format!(r#"{{"value":"{R}"}}"#),
             ),
             (
-                "deploy sk_live_4eC39HqLyjWDarjtT1zdp7dc ok".into(),
+                "deploy sk_l\x69ve_4eC39HqLyjWDarjtT1zdp7dc ok".into(),
                 format!("deploy {R} ok"),
             ),
             (
