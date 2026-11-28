@@ -525,20 +525,20 @@ pub(crate) fn resolve_owned_by(
         for pod in pods {
             let what = format!("pod_filter pod {}", pod.key);
             let reason = match pod_dir(&dirs, &pod.uid) {
-                PodDir::One(rel) => match too_deep(rel)
-                    .map_or_else(|| id_of(rel, &what, true), |e| Ok(Err(e)))?
-                {
-                    Ok(id) => {
-                        out.ids.insert(id);
-                        continue;
-                    }
-                    Err(e) => {
-                        report!(reported.first(&pod.uid, 2),
+                PodDir::One(rel) => {
+                    match too_deep(rel).map_or_else(|| id_of(rel, &what, true), |e| Ok(Err(e)))? {
+                        Ok(id) => {
+                            out.ids.insert(id);
+                            continue;
+                        }
+                        Err(e) => {
+                            report!(reported.first(&pod.uid, 2),
                             pod = %pod.key, dir = %rel.display(), error = %e,
                             "pod_filter: the pod's cgroup directory cannot be used; not captured");
-                        2
+                            2
+                        }
                     }
-                },
+                }
                 PodDir::Several(found) => {
                     report!(reported.first(&pod.uid, 1),
                         pod = %pod.key,
@@ -1547,7 +1547,12 @@ mod tests {
     fn resolve_refuses_cgroups_deeper_than_the_kernel_checks() {
         let t = temp("deep");
         let root = &t.0;
-        let at = |n: usize| (0..n).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/");
+        let at = |n: usize| {
+            (0..n)
+                .map(|i| format!("d{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        };
         mkdirs(root, at(17));
         let r = resolve_owned_by(root, &[format!("/{}", at(16))], &[], None, me()).unwrap();
         assert_eq!(r.ids, BTreeSet::from([ino(root, &at(16))]));

@@ -1149,8 +1149,9 @@ pub const PROC_PID_INIT_INO: u64 = 0xEFFF_FFFC;
 /// (a container without `hostPID: true`).
 fn require_host_pid_ns() -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let ns = std::fs::metadata("/proc/self/ns/pid")
-        .context("refusing pid_filter: cannot read the agent's PID namespace (/proc/self/ns/pid)")?;
+    let ns = std::fs::metadata("/proc/self/ns/pid").context(
+        "refusing pid_filter: cannot read the agent's PID namespace (/proc/self/ns/pid)",
+    )?;
     check_host_pid_ns(ns.ino())
 }
 
@@ -1544,9 +1545,13 @@ mod tests {
     /// the kernel it needs; other modes, or the hook present, pass.
     #[test]
     fn pid_filter_needs_the_accept_hook() {
-        let e = require_accept_hook(SCOPE_SEL_PID, None).unwrap_err().to_string();
+        let e = require_accept_hook(SCOPE_SEL_PID, None)
+            .unwrap_err()
+            .to_string();
         assert!(
-            e.contains("refusing pid_filter") && e.contains("inet_csk_accept") && e.contains("5.12"),
+            e.contains("refusing pid_filter")
+                && e.contains("inet_csk_accept")
+                && e.contains("5.12"),
             "{e}"
         );
         let e = require_accept_hook(SCOPE_SEL_PID | SCOPE_SAMPLE, None).unwrap_err();

@@ -16,8 +16,8 @@ use aya_ebpf::{
 use panopticon_common::{EventType, MAX_COMM_SIZE, ProcessEvent};
 
 use crate::maps::{
-    PID_CANDIDATES, PID_EXITED, PID_EXITED_LOST, PID_FILTER, PROC_EPOCH,
-    PROCESS_EVENTS, TLS_CALL, TLS_SCRATCH,
+    PID_CANDIDATES, PID_EXITED, PID_EXITED_LOST, PID_FILTER, PROC_EPOCH, PROCESS_EVENTS, TLS_CALL,
+    TLS_SCRATCH,
 };
 
 // ── Process Exec ───────────────────────────────────────────────────────────
