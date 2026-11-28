@@ -206,7 +206,11 @@ print(f"pii_recall_proxy={pii / max(want, 1):.2%} ({pii}/{want} expected entitie
 stop_bounded "$AP" || stop_failed=1; AP=
 status=0
 [[ -z ${stop_failed:-} ]] || status=1
-[[ ${NO_EXPORT:-0} == 1 ]] || python3 -I "$HERE/score_load.py" "$OUT/ids.txt" "$OUT/agent.jsonl" ${MIN_RECALL:-} || status=1
+# Views per exchange: unscoped (and head_only) both sockets export it; a
+# scope that keeps only the server keeps one. Override with VIEWS.
+case ${SCOPE:-} in "" | head) dviews=2 ;; *) dviews=1 ;; esac
+[[ ${NO_EXPORT:-0} == 1 ]] || python3 -I "$HERE/score_load.py" "$OUT/ids.txt" "$OUT/agent.jsonl" ${MIN_RECALL:-} \
+  "--views=${VIEWS:-$dviews}" || status=1
 # The export and id list run to hundreds of MB per run; keep with KEEP=1.
 [[ ${KEEP:-0} == 1 ]] || rm -f "$OUT/agent.jsonl" "$OUT/ids.txt"
 echo "artifacts: $OUT"

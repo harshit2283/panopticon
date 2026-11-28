@@ -2,24 +2,40 @@
 
 Per truth request (matched by its unique ?id= tag in the path):
   - recall: emitted at least once
-  - duplicates: emitted more than once
-  - field accuracy: method, status, response_size_bytes
+  - per-view recall: emitted exactly VIEWS times (--views, default 1), once
+    per socket that saw it. With cgroup_skb a client and a server on the
+    node both export each exchange (run.sh: VIEWS 2). A record carries no
+    socket identity (both views carry the same addresses and direction), so
+    a request is seen in every view only when exactly VIEWS records match
+    it: one socket's view missing entirely leaves every request at one.
+  - duplicates: emitted more than VIEWS times
+  - field accuracy over every matching record (each view): method, status,
+    response_size_bytes
 Also counts agent records whose id is not in the truth (phantoms).
 
-Usage: score.py TRUTH AGENT_JSONL [MIN_RECALL] [--withheld] [--exact]
-                [--min-records=SHARE]
-With MIN_RECALL, exits non-zero below it or if any raw PII value reached
-the export. --withheld (HTTP/2 over TLS, where every key starts latched
+Usage: score.py TRUTH AGENT_JSONL [MIN_RECALL] [--views=N] [--withheld]
+                [--exact] [--min-records=SHARE]
+With MIN_RECALL, exits non-zero:
+  - if any raw PII value reached the export,
+  - if recall or per-view recall is below MIN_RECALL,
+  - on any duplicate (a request exported more than VIEWS times),
+  - if the method, status or response-size accuracy (over every matching
+    record) is below MIN_RECALL,
+  - if fewer than MIN_RECALL of the POSTs carry their request body, or a
+    captured complete body is not redacted (its PII values replaced by
+    <EMAIL> / <SSN>).
+--withheld (HTTP/2 over TLS, where every key starts latched
 and nothing is decoded) also exits non-zero if any record matches a truth
 request (its path carries the request's id: the path was decoded) or any
 record, of any protocol, attributed or not, carries a path, status,
 content type or header: nothing header-derived may leave the agent.
---exact also exits non-zero on
-any duplicate, on more HTTP records than truth requests, or (without
---withheld) on any phantom: each exchange exported once, as itself.
+--exact also exits non-zero on more HTTP records than VIEWS times the truth
+requests, or (without --withheld) on any phantom: each exchange exported
+once per view, as itself.
 --min-records=SHARE exits non-zero on fewer HTTP records than SHARE of
-the truth requests (the bar for --withheld, where no record carries an
-id to match).
+VIEWS times the truth requests (the bar for --withheld, where no record
+carries an id to match).
+`test_score.py` checks these gates on fixtures, each failing case included.
 """
 import collections
 import json
@@ -29,6 +45,7 @@ import sys
 flags = {a.split("=")[0] for a in sys.argv[1:] if a.startswith("--")}
 options = dict(a.split("=", 1) for a in sys.argv[1:] if a.startswith("--") and "=" in a)
 sys.argv = [a for a in sys.argv if not a.startswith("--")]
+views = int(options.get("--views", 1))
 truth = {json.loads(l)["id"]: json.loads(l) for l in open(sys.argv[1])}
 seen = collections.defaultdict(list)
 phantom = 0
@@ -59,23 +76,30 @@ for line in open(sys.argv[2]):
 
 n = len(truth)
 found = [k for k in truth if seen[k]]
-dups = [k for k in found if len(seen[k]) > 1]
+whole = [k for k in found if len(seen[k]) == views]
+dups = [k for k in found if len(seen[k]) > views]
 wrong = collections.Counter()
+checked = 0  # matching records whose fields were compared
 examples = collections.defaultdict(list)
 for k in found:
-    t, e = truth[k], seen[k][0]
-    for field, a, b in (("method", t["method"], e.get("method")),
-                        ("status", t["status"], e.get("status")),
-                        ("response_size", t["response_size"], e.get("response_size_bytes"))):
-        if a != b:
-            wrong[field] += 1
-            if len(examples[field]) < 3:
-                examples[field].append(f"{t['path']}: truth={a} agent={b}")
+    t = truth[k]
+    for e in seen[k]:
+        checked += 1
+        for field, a, b in (("method", t["method"], e.get("method")),
+                            ("status", t["status"], e.get("status")),
+                            ("response_size", t["response_size"], e.get("response_size_bytes"))):
+            if a != b:
+                wrong[field] += 1
+                if len(examples[field]) < 3:
+                    examples[field].append(f"{t['path']}: truth={a} agent={b}")
+accuracy = {f: 1 - wrong[f] / max(checked, 1) for f in ("method", "status", "response_size")}
 
 missing = [k for k in truth if not seen[k]]
 by_kind = collections.Counter(truth[k]["path"].split("?")[0].rsplit("/", 1)[0] if truth[k]["path"].count("/") > 1 else truth[k]["path"].split("?")[0] for k in missing)
-print(f"truth={n} recall={len(found)/n:.1%} ({len(found)}/{n}) duplicates={len(dups)} phantoms={phantom}")
-print("  agent protocols:", dict(protocols), f"HTTP records {http_records} for {n} requests")
+print(f"truth={n} recall={len(found)/n:.1%} ({len(found)}/{n}) "
+      f"per-view recall={len(whole)/n:.1%} ({len(whole)}/{n} seen exactly {views} time(s)) "
+      f"duplicates={len(dups)} phantoms={phantom}")
+print("  agent protocols:", dict(protocols), f"HTTP records {http_records} for {n} requests x {views} view(s)")
 print("  phantoms carrying path / status / content_type / headers:",
       {f: phantom_fields[f] for f in HEADER_FIELDS})
 if "--withheld" in flags:
@@ -84,8 +108,11 @@ if "--withheld" in flags:
 if phantom:
     print("  fields phantoms carry:", dict(sorted(phantom_keys.items())))
 for f in ("method", "status", "response_size"):
-    print(f"  {f:14s} accuracy={1 - wrong[f]/max(len(found),1):.1%}  {examples[f]}")
+    print(f"  {f:14s} accuracy={accuracy[f]:.1%} over {checked} records  {examples[f]}")
 print("  missing by endpoint:", dict(by_kind))
+partial = collections.Counter(len(seen[k]) for k in found if len(seen[k]) != views)
+if partial:
+    print("  requests by record count (not", views, "):", dict(sorted(partial.items())))
 
 pos_total = collections.Counter(t["pos"] for t in truth.values())
 pos_found = collections.Counter(truth[k]["pos"] for k in found)
@@ -99,46 +126,62 @@ for k in missing:
         prev_kind[prev["path"].split("?")[0]] += 1
 print("  missing (pos>0) by PREVIOUS request on same conn:", dict(prev_kind.most_common(8)))
 
-# Request bodies: every POST must carry its (redacted) body, and no raw PII
-# value from any request body may appear anywhere in the agent's export.
+# Request bodies: every POST must carry its (redacted) body, in every view,
+# and no raw PII value from any request body may appear anywhere in the
+# agent's export.
 # Bodies are cut at max_body_bytes (4 KB) before scanning and export. A
 # value past the cut is never exported, so it needs no placeholder: Go's
 # encoder sorts keys (email, note, ssn), which puts the SSN of the 5 KB
 # POSTs past the cut. A complete JSON body ends with "}"; a cut one does not.
 posts = [k for k in found if truth[k]["method"] == "POST"]
-with_body = [k for k in posts if seen[k][0].get("request_body")]
-redacted, cut = [], []
-for k in with_body:
-    body = seen[k][0]["request_body"]
+post_records = [(k, e) for k in posts for e in seen[k]]
+with_body = [(k, e) for k, e in post_records if e.get("request_body")]
+redacted, cut, unredacted = [], [], []
+for k, e in with_body:
+    body = e["request_body"]
     complete = body.rstrip().endswith("}")
     marks = [("<EMAIL>" if "@" in v else "<SSN>") in body for v in truth[k]["body_pii"]]
     if all(marks):
         redacted.append(k)
     elif not complete:
         cut.append(k)
+    else:
+        unredacted.append(k)
 export_text = open(sys.argv[2]).read()
 leaks = [v for t in truth.values() for v in t.get("body_pii", []) if v in export_text]
-print(f"  request bodies: captured {len(with_body)}/{len(posts)} POSTs, "
+print(f"  request bodies: captured in {len(with_body)}/{len(post_records)} POST records, "
       f"PII redacted in {len(redacted)}/{len(with_body) - len(cut)} "
       f"({len(cut)} cut at max_body_bytes before a PII value, never exported), "
       f"raw PII values leaked: {len(leaks)}")
 
-# Optional gate: score.py truth agent MIN_RECALL (e.g. 0.99) exits 1 below it.
-if len(sys.argv) > 3 and leaks:
+gated = len(sys.argv) > 3
+min_recall = float(sys.argv[3]) if gated else 0.0
+if gated and leaks:
     sys.exit(f"{len(leaks)} raw PII values reached the export")
 if "--withheld" in flags and found:
     sys.exit(f"{len(found)} records carry a truth request's path: decoded, not withheld")
 if "--withheld" in flags and sum(withheld_fields.values()):
     sys.exit(f"records carry header-derived fields: {dict(withheld_fields)}")
 if "--exact" in flags:
-    if dups:
-        sys.exit(f"{len(dups)} requests exported more than once")
-    if http_records > n:
-        sys.exit(f"{http_records} HTTP records for {n} requests")
+    if http_records > views * n:
+        sys.exit(f"{http_records} HTTP records for {n} requests x {views} view(s)")
     if phantom and "--withheld" not in flags:
         sys.exit(f"{phantom} records match no request")
-if "--min-records" in flags and http_records < float(options["--min-records"]) * n:
-    sys.exit(f"{http_records} HTTP records for {n} requests, below "
+if "--min-records" in flags and http_records < float(options["--min-records"]) * views * n:
+    sys.exit(f"{http_records} HTTP records for {n} requests x {views} view(s), below "
              f"{float(options['--min-records']):.1%}")
-if len(sys.argv) > 3 and len(found) / n < float(sys.argv[3]):
-    sys.exit(f"recall {len(found)/n:.1%} below required {float(sys.argv[3]):.1%}")
+if gated and dups:
+    sys.exit(f"{len(dups)} requests exported more than {views} time(s)")
+if gated and len(found) / n < min_recall:
+    sys.exit(f"recall {len(found)/n:.1%} below required {min_recall:.1%}")
+if gated and len(whole) / n < min_recall:
+    sys.exit(f"per-view recall {len(whole)/n:.1%} ({views} view(s)) below required {min_recall:.1%}")
+for f in ("method", "status", "response_size"):
+    if gated and found and accuracy[f] < min_recall:
+        sys.exit(f"{f} accuracy {accuracy[f]:.1%} below required {min_recall:.1%}: {examples[f]}")
+if gated and posts and len(with_body) < min_recall * len(post_records):
+    sys.exit(f"request body in {len(with_body)}/{len(post_records)} POST records, "
+             f"below required {min_recall:.1%}")
+if gated and unredacted:
+    sys.exit(f"{len(unredacted)} complete POST bodies carry no <EMAIL>/<SSN> placeholder "
+             f"for their PII (not redacted, or not scanned)")

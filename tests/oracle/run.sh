@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Score the agent's HTTP/1.1 capture against ground truth, server-side.
+# Score the agent's HTTP/1.1 capture against ground truth, in both views.
 #
 # A client in a separate netns talks to a server on the host over a veth
 # pair; the agent captures at both sockets (cgroup_skb), so each exchange
-# is seen from the client and from the server. The client logs every
+# is seen from the client and from the server, and score.py --views=2
+# requires both. The client logs every
 # exchange it completed (truth.jsonl); score.py compares the agent's JSONL
 # export to it. Also reports kernel-measured capture cost per packet and the
 # agent's user-space CPU time and peak RSS over the run.
@@ -100,7 +101,9 @@ cpu, wall = (ut + st) / tck, time.time() - start
 print(f"agent: cpu={cpu:.2f}s over {wall:.0f}s ({cpu / wall:.1%} of one core) peak_rss={hwm / 1024:.1f}MiB")' \
   "$UT" "$ST" "$(getconf CLK_TCK)" "$START" "$HWM"
 stop_bounded "$AP" || stop_failed=1; AP=
-"$PY" -I "$HERE/score.py" "$OUT/truth.jsonl" "$OUT/agent.jsonl" "$MIN_RECALL"
+# Two views: the client's socket and the server's both export each
+# exchange, and each view is gated (a missing server view fails).
+"$PY" -I "$HERE/score.py" "$OUT/truth.jsonl" "$OUT/agent.jsonl" "$MIN_RECALL" --views=2
 [[ -z ${stop_failed:-} ]] || { echo "FAIL: the agent did not stop on SIGINT" >&2; exit 1; }
 if grep -q '"path":"/f2probe"' "$OUT/agent.jsonl"; then
   echo "  metrics source port: a request from port $MPORT was captured"
