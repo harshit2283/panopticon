@@ -1121,6 +1121,9 @@ fn scope_programs_load_attach_and_hold() {
             e.tcp_flags & TCP_FLAG_FIN == 0 || i == recs.len() - 1,
             "FIN on chunk {i} only if last"
         );
+        // The connection manager drops a non-SYN, non-RST segment
+        // without ACK (parsers audit M1): every chunk keeps it.
+        assert!(e.tcp_flags & TCP_FLAG_ACK != 0, "ACK on chunk {i}");
     }
     assert_eq!(wire, data.len(), "orig_len sums to the write");
     assert!(rebuilt == data, "chunks reassemble to the write");

@@ -3702,7 +3702,12 @@ mod oversized_tests {
         let mut late = PostgresParser::new();
         late.joined_late();
         let mut p = ready_from(late);
-        feed(&mut p, &msg(b'Q', b"SELECT doc FROM t\0"), Direction::Egress, 1000);
+        feed(
+            &mut p,
+            &msg(b'Q', b"SELECT doc FROM t\0"),
+            Direction::Egress,
+            1000,
+        );
         let mut row = vec![0, 1];
         row.extend_from_slice(&(300_000i32).to_be_bytes());
         row.extend(b"canary-row ".iter().cycle().take(300_000));

@@ -1584,7 +1584,12 @@ mod tests {
                 &[(":status", "200"), ("content-type", "text/plain")],
             ),
         );
-        let body: Vec<u8> = b"canary-body ".iter().cycle().take(300_000).copied().collect();
+        let body: Vec<u8> = b"canary-body "
+            .iter()
+            .cycle()
+            .take(300_000)
+            .copied()
+            .collect();
         resp.extend(make_frame(FRAME_DATA, FLAG_END_STREAM, 1, &body));
         for c in resp.chunks(16 * 1024) {
             match p.feed(c, Direction::Ingress, 2000) {

@@ -3127,8 +3127,7 @@ mod tests {
         crate::protocol::STATE_BUDGET_LIMIT.with(|l| l.set(limit));
         let mut p = RedisParser::new();
         feed_chunks(&mut p, &resp(&["HELLO", "3"]), Direction::Egress);
-        crate::protocol::STATE_BUDGET_LIMIT
-            .with(|l| l.set(crate::protocol::PARSER_STATE_BUDGET));
+        crate::protocol::STATE_BUDGET_LIMIT.with(|l| l.set(crate::protocol::PARSER_STATE_BUDGET));
         assert!(p.pending_queue.front().is_some_and(|c| c.oversized));
         let out = feed_chunks(&mut p, b"%1\r\n+proto\r\n:3\r\n", Direction::Ingress);
         assert_eq!(out.len(), 1, "{out:?}");
