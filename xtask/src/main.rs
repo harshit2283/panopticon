@@ -226,7 +226,6 @@ fn test_ebpf(duration: u32) -> Result<()> {
         println!();
         println!("Option 3: Docker with privileged mode");
         println!("  docker run --privileged -v /sys/kernel/debug:/sys/kernel/debug:ro \\");
-        println!("    -v /sys/fs/bpf:/sys/fs/bpf \\");
         println!("    -v {}:/workspace \\", workspace_root.display());
         println!("    ubuntu:24.04 bash -c '\\");
         println!(

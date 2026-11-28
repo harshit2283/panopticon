@@ -17,7 +17,7 @@ For day-to-day usage and output formats see [`USER-GUIDE.md`](USER-GUIDE.md).
 | Privileges | Root/privileged, or `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` (+ `CAP_SYS_ADMIN` for some tracefs/debugfs setups). |
 | cgroup v2 and BTF | Capture attaches to the host's cgroup v2 root ([ADR-014](adr/ADR-014-cgroup-skb-capture-scope.md)). On a cgroup v1 host (RHEL 8) the agent mounts a private cgroup2 at `/run/panopticon/cgroup2`; `cgroup_filter` / `pod_filter` are then refused. Kernel BTF (`/sys/kernel/btf/vmlinux`) is required. |
 | Host namespaces | Host network (the metrics endpoint binds the node IP) and host PID (finding TLS libraries via `/proc/<pid>/root`; `pid_filter` names host PIDs, and is refused outside the host PID namespace). |
-| Mounts | The host's `/sys/fs/cgroup` (a container's own is its cgroup namespace's view, which would capture the agent pod only), `/sys/fs/bpf`, `/run/panopticon` (instance lock, private cgroup2 mount), `/sys/kernel/tracing` (process events), `/sys/kernel/debug` (older kernels' tracefs location). |
+| Mounts | The host's `/sys/fs/cgroup` (a container's own is its cgroup namespace's view, which would capture the agent pod only), `/run/panopticon` (instance lock, private cgroup2 mount), `/sys/kernel/tracing` (process events), `/sys/kernel/debug` (older kernels' tracefs location). |
 | Resources | Default request 200m CPU / 256Mi, limit 1 CPU / 512Mi. Measured, preliminary (see [`BENCHMARKS.md`](BENCHMARKS.md), cgroup_skb capture backend): scoped by `pid_filter`, kernel time per request is 1.4–1.8x that of the removed TC backend, whose figures were ~1.2–2 µs per captured packet, agent CPU of roughly one core per 60K captured packets/s with JSON export on, and 60–120 MiB RSS under load. Unscoped, capture covers both ends of node-local connections, roughly doubling agent CPU on such traffic. If `panopticon_kernel_ringbuf_drops_total` or `panopticon_drops_channel_full_total` keep rising, raise the CPU limit. |
 
 ## 2. Get the image
@@ -157,7 +157,6 @@ docker run -d --name panopticon --restart unless-stopped \
   --privileged --network host --pid host --cgroupns host \
   -v /sys/fs/cgroup:/sys/fs/cgroup:ro \
   -v /run/panopticon:/run/panopticon \
-  -v /sys/fs/bpf:/sys/fs/bpf \
   -v /sys/kernel/tracing:/sys/kernel/tracing \
   -v /var/lib/panopticon:/var/lib/panopticon \
   registry.example.com/panopticon:0.1.0 \
@@ -232,7 +231,8 @@ journalctl -u panopticon -f
 
 ## 7. Upgrade notes
 
-- **`map_pin_path` is refused**: the agent stops at start if it is set.
+- **`map_pin_path` is refused**: the agent stops at start if it is set,
+  and a SIGHUP reload that sets it is rejected.
   No eBPF map is pinned. A pinned ring would hand the next run the records
   the previous run captured but had not read yet, under the previous run's
   scope, and the next run would export them. A pinned CONFIG would be
@@ -240,6 +240,8 @@ journalctl -u panopticon -f
   running agent's scope. (Earlier releases also failed to start with it
   set, with `BPF_OBJ_PIN ... File exists`.) Remove the key. If an older
   release left pins behind, remove them: `rm -rf /sys/fs/bpf/panopticon`.
+  The agent no longer needs the bpffs (`/sys/fs/bpf`) mount: the chart and
+  the examples here no longer mount it.
 - **0.1.0 changed the kernel↔agent event format** (`DataEvent` gained
   `orig_len`, 4160 bytes) and several map types.
 - **After 0.1.0 the event format changed again**: `DataEvent` gained

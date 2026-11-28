@@ -95,7 +95,6 @@ services:
     volumes:
       - ./output:/output
       - /sys/kernel/debug:/sys/kernel/debug:ro
-      - /sys/fs/bpf:/sys/fs/bpf
     command: >
       --log-events
       --json-export /output/events.jsonl

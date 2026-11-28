@@ -156,8 +156,6 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
-            - name: bpffs
-              mountPath: /sys/fs/bpf
             # Tracepoint attachment (sched_process_exec/exit) needs tracefs.
             - name: tracefs
               mountPath: /sys/kernel/tracing
@@ -185,10 +183,6 @@ spec:
               mountPath: /var/lib/panopticon
             {{- end }}
       volumes:
-        - name: bpffs
-          hostPath:
-            path: /sys/fs/bpf
-            type: DirectoryOrCreate
         - name: tracefs
           hostPath:
             path: /sys/kernel/tracing
