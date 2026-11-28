@@ -154,7 +154,10 @@ async fn reflector(meta: Arc<K8sMetadata>, client: ApiClient, res: Resource, opt
         backoff = Duration::from_secs(1).min(opts.max_backoff);
         debug!(resource = res.name(), count, resource_version = %rv, "Kubernetes list complete");
 
-        let relist_at = Instant::now() + opts.relist_interval;
+        // A relist interval past what the clock can add waits "forever".
+        let relist_at = Instant::now()
+            .checked_add(opts.relist_interval)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(30 * 365 * 86_400));
         if !opts.watch || rv.is_empty() {
             tokio::time::sleep_until(relist_at).await;
             continue;
@@ -204,9 +207,9 @@ impl K8sMetadata {
             .iter()
             .filter_map(|p| p.to_record().map(|r| (p.key(), r)))
             .collect();
-        // Past the cap, which pods are kept is decided, not left to the
-        // API's order: this node's first (pod_filter selects among them),
-        // then by `namespace/name`.
+        // Past the cap, this node's pods are kept first (pod_filter selects
+        // among them), then the others by `namespace/name` (see
+        // `cap_order` for what the list kept before this).
         let node = self.node.get().map(|n| &**n);
         let dropped = cap_order(&mut recs, node, MAX_PODS);
         self.note_ipv6_only(pods);
@@ -257,8 +260,10 @@ impl K8sMetadata {
             Resource::Pods => error!(
                 stale_after_secs = stale_after.as_secs(),
                 "Kubernetes API unreachable: pod metadata is stale. Endpoint names from pods \
-                 are dropped (DNS/IP names until the API answers); pod_filter keeps \
-                 capturing the pods last seen and selects no new pod until then"
+                 are dropped (DNS/IP names until the API answers). For the whole outage, \
+                 pod_filter keeps capturing the pods it last selected (even one relabelled \
+                 out of the filter meanwhile), selects no new pod, and a reload may not \
+                 change it"
             ),
             Resource::Services => warn!(
                 stale_after_secs = stale_after.as_secs(),

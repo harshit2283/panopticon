@@ -76,9 +76,6 @@ pub const DEFAULT_HEAD_ONLY_BYTES: u64 = 4096;
 /// Upper bound for `head_only_bytes`: keeps TCP stream offsets far from
 /// sequence-number wraparound.
 pub const MAX_HEAD_ONLY_BYTES: u64 = 1 << 30;
-/// Longest `[kubernetes] relist_interval_secs`: the sync doubles it (the
-/// staleness bound) and adds it to the clock.
-pub const MAX_RELIST_INTERVAL: Duration = Duration::from_secs(86_400);
 
 /// What captured data may leave the agent: the one data-handling setting.
 ///
@@ -239,6 +236,10 @@ pub struct AgentConfig {
     pub max_events_per_sec: u64,
     /// Fixed worker pool size. Each worker drains a bounded channel.
     pub max_worker_count: usize,
+    /// `max_worker_count` as the file set it (None: the default, derived
+    /// from the CPUs available, which can change between a start and a
+    /// reload without the operator changing anything).
+    pub max_worker_count_set: Option<usize>,
     /// Per-worker bounded channel capacity, in events (queued in batches of
     /// up to 64 events / 64 KB). try_send drops if full. 4096 absorbs a
     /// ring shard drained in one burst; 1024 dropped 5% at 4K connections.
@@ -377,6 +378,7 @@ impl Default for AgentConfig {
 
             max_events_per_sec: 500_000,
             max_worker_count: num_cpus(),
+            max_worker_count_set: None,
             worker_channel_capacity: 4096,
             max_connections_tracked: 65_536,
             idle_connection_timeout: Duration::from_secs(30),
@@ -872,6 +874,7 @@ impl AgentConfigFile {
         }
         if let Some(v) = self.max_worker_count {
             base.max_worker_count = v;
+            base.max_worker_count_set = Some(v);
         }
         if let Some(v) = self.worker_channel_capacity {
             base.worker_channel_capacity = v;
@@ -1161,14 +1164,8 @@ fn validate_config(config: &AgentConfig) -> anyhow::Result<()> {
             "kubernetes.relist_interval_secs must be >= 5"
         ));
     }
-    if config.kubernetes.relist_interval > MAX_RELIST_INTERVAL {
-        anyhow::bail!(
-            "kubernetes.relist_interval_secs must be <= {} (one day)",
-            MAX_RELIST_INTERVAL.as_secs()
-        );
-    }
-    if config.tls_scan_interval.is_zero() {
-        anyhow::bail!("tls_scan_interval_secs must be >= 1");
+    if config.tls_scan_enabled && config.tls_scan_interval.is_zero() {
+        anyhow::bail!("tls_scan_interval_secs must be >= 1 (or tls_scan_enabled = false)");
     }
     if config.idle_connection_timeout.is_zero() {
         anyhow::bail!(
@@ -1236,6 +1233,26 @@ pub fn check_restart_only(running: &AgentConfig, new: &AgentConfig) -> Result<()
     Ok(())
 }
 
+/// A reload may not change `pod_filter` while Kubernetes metadata is stale
+/// (`stale`): it would resolve against labels the API has not confirmed
+/// for the whole outage. The running selection is kept until the API
+/// answers.
+pub fn check_pod_filter_reload(
+    running: &AgentConfig,
+    new: &AgentConfig,
+    stale: bool,
+) -> Result<(), String> {
+    if stale && running.pod_filter != new.pod_filter {
+        return Err(
+            "pod_filter cannot change while Kubernetes metadata is stale (the API \
+                    has not answered); the pods selected last stay captured. Retry once \
+                    the API answers"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// An output a privacy mode may forbid (`apply_privacy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Output {
@@ -1286,7 +1303,9 @@ fn unapplied_changes(running: &AgentConfig, new: &AgentConfig) -> Vec<&'static s
         pii_redact_setting: _,
         pii,
         max_events_per_sec,
-        max_worker_count,
+        // Derived from the CPUs when not set: compared as the file set it.
+        max_worker_count: _,
+        max_worker_count_set,
         worker_channel_capacity,
         max_connections_tracked,
         idle_connection_timeout,
@@ -1337,7 +1356,7 @@ fn unapplied_changes(running: &AgentConfig, new: &AgentConfig) -> Vec<&'static s
     fields! {
         capture_enabled => "capture_enabled",
         max_events_per_sec => "max_events_per_sec",
-        max_worker_count => "max_worker_count",
+        max_worker_count_set => "max_worker_count",
         worker_channel_capacity => "worker_channel_capacity",
         max_connections_tracked => "max_connections_tracked",
         idle_connection_timeout => "idle_connection_timeout_secs",
@@ -2344,10 +2363,6 @@ mod tests {
                 "idle_connection_timeout_secs = 0\n",
                 "idle_connection_timeout_secs",
             ),
-            (
-                "[kubernetes]\nrelist_interval_secs = 18446744073709551615\n",
-                "relist_interval_secs",
-            ),
         ] {
             let err = load_config_from_str(toml)
                 .err()
@@ -2355,6 +2370,42 @@ mod tests {
                 .to_string();
             assert!(err.contains(key), "{toml:?}: {err}");
         }
+    }
+
+    /// R8/R9: values the runtime copes with stay accepted: a relist
+    /// interval past what the clock can add (the staleness bound
+    /// saturates), and a zero TLS rescan interval with the scanner off.
+    #[test]
+    fn test_large_relist_and_unused_scan_interval_accepted() {
+        let c = load_config_from_str("[kubernetes]\nrelist_interval_secs = 9223372036854775807\n")
+            .unwrap();
+        let opts = crate::k8s::SyncOptions::from_config(&c.kubernetes);
+        assert!(opts.stale_after >= c.kubernetes.relist_interval);
+        load_config_from_str("tls_scan_enabled = false\ntls_scan_interval_secs = 0\n").unwrap();
+    }
+
+    /// R1: `max_worker_count` left to its CPU-derived default does not
+    /// read as a change when the CPUs available differ at reload.
+    #[test]
+    fn test_reload_ignores_derived_worker_count() {
+        let mut running = reloadable("");
+        let mut new = reloadable("[privacy]\nmode = \"metrics_only\"\n");
+        running.max_worker_count = 3;
+        new.max_worker_count = 5;
+        assert_eq!(check_restart_only(&running, &new), Ok(()));
+        let set = reloadable("max_worker_count = 5\n");
+        let err = check_restart_only(&running, &set).unwrap_err();
+        assert!(err.contains("max_worker_count"), "{err}");
+    }
+
+    /// R2: a pod_filter change is refused while the metadata is stale.
+    #[test]
+    fn test_pod_filter_reload_refused_while_stale() {
+        let a = reloadable("[[pod_filter]]\nnamespace = \"a\"\nname = \"p\"\n");
+        let b = reloadable("[[pod_filter]]\nnamespace = \"b\"\nname = \"p\"\n");
+        assert!(check_pod_filter_reload(&a, &b, true).is_err());
+        assert_eq!(check_pod_filter_reload(&a, &b, false), Ok(()));
+        assert_eq!(check_pod_filter_reload(&a, &a, true), Ok(()));
     }
 
     fn reloadable(toml: &str) -> AgentConfig {

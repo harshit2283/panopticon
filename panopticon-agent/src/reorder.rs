@@ -78,6 +78,11 @@ impl ReorderWindow {
         self.conns.is_empty()
     }
 
+    /// Records held, all connections.
+    pub(crate) fn len(&self) -> usize {
+        self.records
+    }
+
     /// When the oldest held record's hole is to be taken as a loss.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.conns

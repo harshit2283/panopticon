@@ -88,7 +88,8 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     }
     if state.stats.k8s_metadata_stale.load(Ordering::Relaxed) {
         notes.push(
-            "kubernetes metadata stale: pod names dropped, pod_filter keeps the pods last seen"
+            "kubernetes metadata stale: names from the API dropped, pod_filter keeps the \
+             pods last seen"
                 .to_string(),
         );
     }
@@ -270,8 +271,8 @@ mod tests {
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         assert_eq!(
             &body[..],
-            &b"ready (worker or reader restarts: 1; kubernetes metadata stale: pod names \
-               dropped, pod_filter keeps the pods last seen)"[..]
+            &b"ready (worker or reader restarts: 1; kubernetes metadata stale: names from \
+               the API dropped, pod_filter keeps the pods last seen)"[..]
         );
     }
 

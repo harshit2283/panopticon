@@ -122,7 +122,7 @@ max_body_bytes = 4096               # body text kept per exchange for PII scan +
 max_packet_bytes = 16384            # bytes captured per packet, in 4 KiB records (4096-65536); restart to change
 raise_packet_cap = true             # whole packets (64 KiB) on AMQP, Kafka, HTTP/2, gRPC, PostgreSQL, MySQL, Redis, DNS connections; restart to change
 tls_scan_enabled = true             # find OpenSSL/Go TLS libraries and attach uprobes
-tls_scan_interval_secs = 60        # at least 1
+tls_scan_interval_secs = 60        # at least 1 while tls_scan_enabled
 log_events = false
 json_export_path = "/var/lib/panopticon/events.jsonl"     # default: unset (off)
 pii_audit_log_path = "/var/lib/panopticon/pii-audit.jsonl" # default: unset (off)
@@ -157,7 +157,7 @@ service_name = "panopticon-agent"
 
 [kubernetes]           # pod/service names for endpoints (§5.6)
 enabled = "auto"       # "auto" = on when running in a pod with a service account token; true; false
-relist_interval_secs = 300  # full re-list of pods and services (5 to 86400)
+relist_interval_secs = 300  # full re-list of pods and services (min 5)
 watch = true           # stream changes between re-lists; false = refresh only by re-listing
 
 # [[pod_filter]]       # default: unset; this node's pods, see "Capture scope" below
@@ -595,7 +595,16 @@ forbids: a tightening closes it (§4.3), so `--capture-raw`, or
 `redacted`, nor do the per-request outputs block `metrics_only`. A reload
 that tightens the mode together with a change it does not apply is refused
 whole, the tightening included. `Config reloaded via SIGHUP` is logged only
-for a reload that was applied whole. Unknown keys are ignored silently (except inside
+for a reload that was applied whole. While Kubernetes metadata is stale, a
+reload that changes `pod_filter` is refused (§5.6).
+
+**Upgrading:** settings newly refused, at startup or by a reload:
+`idle_connection_timeout_secs = 0` (it evicted every connection at every
+sweep), `tls_scan_interval_secs = 0` with `tls_scan_enabled` on (the
+scanner's timer panicked), and a SIGHUP reload that changes any setting it
+does not apply (previously accepted, logged as reloaded, and ignored).
+`max_worker_count` left out of the file is not compared on reload (its
+default follows the CPUs available). Unknown keys are ignored silently (except inside
 `[privacy]` and `[capture]`, where they are an error), so check spelling.
 
 ### 4.3 Privacy modes
@@ -1609,11 +1618,12 @@ leave the node, use `metrics_only`.
 | `panopticon_kernel_ringbuf_drops_total` | Lost in the kernel: the agent did not drain the ring buffer fast enough. Give it more CPU |
 | `panopticon_drops_channel_full_total` | Parser workers falling behind (bursts or too little CPU) |
 | `panopticon_worker_panics_total` | Parser or PII steps that panicked on captured data. The step is skipped (a parser panic closes that connection) and the worker keeps running. Any increase is a bug: please report it |
-| `panopticon_worker_restarts_total` | Workers that panicked outside those steps: the rest of that batch is dropped (counted in `panopticon_drops_parser_error_total`) and the worker restarts with empty connection state, its connections continuing as joined late. Any increase is a bug: please report it |
+| `panopticon_worker_restarts_total` | Workers that panicked outside those steps (counted here only, not in `panopticon_worker_panics_total`): the rest of that batch and the records the worker's reorder window held are dropped (`panopticon_drops_panic_total`) and the worker restarts with empty connection state, its connections continuing as joined late. Any increase is a bug: please report it |
 | `panopticon_reader_restarts_total` | Ring-buffer drain threads that panicked and were restarted (after a backoff of 100 ms, doubling to 5 s). Any increase is a bug: please report it |
-| `panopticon_k8s_metadata_stale` | 1 while the Kubernetes API has not answered for twice the re-list interval: pod names dropped, `pod_filter` keeps the pods last seen (§5.6) |
+| `panopticon_drops_panic_total` | Records lost to a worker or ring-reader panic: the rest of the worker's batch (the panicking record included), its reorder window's held records, and a reader's records not yet handed to a worker. Also in `panopticon_events_dropped_total` |
+| `panopticon_k8s_metadata_stale` | 1 while pod or service metadata is stale (the Kubernetes API has not answered for twice the re-list interval): their names are dropped; for pods, `pod_filter` keeps the pods last selected (§5.6) |
 | `panopticon_drops_export_full_total` | Parsed exchanges the JSON writer could not keep up with (slow disk) |
-| `panopticon_drops_parser_error_total` | Streams a parser gave up on, and records dropped with a worker that restarted |
+| `panopticon_drops_parser_error_total` | Streams a parser gave up on |
 | `panopticon_tcp_segments_ignored_total` | TCP segments not parsed: retransmissions of bytes already parsed (normal on lossy links), or segments and RSTs outside the connection's sequence window (forged, or stale). Only the next expected bytes of each direction reach the parsers, once |
 | `panopticon_tcp_reorder_held_total` | TCP records held briefly because their bytes arrived ahead of the next expected byte: the records of two packets of one socket, captured on two CPUs at once, can reach the agent interleaved. Held with the rest of that connection's records (at most 5 ms, 128 KiB per connection, 1,024 records per worker) until the missing bytes arrive |
 | `panopticon_tcp_reorder_gaps_total` | Records that went on with the hole before them still open (the hold's time or space bound was reached, or the hole was wider than 64 KiB): the missing bytes are taken as lost, a gap for the parser (§5.3) |
@@ -1776,19 +1786,24 @@ Details worth knowing:
   endpoints keep DNS/IP names; startup is never delayed. Names already
   learned are dropped after twice the re-list interval (at least 60 s)
   without an answer, since pod IPs get reused. The pods themselves are
-  kept for `pod_filter`: during the outage it goes on capturing the pods it
-  last selected (including one whose labels changed meanwhile), and a pod
-  that starts during it is not captured until the API answers. That state
-  is logged as an error, shown in the `/readyz` body (the agent stays
-  ready) and in `panopticon_k8s_metadata_stale`; the next successful list
-  ends it.
+  kept for `pod_filter`: for the whole outage, however long, it goes on
+  capturing the pods it last selected (including one whose labels changed
+  meanwhile, or one deleted meanwhile whose cgroup is gone), a pod that
+  starts during it is not captured until the API answers, and a reload
+  that changes `pod_filter` is refused (the selection stays as it was).
+  That state is logged as an error, shown in the `/readyz` body (the agent
+  stays ready) and in `panopticon_k8s_metadata_stale` (1 while pod or
+  service metadata is stale); the next successful list ends it.
 - Each agent lists every pod and service in the cluster (pages of 500) once
   per `relist_interval_secs`, and holds one watch per resource: the list is
   not limited to the node, since the other end of a flow is named from it.
   Memory is on the order of 1 KB per pod (estimated, not measured); at most
-  200,000 pods and 100,000 services are kept. Past the pod cap the node's
-  own pods are kept first, then pods by `namespace/name`; the rest are
-  counted and logged once. When two live pods created in the same second
+  200,000 pods and 100,000 services are kept. Past the pod cap every pod
+  of the node is kept, and the other nodes' pods first listed (the API
+  server lists in `namespace/name` order); a watch event then admits a
+  new pod of this node in place of another node's, while another node's
+  new pod waits for the next re-list. What is left out is counted and
+  logged once. When two live pods created in the same second
   claim one IP, the greater `namespace/name` owns it.
 - Needs `list`/`watch` on `pods` and `services` and a mounted service
   account token; the Helm chart sets both up (`kubernetes.enabled`, see

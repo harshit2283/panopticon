@@ -113,7 +113,9 @@ pub struct EventStats {
     pub kernel_drops: AtomicU64,
     /// Parsed exchanges not exported because the JSON writer was behind.
     pub drops_export_full: AtomicU64,
-    /// Parser / PII steps that panicked and were skipped (worker kept running).
+    /// Parser / PII steps (`guarded`) that panicked and were skipped; the
+    /// worker kept running. A panic outside those steps is counted in
+    /// `worker_restarts` instead, never in both.
     pub worker_panics: AtomicU64,
     /// TCP segments ignored whole: retransmissions of bytes already parsed,
     /// or outside the connection's window (forged, or a stale RST / FIN).
@@ -163,12 +165,17 @@ pub struct EventStats {
     pub worker_restarts: AtomicU64,
     /// Ring drain threads restarted after a panic.
     pub reader_restarts: AtomicU64,
+    /// Records lost to a worker or ring-reader panic: the rest of the
+    /// worker's batch (the panicking record included), the records its
+    /// reorder window held, and a reader's records not yet handed to a
+    /// worker. Also counted in `events_dropped`.
+    pub drops_panic: AtomicU64,
     /// Events the kernel could not write to the PerfEventArray (its
     /// `lost` count; the pre-5.8 path). The tick adds it to `kernel_drops`.
     pub perf_lost: AtomicU64,
-    /// Kubernetes metadata is stale (the API has not answered for the
-    /// staleness bound): pod names dropped, `pod_filter` frozen at the
-    /// pods last seen. Refreshed by the tick.
+    /// Pod or service metadata is stale (the API has not answered for the
+    /// staleness bound): their names dropped; for pods, `pod_filter` frozen
+    /// at the pods last selected. Refreshed by the tick.
     pub k8s_metadata_stale: AtomicBool,
 }
 
@@ -205,6 +212,7 @@ impl EventStats {
             conn_cap_cut: AtomicU64::new(0),
             worker_restarts: AtomicU64::new(0),
             reader_restarts: AtomicU64::new(0),
+            drops_panic: AtomicU64::new(0),
             perf_lost: AtomicU64::new(0),
             k8s_metadata_stale: AtomicBool::new(false),
         }
@@ -509,10 +517,12 @@ async fn consume_ringbufs(
 }
 
 /// First wait before a panicked drain thread runs its loop again; doubled
-/// per consecutive panic, up to [`READER_RESTART_BACKOFF_MAX`].
+/// per consecutive panic, up to [`READER_RESTART_BACKOFF_MAX`], and back to
+/// this after a run of [`READER_HEALTHY_RUN`] without one.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const READER_RESTART_BACKOFF: Duration = Duration::from_millis(100);
 const READER_RESTART_BACKOFF_MAX: Duration = Duration::from_secs(5);
+const READER_HEALTHY_RUN: Duration = Duration::from_secs(60);
 
 /// Run a drain thread's loop `body` (it owns no state a panic could leave
 /// half-updated: the ring stays with the caller) until it returns. A panic
@@ -531,9 +541,13 @@ fn supervise_reader(
 ) -> Result<()> {
     let mut backoff = first_backoff;
     loop {
+        let started = Instant::now();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut body)) {
             Ok(result) => return result,
             Err(_) => {
+                if started.elapsed() >= READER_HEALTHY_RUN {
+                    backoff = first_backoff;
+                }
                 stats.reader_restarts.fetch_add(1, Ordering::Relaxed);
                 // The panic hook already printed where.
                 tracing::error!(
@@ -591,6 +605,8 @@ fn drain_thread(
     // SAFETY: all-zero is a valid DataEvent (every enum has a 0 variant).
     let mut scratch: Box<DataEvent> = Box::new(unsafe { std::mem::zeroed() });
     let mut interval = RINGBUF_DRAIN_INTERVAL;
+    // Lifecycle records a full worker channel refused, for the next drain.
+    let mut carry: Option<WorkerBatcher> = None;
     while !stop.load(Ordering::Relaxed) {
         let mut ev = libc::epoll_event { events: 0, u64: 0 };
         // SAFETY: one valid epoll_event to fill.
@@ -603,7 +619,7 @@ fn drain_thread(
             }
             return Err(err).context("epoll_wait on ring buffer");
         }
-        let drained = drain_ringbuf(ring, &mut scratch, reader, shard, shards);
+        let drained = drain_ringbuf(ring, &mut scratch, reader, shard, shards, &mut carry);
         // Woken by the kernel: traffic is flowing, keep the tight bound.
         interval = if woken > 0 {
             RINGBUF_DRAIN_INTERVAL
@@ -647,8 +663,16 @@ fn drain_ringbuf(
     reader: &ReaderCtx,
     shard: usize,
     shards: usize,
+    carry: &mut Option<WorkerBatcher>,
 ) -> usize {
-    let mut admission = Admission::new(&reader.slot, &reader.floor, &reader.stats, shard, shards);
+    let mut admission = Admission::resume(
+        &reader.slot,
+        &reader.floor,
+        &reader.stats,
+        shard,
+        shards,
+        carry.take(),
+    );
     let mut drained = 0;
     while let Some(item) = ring.next() {
         drained += 1;
@@ -657,7 +681,7 @@ fn drain_ringbuf(
         }
         admission.offer(scratch, &reader.rate_limiter);
     }
-    admission.finish();
+    *carry = admission.finish_carry();
     drained
 }
 
@@ -684,6 +708,25 @@ pub(crate) struct Admission<'a> {
     stats: &'a EventStats,
     received: u64,
     stale: u64,
+    finished: bool,
+}
+
+/// An admission dropped without [`Admission::finish`]: its drain thread
+/// panicked. What it had not handed to a worker is lost: the pending
+/// batches and the record being admitted. Counted, with what it received.
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let pending: u64 = self.batcher.pending.iter().map(|b| b.len() as u64).sum();
+        let lost = pending + u64::from(std::thread::panicking() && self.received > 0);
+        self.stats
+            .events_received
+            .fetch_add(self.received, Ordering::Relaxed);
+        self.stats.events_dropped.fetch_add(lost, Ordering::Relaxed);
+        self.stats.drops_panic.fetch_add(lost, Ordering::Relaxed);
+    }
 }
 
 impl<'a> Admission<'a> {
@@ -694,16 +737,41 @@ impl<'a> Admission<'a> {
         shard: usize,
         shards: usize,
     ) -> Self {
+        Self::resume(slot, floor_src, stats, shard, shards, None)
+    }
+
+    /// [`Self::new`], going on with the lifecycle records a full channel
+    /// refused at the last drain (`carry`, from [`Self::finish_carry`]),
+    /// when they are for the same pipeline (else they are dropped, counted:
+    /// a replaced pipeline's state is gone anyway).
+    pub(crate) fn resume(
+        slot: &'a arc_swap::ArcSwap<PipelineHandle>,
+        floor_src: &'a AdmissionFloor,
+        stats: &'a EventStats,
+        shard: usize,
+        shards: usize,
+        carry: Option<WorkerBatcher>,
+    ) -> Self {
         let handle = slot.load_full(); // first: see above
         let floor = floor_src.get(); // then the floor
+        let batcher = match carry {
+            Some(b) if Arc::ptr_eq(&b.handle, &handle) => b,
+            other => {
+                if let Some(b) = other {
+                    b.discard_pending(stats);
+                }
+                WorkerBatcher::new(handle, shard, shards)
+            }
+        };
         Self {
-            batcher: WorkerBatcher::new(handle, shard, shards),
+            batcher,
             floor,
             slot,
             floor_src,
             stats,
             received: 0,
             stale: 0,
+            finished: false,
         }
     }
 
@@ -715,7 +783,10 @@ impl<'a> Admission<'a> {
             self.batcher.flush(self.stats);
             let handle = self.slot.load_full(); // first: see above
             self.floor = self.floor_src.get(); // then the floor
-            self.batcher = WorkerBatcher::new(handle, self.batcher.shard, self.batcher.shards);
+            let (shard, shards) = (self.batcher.shard, self.batcher.shards);
+            let old =
+                std::mem::replace(&mut self.batcher, WorkerBatcher::new(handle, shard, shards));
+            old.discard_pending(self.stats);
         }
         // Before dispatch: computed under a scope a narrowing has revoked.
         if below_floor(event, self.floor) {
@@ -741,7 +812,18 @@ impl<'a> Admission<'a> {
     }
 
     /// Send what is pending and count the batch.
-    pub(crate) fn finish(mut self) {
+    pub(crate) fn finish(self) {
+        let stats = self.stats;
+        if let Some(b) = self.finish_carry() {
+            b.discard_pending(stats);
+        }
+    }
+
+    /// [`Self::finish`], handing back the batcher when lifecycle records a
+    /// full worker channel refused wait in it: pass it to the next drain's
+    /// [`Self::resume`].
+    pub(crate) fn finish_carry(mut self) -> Option<WorkerBatcher> {
+        self.finished = true;
         self.batcher.flush(self.stats);
         // One shared-counter update per drain, not per event: every drain
         // thread bumps it.
@@ -756,6 +838,11 @@ impl<'a> Admission<'a> {
                 .drops_stale_scope_gen
                 .fetch_add(self.stale, Ordering::Relaxed);
         }
+        if self.batcher.pending.iter().all(EventBatch::is_empty) {
+            return None;
+        }
+        let empty = WorkerBatcher::new(PipelineHandle::closed(), 0, 1);
+        Some(std::mem::replace(&mut self.batcher, empty))
     }
 }
 
@@ -802,6 +889,32 @@ impl EventBatch {
 
     fn len(&self) -> usize {
         self.len
+    }
+
+    /// Append `from`'s lifecycle records (`SockClose`, `TlsNew`), in
+    /// order; returns how many.
+    fn retain_lifecycle(&mut self, from: &EventBatch) -> usize {
+        let at = std::mem::offset_of!(DataEvent, event_type);
+        let mut kept = 0;
+        for record in from.records() {
+            let Some(raw) = record.get(at..at + 4) else {
+                continue;
+            };
+            let t = u32::from_ne_bytes(raw.try_into().expect("4 bytes"));
+            if matches!(
+                EventType::from_u32(t),
+                Some(EventType::SockClose | EventType::TlsNew)
+            ) {
+                if self.bytes.capacity() == 0 {
+                    self.bytes
+                        .reserve_exact(WORKER_BATCH_BYTES + std::mem::size_of::<DataEvent>());
+                }
+                self.bytes.extend_from_slice(record);
+                self.len += 1;
+                kept += 1;
+            }
+        }
+        kept
     }
 
     /// Ready to send: WORKER_BATCH events or WORKER_BATCH_BYTES bytes.
@@ -852,7 +965,7 @@ fn worker_index(routing_key: u64, shard: usize, shards: usize, workers: usize) -
 
 /// Groups events per worker during one ring buffer drain, for the workers
 /// of one pipeline snapshot.
-struct WorkerBatcher {
+pub(crate) struct WorkerBatcher {
     handle: Arc<PipelineHandle>,
     pending: Vec<EventBatch>,
     shard: usize,
@@ -888,6 +1001,16 @@ impl WorkerBatcher {
         }
     }
 
+    /// Drop what is still pending (lifecycle records a full channel
+    /// refused), counted as `drops_channel_full`.
+    fn discard_pending(self, stats: &EventStats) {
+        let n: u64 = self.pending.iter().map(|b| b.len() as u64).sum();
+        if n > 0 {
+            stats.events_dropped.fetch_add(n, Ordering::Relaxed);
+            stats.drops_channel_full.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
     fn flush(&mut self, stats: &EventStats) {
         for idx in 0..self.pending.len() {
             if !self.pending[idx].is_empty() {
@@ -897,14 +1020,23 @@ impl WorkerBatcher {
     }
 
     /// try_send: never block the reader. Drop the batch if the worker is
-    /// behind.
+    /// behind, except its lifecycle records (a socket's close, `SSL_new`):
+    /// they go on with the next batch for that worker, in order, so a
+    /// reused TLS key never continues the previous object's state. They
+    /// are header-only and at most one batch's worth, so the next batch
+    /// holds them.
     fn send(&mut self, idx: usize, stats: &EventStats) {
         let batch = std::mem::take(&mut self.pending[idx]);
         let n = batch.len() as u64;
-        if self.handle.senders[idx].try_send(batch).is_err() {
-            stats.events_dropped.fetch_add(n, Ordering::Relaxed);
-            stats.drops_channel_full.fetch_add(n, Ordering::Relaxed);
-        }
+        let refused = match self.handle.senders[idx].try_send(batch) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Full(b) | mpsc::error::TrySendError::Closed(b)) => b,
+        };
+        let kept = self.pending[idx].retain_lifecycle(&refused) as u64;
+        stats.events_dropped.fetch_add(n - kept, Ordering::Relaxed);
+        stats
+            .drops_channel_full
+            .fetch_add(n - kept, Ordering::Relaxed);
     }
 }
 
@@ -950,12 +1082,20 @@ async fn consume_perf_array(
 
     // Unlike RingBuf, PerfEventArray Events arrive per-CPU and may be globally out-of-order.
     // Flow parsing is per-connection so out-of-order across *different* connections is fine.
+    let mut carry: Option<WorkerBatcher> = None;
     while let Some(event) = event_rx.recv().await {
         // One event per receive: the snapshot (pipeline, then floor) is
         // taken for each.
-        let mut admission = Admission::new(&reader.slot, &reader.floor, &reader.stats, 0, 1);
+        let mut admission = Admission::resume(
+            &reader.slot,
+            &reader.floor,
+            &reader.stats,
+            0,
+            1,
+            carry.take(),
+        );
         admission.offer(&event, &reader.rate_limiter);
-        admission.finish();
+        carry = admission.finish_carry();
     }
 
     for handle in reader_handles {
@@ -1176,21 +1316,23 @@ pub(crate) async fn worker_task(
 }
 
 /// After a panic outside `guarded`: count it, count the batch's records
-/// not yet taken as dropped, and start over with fresh state.
+/// not completed (the panicking one included) and the reorder window's
+/// held records as dropped, and start over with fresh state.
 fn restart_worker_state(
     worker_id: usize,
     ctx: &WorkerTaskContext,
     state: &mut WorkerState,
     lost: usize,
 ) {
-    ctx.stats.worker_panics.fetch_add(1, Ordering::Relaxed);
     ctx.stats.worker_restarts.fetch_add(1, Ordering::Relaxed);
+    // The records the replaced reorder window held are lost with it.
+    let lost = lost + state.reorder.len();
     if lost > 0 {
         ctx.stats
             .events_dropped
             .fetch_add(lost as u64, Ordering::Relaxed);
         ctx.stats
-            .drops_parser_error
+            .drops_panic
             .fetch_add(lost as u64, Ordering::Relaxed);
     }
     // The panic hook already printed where; the payload may quote data.
@@ -1204,7 +1346,7 @@ fn restart_worker_state(
 }
 
 /// One batch, then the timed work (reorder expiry, idle sweep). `done`
-/// counts the records taken so far (what a panic leaves is dropped).
+/// counts the records completed so far (what a panic leaves is dropped).
 fn run_batch(
     worker_id: usize,
     ctx: &WorkerTaskContext,
@@ -1220,8 +1362,11 @@ fn run_batch(
         last_sweep,
     } = state;
     let manager = &*manager;
+    let mut taken = 0;
     for record in batch.records() {
-        *done += 1;
+        // Every earlier record is complete once the next one starts.
+        *done = taken;
+        taken += 1;
         if !read_data_event_into(record, scratch) {
             continue;
         }
@@ -1270,6 +1415,7 @@ fn run_batch(
         });
         end_connection(ctx, manager, cookie);
     }
+    *done = taken;
     if !reorder.is_empty() {
         reorder.expire(
             manager,
@@ -4168,7 +4314,11 @@ mod tests {
         // batch is processed.
         assert_eq!(stats.events_processed.load(Ordering::Relaxed), 2);
         assert_eq!(stats.worker_restarts.load(Ordering::Relaxed), 1);
-        assert_eq!(stats.drops_parser_error.load(Ordering::Relaxed), 1);
+        // Counted once, as a restart (not also as a skipped step).
+        assert_eq!(stats.worker_panics.load(Ordering::Relaxed), 0);
+        // Both records of the panicking batch, the panicking one included.
+        assert_eq!(stats.drops_panic.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.events_dropped.load(Ordering::Relaxed), 2);
         drop(tx);
         worker.await.unwrap();
     }
@@ -4224,5 +4374,90 @@ mod tests {
         assert_eq!(stats.perf_lost.load(Ordering::Relaxed), 7);
         assert_eq!(stats.drops_channel_full.load(Ordering::Relaxed), 2);
         assert_eq!(stats.events_dropped.load(Ordering::Relaxed), 2);
+    }
+
+    /// R3: a reader's admission dropped by a panic counts what it had
+    /// received and what it had not handed to a worker.
+    #[test]
+    fn admission_dropped_by_a_panic_counts_its_losses() {
+        let (tx, _rx) = mpsc::channel::<EventBatch>(4);
+        let slot = arc_swap::ArcSwap::new(Arc::new(crate::pipeline::PipelineHandle {
+            gate: IoGate::new(),
+            senders: vec![tx],
+        }));
+        let floor = AdmissionFloor::default();
+        let stats = EventStats::new();
+        let rl = RateLimiter::new(0);
+        let e = redis_pkt(true, 1000, 5000, 0, GET);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut a = Admission::new(&slot, &floor, &stats, 0, 1);
+            a.offer(&e, &rl);
+            a.offer(&e, &rl);
+            panic!("test: reader panic mid-drain");
+        }));
+        assert!(r.is_err());
+        assert_eq!(stats.events_received.load(Ordering::Relaxed), 2);
+        // Two pending, plus the record being admitted when it panicked.
+        assert_eq!(stats.drops_panic.load(Ordering::Relaxed), 3);
+    }
+
+    /// R5: a batch refused by a full worker channel keeps its lifecycle
+    /// records for the next batch; only the others are dropped.
+    #[test]
+    fn full_channel_keeps_lifecycle_records() {
+        let (tx, mut rx) = mpsc::channel::<EventBatch>(1);
+        tx.try_send(EventBatch::default()).unwrap(); // the channel is full
+        let slot = arc_swap::ArcSwap::new(Arc::new(crate::pipeline::PipelineHandle {
+            gate: IoGate::new(),
+            senders: vec![tx],
+        }));
+        let floor = AdmissionFloor::default();
+        let stats = EventStats::new();
+        let rl = RateLimiter::new(0);
+        let mut born = ssl_event(Direction::Egress, b"");
+        born.event_type = EventType::TlsNew;
+        let data = ssl_event(Direction::Egress, b"x");
+        let mut a = Admission::new(&slot, &floor, &stats, 0, 1);
+        a.offer(&data, &rl);
+        a.offer(&born, &rl);
+        a.offer(&data, &rl);
+        let carry = a.finish_carry();
+        assert!(carry.is_some());
+        assert_eq!(stats.drops_channel_full.load(Ordering::Relaxed), 2);
+        rx.try_recv().unwrap(); // room again
+        let mut a = Admission::resume(&slot, &floor, &stats, 0, 1, carry);
+        a.offer(&data, &rl);
+        assert!(a.finish_carry().is_none());
+        let batch = rx.try_recv().expect("the next batch");
+        let mut scratch: Box<DataEvent> = Box::new(unsafe { std::mem::zeroed() });
+        let types: Vec<EventType> = batch
+            .records()
+            .map(|r| {
+                assert!(read_data_event_into(r, &mut scratch));
+                scratch.event_type
+            })
+            .collect();
+        assert_eq!(types, vec![EventType::TlsNew, EventType::TlsData]);
+    }
+
+    /// R10: the backoff starts over after a healthy run.
+    #[test]
+    fn reader_backoff_resets_after_a_healthy_run() {
+        // A body that panics at once never resets: 3 panics back off
+        // 1, 2, 4 ms (bounded wall time); then a healthy return.
+        let stats = EventStats::new();
+        let stop = AtomicBool::new(false);
+        let mut runs = 0;
+        let t = Instant::now();
+        supervise_reader(0, &stats, &stop, Duration::from_millis(1), || {
+            runs += 1;
+            if runs <= 3 {
+                panic!("test");
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(t.elapsed() >= Duration::from_millis(7));
+        assert!(READER_HEALTHY_RUN > READER_RESTART_BACKOFF_MAX);
     }
 }

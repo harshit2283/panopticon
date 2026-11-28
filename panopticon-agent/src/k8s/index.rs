@@ -208,10 +208,12 @@ fn prefer(a: &PodRecord, b: &PodRecord) -> bool {
     (&a.namespace, &a.name) > (&b.namespace, &b.name)
 }
 
-/// Order `recs` so that, past `cap`, which pods are kept does not depend
-/// on the API's order: this node's pods first (what `pod_filter` selects
-/// among), then by `namespace/name`. Truncates to `cap`; returns how many
-/// were left out.
+/// Past `cap`, keep this node's pods first (what `pod_filter` selects
+/// among), then the others by `namespace/name`, among the pods a list
+/// returned. Truncates to `cap`; returns how many were left out. The list
+/// itself (`ApiClient::list_all`) keeps every pod of this node but only the
+/// first `cap` others in the API's order (the kube-apiserver lists in
+/// `namespace/name` order), so which other pods survive follows that order.
 pub fn cap_order(recs: &mut Vec<(String, PodRecord)>, node: Option<&str>, cap: usize) -> u64 {
     if recs.len() <= cap {
         return 0;
@@ -249,7 +251,8 @@ impl Store {
     /// (this agent's) takes the place of another node's pod, the greatest
     /// `namespace/name` (counted in `dropped`): `pod_filter` selects among
     /// this node's pods, so a watch event must not lose one until the next
-    /// re-list.
+    /// re-list. Another node's new pod at the cap is refused (admission by
+    /// arrival) until a re-list orders them again.
     pub fn upsert_pod_preferring(
         &mut self,
         key: String,

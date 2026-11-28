@@ -502,6 +502,7 @@ async fn main() -> Result<()> {
         let config_swap = Arc::clone(&shared_config);
         let reload_scope_tx = scope_tx.clone();
         let reload_k8s = k8s_metadata.is_some();
+        let reload_meta = k8s_metadata.clone();
         let sighup_handle = tokio::spawn(async move {
             let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
                 .expect("failed to register SIGHUP handler");
@@ -539,6 +540,13 @@ async fn main() -> Result<()> {
                             })
                             .and_then(|()| {
                                 config::check_restart_only(&config_swap.load(), &new_config)
+                            })
+                            .and_then(|()| {
+                                config::check_pod_filter_reload(
+                                    &config_swap.load(),
+                                    &new_config,
+                                    reload_meta.as_ref().is_some_and(|m| m.is_stale()),
+                                )
                             })
                             .and_then(|()| {
                                 if new_config.pod_filter.is_some() && !reload_k8s {

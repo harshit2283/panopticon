@@ -186,8 +186,9 @@ production-hardened compliance platform.
   as an error once per pod and reason and counted, on every
   re-resolution, in `panopticon_pod_filter_unresolved_total{reason}`.
   When the Kubernetes API has not answered for twice the re-list interval
-  (at least 60 s), pod names are dropped but `pod_filter` keeps the pods it
-  last selected (new pods wait for the API), shown in `/readyz` and
+  (at least 60 s), pod names are dropped but, for the whole outage,
+  `pod_filter` keeps the pods it last selected (new pods wait for the API,
+  and a reload may not change `pod_filter`), shown in `/readyz` and
   `panopticon_k8s_metadata_stale` (unit-tested against a fake API server,
   not yet on a cluster).
   Static pods are not supported (kubelet names their cgroup by the
