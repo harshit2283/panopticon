@@ -544,9 +544,10 @@ production-hardened compliance platform.
     HTTP/1.1, MySQL, PostgreSQL and Kafka. gRPC/HTTP/2
     pair by stream ID.
 - PII detection:
-  - Regex-first scanning is the stable baseline: 16 validated patterns
+  - Regex-first scanning is the stable baseline: 18 validated patterns
     (checksums, issuer prefixes, context keywords), including Indian
-    identifiers. On the labelled corpus (`tests/pii/`), 1.1% of clean
+    identifiers, run on every field as captured and decoded
+    (percent-encoding, JSON escapes, HTML character references). On the labelled corpus (`tests/pii/`), 1.1% of clean
     payloads produce a finding, down from 54%. Remaining misses are numbers
     with no context; see `BENCHMARKS.md` §3.
   - ONNX-backed ML inference is optional and throughput-sensitive.
@@ -555,7 +556,9 @@ production-hardened compliance platform.
     with credential context is exported as its verb and `<statement
     withheld>`, without bound values; any other field with credential
     context is exported as `<field withheld>` unless each credential is a
-    form parameter, a scalar JSON member or URI userinfo, whose value is
+    form parameter, a scalar JSON member, URI userinfo or a secret
+    recognised by its shape (a PEM private key's body, a vendor-prefixed
+    token such as `ghp_` or `sk_live_`), whose value is
     then masked; credential-named headers are masked, and Redis
     credential commands are masked before the same rule (so `AUTH` stays
     readable, while `CONFIG GET requirepass` is withheld). A credential word that is a bare name is not credential

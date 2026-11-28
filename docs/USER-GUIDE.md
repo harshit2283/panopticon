@@ -646,7 +646,10 @@ the agent at startup with a message saying why:
 - `redacted` with `[pii] enabled = false` or `regex_enabled = false` (nothing
   would be masked);
 - the external PII service in any mode other than `full` (it is sent raw
-  values);
+  values). In `full` it is used over `https` only, unless
+  `pii_external_url_allowlist` names its `http://` origin (a host alone
+  allows `https` only); only its origin is ever logged, never userinfo,
+  path or query;
 - `[pii] redact = false` outside `full`. `redact` otherwise follows the mode
   and is best left out. The one combination kept from before the mode
   existed: `redact = true` with `mode = "full"` keeps the event export
@@ -725,7 +728,9 @@ One JSON object per completed exchange. A real record (body shortened):
 | `src_*`, `dst_*` | Addresses of the packet that completed the exchange (usually the response). Addresses are IPv4 as a 32-bit integer (`2130706433` = `127.0.0.1`). |
 | `pid` | TLS exchanges: the process whose TLS calls were captured |
 | `src_workload`, `dst_workload` | Kubernetes identity of `src_addr` / `dst_addr` (§5.6), e.g. `payments/checkout`. Present only with Kubernetes identity on and the address known to the API. |
-| `pii.entities` | What was found; offsets are relative to the field it was found in |
+| `pii.entities` | What was found. `start` and `end` are byte offsets into the field it was found in, as captured (a value found decoded, `alice%40example.com`, spans the bytes it was decoded from), so they give each value's length even in `redacted` |
+| `pii.redacted_text` | The response body (`payload_text`) again, after redaction, when it held PII and values were replaced; absent otherwise. It holds nothing `payload_text` does not |
+| `pii.scanned_bytes` | Bytes scanned, over all fields |
 | `pii.redacted` | `true` if values were replaced before export |
 
 ### 5.2 PII audit log (`--pii-audit-log`)
@@ -751,24 +756,31 @@ Categories (redaction placeholder in brackets):
 |---|---|
 | `Email` (`<EMAIL>`) | Email addresses, `example.com` included; not asset names like `logo@2x.png` |
 | `PhoneUs` (`<PHONE_US>`) | North American numbers (valid area and exchange codes) |
-| `PhoneIn` (`<PHONE_IN>`) | Indian mobiles: `+91 98765 43210`, `+919876543210`, `09876543210` |
+| `PhoneIn` (`<PHONE_IN>`) | Indian mobiles: `+91 98765 43210`, `+919876543210`; written `09876543210`, `9876543210` or `919876543210` only after a phone word (below) |
 | `PhoneIntl` (`<PHONE_INTL>`) | Other `+`-prefixed numbers, 8–15 digits |
 | `Ssn` (`<SSN>`) | US SSNs written `123-45-6789` |
 | `CreditCard` (`<CREDIT_CARD>`) | 13–19 digits passing Luhn with a real issuer prefix (Visa, Mastercard, Amex, RuPay, …) |
 | `Aadhaar` (`<AADHAAR>`) | 12 digits, first 2–9, valid Verhoeff check digit |
-| `Pan` (`<PAN>`) | Indian PAN, `AAAPA9999A` with a valid holder-type letter |
-| `Upi` (`<UPI>`) | UPI IDs with a known bank handle: `name@okaxis`, `9876543210@ybl` |
-| `Gstin` (`<GSTIN>`) | GSTINs with a valid state code and check character |
+| `Pan` (`<PAN>`) | Indian PAN, `AAAPA9999A` with a valid holder-type letter; in lower case (`aaapa9999a`) only after the word "pan" |
+| `Upi` (`<UPI>`) | UPI IDs with a known bank handle, in any case: `name@okaxis`, `9876543210@ybl`, `Name@OKAXIS` |
+| `Gstin` (`<GSTIN>`) | GSTINs with a valid state code and check character, in upper or lower case |
 | `PassportIn` (`<PASSPORT_IN>`) | Indian passport numbers, only after the word "passport" |
 | `Iban` (`<IBAN>`) | IBANs, compact or spaced, passing mod-97 |
+| `Ifsc` (`<IFSC>`) | Indian bank branch codes (`SBIN0001234`), only after the word "ifsc" |
+| `BankAccountIn` (`<BANK_ACCOUNT_IN>`) | 9 to 18 digits, only after an account word: `acct`, `a/c`, `account_no`, `account number`, `bank_account`, `beneficiary` and similar (not `account` alone, nor `account_id`) |
 | `IpV4` (`<IP_V4>`) | Every IPv4 address (client addresses are personal data) |
 | `Jwt` (`<JWT>`) | JSON Web Tokens |
 | `ApiKey` (`<API_KEY>`) | A value after `api_key`, `secret_key`, `access_token` and similar |
 | `AwsKey` (`<AWS_KEY>`) | AWS access key IDs (`AKIA…`, `ASIA…`) |
 
 A US number written without separators or `+1` (`4155552671`), and an Indian
-mobile without `+91` (`9876543210`, `09876543210`), counts as a phone only
-when a word like `phone`, `mobile`, `msisdn` or `tel` comes just before it.
+mobile without `+91` (`9876543210`, `09876543210`, `919876543210`), counts as
+a phone only when a word like `phone`, `mobile`, `msisdn` or `tel` comes just
+before it. A card or IBAN is found next to another number too: after a
+date or quantity (`2024-01-15 4111111111111111`), or followed by more groups
+(`… 7519 EURO`, a card then `123`). A card, a phone after a phone word, or
+an SSN after the word "ssn" is also found glued to the word before it
+(`user_4111111111111111`, `tel9876543210`, `SSN123-45-6789`).
 Builds with ML (`--features ml` and a model) add `PersonName`, `Location`,
 `Organization` and `DateOfBirth`. Per-type precision and recall are in
 [BENCHMARKS.md §3](BENCHMARKS.md#3-pii-detection-accuracy).
@@ -778,8 +790,16 @@ Builds with ML (`--features ml` and a model) add `PersonName`, `Location`,
 In privacy mode `redacted` (the default), before anything is logged or
 exported:
 
-- the **path and query string** are scanned (also in percent-decoded form) and
-  matches replaced by `<CATEGORY>`, e.g. `<EMAIL>`;
+- the **path and query string** are scanned and matches replaced by
+  `<CATEGORY>`, e.g. `<EMAIL>`. Every field below is scanned the same way:
+  as captured and decoded, up to three rounds of JSON escapes (a `\u`
+  followed by four hex digits), HTML character references (`&#64;`, `&#x40;`,
+  `&commat;`, `&amp;` …) and percent-encoding (`%40`, `+` as a space), so a
+  value is found in a form body (`email=alice%40example.com`), a `Referer`
+  or `Location` URL, an escaped JSON string or HTML. A value found decoded
+  is replaced in the field as captured, over the bytes it was decoded from,
+  and the rest of the field is exported as it was sent
+  (`/u?e=dave%2540example.com&n=1` exports `/u?e=<EMAIL>&n=1`);
 - **header names and values** are scanned the same way, for every protocol
   (HTTP headers, gRPC metadata, Kafka `client_id`, AMQP consumer tags,
   routing keys and reply texts). HTTP, HTTP/2 and gRPC credential headers are
@@ -830,6 +850,15 @@ data. Known limits:
   longer withholds a field whole, so one of these beside it
   (`sort_key: 1, pin-entry: 7392`, withheld when `sort_key` was a
   credential name) is now exported with the rest of the field;
+- JWTs and AWS access key IDs are PII categories (§5.2), not credential
+  forms: `full` mode exports them;
+- characters that only look like a credential name's letters
+  (homoglyphs: a Cyrillic `а` in `pаssword`, mathematical letters) are
+  not folded: only fullwidth forms, Latin diacritics and the scripts
+  listed below are;
+- encodings nested more than three deep (`%25252540`): both the
+  credential view and PII scanning decode at most three rounds of JSON
+  escapes, HTML references and percent-encoding;
 - encodings the agent does not decode: compressed bodies (gzip, deflate,
   compressed gRPC and Kafka batches), UTF-16 or UTF-32 text beyond plain
   ASCII, HTML named entities other than `&amp;` `&quot;` `&apos;` `&lt;`
@@ -865,7 +894,11 @@ also beside a credential that was masked before
   `apikey`, `api_key`, `accesskey`, `access_key`, `privatekey`,
   `private_key`, `credential`, `signature`, `authorization`,
   `requirepass`, `masterauth`, `csrf`, `xsrf`, `bearer`,
-  `clientassertion` or `client_assertion` (so the camelCase `apiKey`,
+  `clientassertion`, `client_assertion`, `securitycode`, `security_code`
+  (a card's CVV), or "password" in German, Dutch, Spanish, Catalan, French,
+  Norwegian, Swedish, Finnish or Danish (`passwort`, `kennwort`,
+  `wachtwoord`, `contrasena`, `contrasenya`, `motdepasse`, `mot_de_passe`,
+  `passord`, `losenord`, `salasana`, `adgangskode`) (so the camelCase `apiKey`,
   `privateKey`, `accessKey` and `clientAssertion` count, case folded),
   or ending in `_pass` or `_auth` (names of any length), or `IDENTIFIED`
   followed by `BY`, `WITH`, `VIA`, `AS` or `USING`;
@@ -924,8 +957,52 @@ also beside a credential that was masked before
 - userinfo, `user:password@host`, with or without a scheme (the `:` of
   `scheme://` and `mailto:` do not count), and any `//` authority whose
   userinfo holds a `:` (RFC 3986: `,` and `;` may be part of the
-  password), whatever follows the `@` (`postgres://user:pw@/db`, a Unix
-  socket, is masked).
+  password, and a `#`, invalid there but pasted into connection strings,
+  is read as part of it: `redis://:p#ss@cache` is masked), whatever
+  follows the `@` (`postgres://user:pw@/db`, a Unix socket, is masked).
+  Userinfo is also looked for in the field decoded with its `#` kept,
+  which is not a SQL comment marker there (`admin:p#ss@db` is withheld). A
+  `#` after a host with no `:` before it starts a fragment, not a
+  password (`https://docs.example.com#mailto:bob@example.com` is exported
+  as it is).
+
+Some names only mark a value, never a field: short forms of "password"
+(`pw`, `psw`, `pswd`), a card's security code (`cvv`, `cvv2`, `cvc`,
+`cvc2`, `csc`), and "password" where the word is short or common inside
+other words and names (`senha`, `clave`, `parola`, `sifre`, `heslo`,
+`haslo`, `jelszo`, `lozinka`). As the whole name of a query or form
+parameter or of a JSON member with a string, number, `true`, `false` or
+`null` value, or as its last segment after `_`, `-` or `.` or in brackets
+(`card_cvv`, `user[pw]`), its value becomes `<REDACTED>`
+(`{"cvv":"<REDACTED>"}`). Anywhere else they are not context: a field is
+never withheld for one (`<c ClaveProdServ="01010101"/>`,
+`{"pw":{"min":8}}` and `{"csc":["a"]}` are exported as they are).
+
+Names written in other characters are read folded too: fullwidth forms
+(`ｐａｓｓｗｏｒｄ`), Latin letters with diacritics (`contraseña`,
+`lösenord`, `hasło`) and "password" in Cyrillic, Chinese, Japanese and
+Korean (`пароль`, `密码`, `パスワード`, `비밀번호`). A field whose folded
+text shows more credential context than the field itself is withheld
+whole (its spans cannot be placed in the field), and a header with such a
+name is masked.
+
+Some secrets are recognised by their shape alone, under any name or none,
+and masked wherever they are (a certain structure, as below, so also under
+`builtin = "names_only"`): the body of a PEM private key (`-----BEGIN …
+PRIVATE KEY-----`, also form-encoded, to its `END` line, which stays
+readable with the `BEGIN` line, whatever is between, such as PGP headers;
+cut off before it, to the end of the field or of the JSON string), and
+tokens with a vendor's fixed prefix: GitHub
+(`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), GitLab
+(`glpat-`), Slack (`xoxb-`, `xoxp-`, …), Stripe secret and restricted keys
+and webhook secrets (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`,
+`whsec_`), Google API keys (`AIza`), Anthropic (`sk-ant-`) and OpenAI
+(`sk-proj-`, `sk-svcacct-`, `sk-admin-`, and `sk-` with 48 letters and
+digits) keys, npm (`npm_`), Hugging Face (`hf_`), SendGrid (`SG.`),
+Shopify (`shpat_`, …) and PyPI upload tokens. A token must stand alone (no
+letter, digit, `_` or `-` just before or after it, in the field as
+captured or decoded: `%22ghp_…`, `\nghp_…` and `&#34;ghp_…` stand alone);
+it becomes `<REDACTED>`.
 
 A word from the first list is not context when it is a *bare name*: in
 one of the two allowlisted positions below, each only in a field of its
@@ -1019,8 +1096,9 @@ What is exported then:
   value becomes `<REDACTED>` and the rest stays readable: a query or form
   parameter (`name=value` at the start or after `?` or `&`, the value
   running to `&` or the end without a space), a JSON member whose value is
-  a string, number, `true`, `false` or `null`, or the password of a `//`
-  authority (`scheme://user:<REDACTED>@host`). So `/login?password=x&q=1`
+  a string, number, `true`, `false` or `null`, the password of a `//`
+  authority (`scheme://user:<REDACTED>@host`), or a secret recognised by
+  its shape (above: a PEM private key's body, a vendor-prefixed token). So `/login?password=x&q=1`
   exports `/login?password=<REDACTED>&q=1`, while a JSON array or object
   under a credential name, a password in prose or `Authorization: Bearer …`
   inside a body withholds the field. A parameter or JSON member of these
@@ -1572,7 +1650,7 @@ scanned at that moment finishes with the previous rules.
 
 `builtin = "names_only"` keeps the cheap built-in rules: credential-named
 headers, the certain structures above (credential-named form parameters
-and JSON members, URI userinfo), SQL statement withholding and Redis
+and JSON members, URI userinfo, secrets recognised by shape), SQL statement withholding and Redis
 whole-command withholding (both decided by the parsers). It skips
 looking for credential context in the free text of other fields, so a
 body mentioning a token in prose, or a JSON array under a credential name,

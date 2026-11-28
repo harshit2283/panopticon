@@ -26,7 +26,7 @@ Panopticon must detect personally identifiable information (PII) in captured net
 | Memory overhead | < 250MB (including model) |
 | Precision | > 95% (minimize false positives) |
 | Recall | > 85% (minimize false negatives) |
-| PII types | 16 regex categories + 4 ML (NER) categories |
+| PII types | 18 regex categories + 4 ML (NER) categories |
 
 ### PII Categories
 

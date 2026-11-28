@@ -79,6 +79,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "a regex compiled from a constant word list",
     ),
     (
+        "protocol/secrets.rs",
+        "SHAPED_SECRETS",
+        "a regex compiled from a constant pattern",
+    ),
+    (
         "protocol/credential_rules.rs",
         "RULES",
         "the compiled [credentials] config (operator patterns, builtin level)",

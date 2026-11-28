@@ -2010,16 +2010,25 @@ const SCAN_LOOKAHEAD: usize = 256;
 /// request-line and header-line limit of common HTTP servers.
 const MAX_FIELD_BYTES: usize = 8 * 1024;
 
-/// Bound the bodies to `max` bytes around a PII scan: scan up to
-/// `max + SCAN_LOOKAHEAD`, then cut to `max` and drop a token the cut split,
-/// so no prefix of an undetected value (`123-45-6` of an SSN) is exported.
-/// The other string fields get the same treatment at [`MAX_FIELD_BYTES`].
+/// Bound the bodies to `max` bytes around a PII scan: cut to
+/// `max + SCAN_LOOKAHEAD` before the scan and to `max` after it, each cut
+/// dropping the value it split ([`cut_partial_token`]), so no prefix of an
+/// undetected value (`123-45-6` of an SSN) is exported. The first cut
+/// matters when redaction shrinks the text (a long JWT becomes `<JWT>`):
+/// what was scanned past `max` then fits under it and is exported, and it
+/// holds no value the scan saw only part of. The other string fields get
+/// the same treatment at [`MAX_FIELD_BYTES`].
 fn scan_with_body_cap(
     msg: &mut crate::protocol::L7Message,
     max: usize,
     scan: impl FnOnce(&mut crate::protocol::L7Message) -> Option<crate::pii::PiiReport>,
 ) -> Option<crate::pii::PiiReport> {
-    cap_body_text(msg, max.saturating_add(SCAN_LOOKAHEAD));
+    for text in [&mut msg.payload_text, &mut msg.request_text]
+        .into_iter()
+        .flatten()
+    {
+        cut_partial_token(text, max.saturating_add(SCAN_LOOKAHEAD));
+    }
     // A header name is classified whole (credential header or not): one
     // that would be cut is withheld with its value instead.
     for (name, value) in msg.headers.iter_mut() {
@@ -2041,11 +2050,7 @@ fn scan_with_body_cap(
         });
     };
     fields(msg, &mut |text| {
-        if text.len() > MAX_FIELD_BYTES + SCAN_LOOKAHEAD {
-            text.truncate(
-                crate::protocol::truncate_utf8(text, MAX_FIELD_BYTES + SCAN_LOOKAHEAD).len(),
-            );
-        }
+        cut_partial_token(text, MAX_FIELD_BYTES + SCAN_LOOKAHEAD)
     });
     let mut report = scan(msg);
     fields(msg, &mut |text| cut_partial_token(text, MAX_FIELD_BYTES));
@@ -2063,35 +2068,67 @@ fn scan_with_body_cap(
     report
 }
 
+/// How far back [`cut_partial_token`] drops the groups of a spaced number
+/// it split: a spaced IBAN (34 characters and 8 spaces) fits.
+const SPLIT_GROUPS_BACK: usize = 64;
+
 /// Cut `text` to at most `max` bytes; when the cut falls inside a token
-/// (letters, digits and `-._@+%`), drop that token's head too.
+/// (letters, digits and `-._@+%`), drop that token's head too. Within
+/// [`SPLIT_GROUPS_BACK`] bytes of the cut, `\&#;` are token characters as
+/// well, so that a JSON escape or an HTML reference inside a value does
+/// not end it (`carol\u0040exa…`, `erin&#64;exa…`), without a text of entities
+/// (`a&amp;b&amp;…`) reading as one token to drop. When the cut falls
+/// inside a spaced number (inside a group, or at the space before the
+/// next group: `4111 1111 111`, `4111 1111 1111|`, `+91 98765|`), also
+/// drop the groups before it: each one with a digit, joined by a space,
+/// back to [`SPLIT_GROUPS_BACK`] bytes before the cut.
 fn cut_partial_token(text: &mut String, max: usize) {
     if text.len() <= max {
         return;
     }
-    let is_token = |c: char| c.is_alphanumeric() || "-._@+%".contains(c);
-    let mut keep = crate::protocol::truncate_utf8(text, max).len();
-    if text[keep..].chars().next().is_some_and(is_token) {
-        keep = text[..keep]
-            .char_indices()
+    let cut = crate::protocol::truncate_utf8(text, max).len();
+    let is_token = |c: char, i: usize| {
+        c.is_alphanumeric()
+            || "-._@+%".contains(c)
+            || "\\&#;".contains(c) && cut.saturating_sub(i) <= SPLIT_GROUPS_BACK
+    };
+    let token_start = |head: &str| {
+        head.char_indices()
             .rev()
-            .find(|&(_, c)| !is_token(c))
-            .map_or(0, |(i, c)| i + c.len_utf8());
-    }
-    text.truncate(keep);
-}
-
-/// Bound the body text a message carries before PII scanning and export.
-fn cap_body_text(msg: &mut crate::protocol::L7Message, max: usize) {
-    for text in [&mut msg.payload_text, &mut msg.request_text]
-        .into_iter()
-        .flatten()
-    {
-        if text.len() > max {
-            let keep = crate::protocol::truncate_utf8(text, max).len();
-            text.truncate(keep);
+            .find(|&(i, c)| !is_token(c, i))
+            .map_or(0, |(i, c)| i + c.len_utf8())
+    };
+    let rest = &text[cut..];
+    let inside = rest.chars().next().is_some_and(|c| is_token(c, cut));
+    // The next group of a spaced number starts just after the cut.
+    let before_group = rest
+        .strip_prefix(' ')
+        .and_then(|r| r.chars().next())
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let mut keep = if inside {
+        token_start(&text[..cut])
+    } else {
+        cut
+    };
+    if inside || before_group {
+        let floor = cut.saturating_sub(SPLIT_GROUPS_BACK);
+        loop {
+            let end = if text[..keep].ends_with(' ') {
+                keep - 1
+            } else {
+                keep
+            };
+            let group = token_start(&text[..end]);
+            if group == end
+                || group < floor
+                || !text[group..end].bytes().any(|b| b.is_ascii_digit())
+            {
+                break;
+            }
+            keep = group;
         }
     }
+    text.truncate(keep);
 }
 
 /// Stand-in endpoints for TLS uprobe events, which carry no addresses: the
@@ -3813,14 +3850,22 @@ mod tests {
     }
 
     #[test]
-    fn cap_body_text_bounds_both_bodies_on_char_boundaries() {
+    fn body_cap_bounds_both_bodies_on_char_boundaries() {
         let mut msg =
             crate::protocol::L7Message::new(Protocol::Http1, crate::protocol::Direction::Egress, 0);
-        msg.payload_text = Some("é".repeat(3000)); // 6000 bytes, 2-byte chars
+        msg.payload_text = Some("é ".repeat(3000)); // 9000 bytes, 2-byte chars
         msg.request_text = Some("short".to_string());
-        cap_body_text(&mut msg, 4095);
-        assert_eq!(msg.payload_text.as_deref().map(str::len), Some(4094));
+        scan_with_body_cap(&mut msg, 4095, |_| None);
+        // The cut at 4095 falls between words, the one at 4096 inside an
+        // `é`: it is dropped with the word it starts.
+        assert_eq!(msg.payload_text.as_deref().map(str::len), Some(4095));
+        assert!(msg.payload_text.as_deref().unwrap().ends_with("é "));
         assert_eq!(msg.request_text.as_deref(), Some("short"));
+        let mut msg =
+            crate::protocol::L7Message::new(Protocol::Http1, crate::protocol::Direction::Egress, 0);
+        msg.payload_text = Some("é ".repeat(3000));
+        scan_with_body_cap(&mut msg, 4096, |_| None);
+        assert_eq!(msg.payload_text.as_deref().map(str::len), Some(4095));
     }
 
     #[test]
@@ -4459,5 +4504,398 @@ mod tests {
         .unwrap();
         assert!(t.elapsed() >= Duration::from_millis(7));
         assert!(READER_HEALTHY_RUN > READER_RESTART_BACKOFF_MAX);
+    }
+}
+
+/// Leak inputs from the 2026-11-28 privacy audit (`redacted`, the default
+/// mode, unless a test says otherwise): each value must be absent from
+/// every field the exporters carry.
+#[cfg(test)]
+mod privacy_leak_tests {
+    use super::scan_with_body_cap;
+    use crate::protocol::{Direction, L7Message, Protocol};
+
+    fn msg() -> L7Message {
+        L7Message::new(Protocol::Http1, Direction::Egress, 0)
+    }
+
+    /// Every exported string of `m`, joined.
+    fn exported(m: &L7Message) -> String {
+        let mut out = Vec::new();
+        for f in [
+            &m.method,
+            &m.path,
+            &m.content_type,
+            &m.request_text,
+            &m.payload_text,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.push(f.clone());
+        }
+        for (n, v) in &m.headers {
+            out.push(format!("{n}: {v}"));
+        }
+        out.join("\n")
+    }
+
+    /// `m` as `redacted` mode exports it (body cap 4096).
+    fn redacted(mut m: L7Message) -> String {
+        let engine = crate::pii::PiiEngine::new(&crate::config::PiiConfig::default(), &[]);
+        scan_with_body_cap(&mut m, 4096, |m| engine.scan_message_with(m, true));
+        exported(&m)
+    }
+
+    /// `m` as `full` mode exports it (credentials masked, PII kept).
+    fn full(mut m: L7Message) -> String {
+        let engine = crate::pii::PiiEngine::new(&crate::config::PiiConfig::default(), &[]);
+        scan_with_body_cap(&mut m, 4096, |m| engine.scan_message_with(m, false));
+        exported(&m)
+    }
+
+    const BOTH: [fn(L7Message) -> String; 2] = [redacted, full];
+
+    fn assert_absent(out: &str, secrets: &[&str]) {
+        for s in secrets {
+            if let Some(at) = out.find(s) {
+                let lo = out.floor_char_boundary(at.saturating_sub(200));
+                let hi = out.ceil_char_boundary((at + s.len() + 200).min(out.len()));
+                panic!("{s:?} exported in:\n…{}…", &out[lo..hi]);
+            }
+        }
+    }
+
+    // H-1: encoded PII in bodies, headers and a double-encoded path.
+
+    #[test]
+    fn leak_h1_form_body_percent_encoded() {
+        let mut m = msg();
+        m.path = Some("/signup".into());
+        m.request_text = Some(
+            "name=Alice&email=alice%40example.com&phone=%2B919876543210&upi=alice%40okaxis".into(),
+        );
+        let out = redacted(m);
+        assert_absent(
+            &out,
+            &["alice%40example.com", "919876543210", "alice%40okaxis"],
+        );
+        assert!(out.contains("name=Alice&email=<EMAIL>"), "{out}");
+    }
+
+    #[test]
+    fn leak_h1_header_with_encoded_url() {
+        let mut m = msg();
+        m.path = Some("/x".into());
+        m.headers = vec![(
+            "referer".into(),
+            "https://shop.example/?email=bob%40example.com".into(),
+        )];
+        let out = redacted(m);
+        assert_absent(&out, &["bob%40example", "bob@example"]);
+        assert!(
+            out.contains("referer: https://shop.example/?email=<EMAIL>"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn leak_h1_json_unicode_escapes() {
+        let mut m = msg();
+        m.request_text =
+            Some(r#"{"email":"carol\u0040example.com","phone":"\u002B919876543210"}"#.into());
+        let out = redacted(m);
+        assert_absent(&out, &["carol", "919876543210"]);
+        assert!(
+            out.starts_with(r#"{"email":"<EMAIL>","phone":"<PHONE_"#),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn leak_h1_html_entity() {
+        let mut m = msg();
+        m.payload_text = Some("<p>erin&#64;example.com</p><p>x&#x40;y.org</p>".into());
+        let out = redacted(m);
+        assert_absent(&out, &["erin", "x&#x40;y"]);
+        assert!(out.starts_with("<p><EMAIL></p>"), "{out}");
+    }
+
+    #[test]
+    fn leak_h1_double_encoded_path() {
+        let mut m = msg();
+        m.path = Some("/u?e=dave%2540example.com&n=1".into());
+        let out = redacted(m);
+        assert_absent(&out, &["dave"]);
+        assert!(out.contains("/u?e=<EMAIL>&n=1"), "{out}");
+    }
+
+    // M-1: secrets recognisable by shape, in `redacted` and in `full`.
+
+    const PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gunVTLw\n7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u+qKhbwKfBstIs+bMY2Zkp18gnTxKLxoS2tFc\n-----END RSA PRIVATE KEY-----";
+
+    const VENDOR: &[&str] = &[
+        "ghp_16C7e42F292c6912E7710c838347Ae178B4a",
+        "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
+        "glpat-xY12abCD34efGH56ijKL",
+        "xoxb-123456789012-123456789012-abcdefghijABCDEFGHIJ1234",
+        "xoxp-123456789012-123456789012-123456789012-abcdef0123456789abcdef0123456789",
+        "sk_live_4eC39HqLyjWDarjtT1zdp7dc",
+        "rk_live_51H8abcdEFGHijklMNOPqrst",
+        "AIzaSyA-1234567890abcdefghijklmnopqrstu",
+        "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+        "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+    ];
+
+    #[test]
+    fn leak_m1_pem_private_key_in_body() {
+        for export in BOTH {
+            let mut m = msg();
+            m.payload_text = Some(format!(r#"{{"data":"{}"}}"#, PEM.replace('\n', "\\n")));
+            let out = export(m);
+            assert_absent(&out, &["MIIEow", "2tFc"]);
+            let mut m = msg();
+            m.payload_text = Some(format!("got\n{PEM}\nok"));
+            let out = export(m);
+            assert_absent(&out, &["MIIEow", "2tFc"]);
+            assert!(out.ends_with("\nok"), "{out}");
+            // Cut by the body cap before its END line.
+            let mut m = msg();
+            m.payload_text = Some(format!("x {}", &PEM[..90]));
+            assert_absent(&export(m), &["MIIEow"]);
+        }
+    }
+
+    #[test]
+    fn leak_m1_vendor_tokens_in_body() {
+        for export in BOTH {
+            let body = VENDOR
+                .iter()
+                .enumerate()
+                .map(|(i, t)| format!(r#""v{i}":"{t}""#))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut m = msg();
+            m.payload_text = Some(format!("{{{body}}}"));
+            let out = export(m);
+            assert_absent(&out, VENDOR);
+            let mut m = msg();
+            m.payload_text = Some(format!("log: deploy with {} done", VENDOR[0]));
+            assert_absent(&export(m), &[VENDOR[0]]);
+            // After an escape (review MEDIUM-1), in bodies and headers.
+            let t = VENDOR[0];
+            for body in [
+                format!("payload=%7B%22v%22%3A%22{t}%22%7D"),
+                format!("q=deploy%20{t}"),
+                format!(r#"{{"m":"line\n{t}"}}"#),
+                format!(r#"{{"m":"\"{t}\""}}"#),
+            ] {
+                let mut m = msg();
+                m.request_text = Some(body.clone());
+                assert_absent(&export(m), &[t]);
+                let mut m = msg();
+                m.headers = vec![("x-note".into(), body)];
+                assert_absent(&export(m), &[t]);
+            }
+            // A PEM with HTML line ends and no END line (review MEDIUM-2).
+            let mut m = msg();
+            m.payload_text = Some(
+                "-----BEGIN RSA PRIVATE KEY-----&#xD;&#xA;MIIEowIBAAK&#xD;&#xA;CAQEAu1".into(),
+            );
+            assert_absent(&export(m), &["MIIEow", "CAQEAu1"]);
+        }
+    }
+
+    // M-2: a nearby number hides a valid card or IBAN.
+
+    #[test]
+    fn leak_m2_number_next_to_card_or_iban() {
+        let mut m = msg();
+        m.request_text = Some(
+            "2024-01-15 4111111111111111 ok; qty 12 4111 1111 1111 1111 end; \
+             4111 1111 1111 1111 123 tail"
+                .into(),
+        );
+        let out = redacted(m);
+        assert_absent(&out, &["4111111111111111", "4111 1111"]);
+        let mut m = msg();
+        m.request_text = Some("pay SA03 8000 0000 6080 1016 7519 EURO now".into());
+        let out = redacted(m);
+        assert_absent(&out, &["6080 1016"]);
+        assert!(out.contains("EURO now"), "{out}");
+    }
+
+    // M-3: the pre-scan cut leaves the head of an undetected value.
+
+    const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123_XYZ-def";
+
+    #[test]
+    fn leak_m3_cut_after_shrinking_redaction() {
+        // A ~1.2 KB JWT near the start shrinks to `<JWT>`.
+        let jwt = format!("{JWT}{}", "Q".repeat(1200));
+        let head = format!("t {jwt} ");
+        let pad = "y ".repeat((4343 - head.len()) / 2);
+        let body = format!("{head}{pad} 123-45-6789 tail");
+        let at = body.find("123-45").unwrap();
+        assert!((4300..4352).contains(&at), "{at}");
+        let mut m = msg();
+        m.payload_text = Some(body);
+        assert_absent(&redacted(m), &["123-45", "123-4"]);
+
+        // A spaced card straddling the pre-scan cut (4096 + 256).
+        let pad = "y ".repeat((4352 - 6 - head.len()) / 2);
+        let body = format!("{head}{pad}4111 1111 1111 1111 tail");
+        let mut m = msg();
+        m.payload_text = Some(body);
+        assert_absent(&redacted(m), &["4111 1111", "4111 111"]);
+    }
+
+    /// A text of HTML entities with no space is not one token to drop at
+    /// the cut (review LOW-2): at most the partial token and 64 bytes go.
+    #[test]
+    fn body_cap_keeps_entity_text_before_the_cut() {
+        let mut m = msg();
+        m.payload_text = Some("a&amp;b".repeat(800));
+        scan_with_body_cap(&mut m, 4096, |_| None);
+        let n = m.payload_text.as_deref().unwrap().len();
+        assert!((4096 - 70..=4096).contains(&n), "{n}");
+    }
+
+    /// Every cut of the pre-scan cap across a value, inside a group or at
+    /// a separator, after a redaction that shrinks the text: no part of
+    /// the value that identifies it is exported.
+    #[test]
+    fn leak_m3_every_cut_across_a_value() {
+        let head = format!("t {JWT}{} ", "Q".repeat(1200));
+        for (value, parts) in [
+            ("4111 1111 1111 1111", &["4111", "1111"][..]),
+            ("+91 98765 43210", &["98765", "43210"]),
+            ("GB82 WEST 1234 5698 7654 32", &["1234", "5698", "7654"]),
+            ("123-45-6789", &["123-", "45-6"]),
+            ("alice%40example.com", &["alice"]),
+            ("carol\\u0040example.com", &["carol"]),
+            ("erin&#64;example.com", &["erin"]),
+        ] {
+            for k in 1..=value.len() {
+                // The cut at 4352 leaves `k` bytes of the value before it.
+                let at = 4352 - k;
+                let mut body = head.clone();
+                while body.len() < at {
+                    body.push_str(if at - body.len() >= 2 { "y " } else { " " });
+                }
+                body.push_str(value);
+                body.push_str(" tail");
+                let mut m = msg();
+                m.payload_text = Some(body);
+                let out = redacted(m);
+                assert_absent(&out, parts);
+            }
+        }
+    }
+
+    // M-4: Indian identifiers.
+
+    #[test]
+    fn leak_m4_indian_formats() {
+        let mut m = msg();
+        m.request_text = Some(
+            r#"{"pan":"abcpe1234f","gstin":"27aapfu0939f1zv","msisdn":"919876543210","upi":"Alice@OKAXIS","ifsc":"SBIN0001234","acct":"30123456789"}"#
+                .into(),
+        );
+        let out = redacted(m);
+        assert_absent(
+            &out,
+            &[
+                "abcpe1234f",
+                "27aapfu0939f1zv",
+                "919876543210",
+                "Alice@OKAXIS",
+                "SBIN0001234",
+                "30123456789",
+            ],
+        );
+    }
+
+    // M-5: card security codes and password-name variants.
+
+    #[test]
+    fn leak_m5_cvv_and_password_names() {
+        let mut m = msg();
+        m.request_text = Some(
+            r#"{"card":"4111111111111111","cvv":"731","cvc":"842","security_code":"953","exp":"12/27"}"#
+                .into(),
+        );
+        let out = redacted(m);
+        assert_absent(&out, &["731", "842", "953"]);
+        for name in [
+            "pw",
+            "psw",
+            "pswd",
+            "passwort",
+            "kennwort",
+            "senha",
+            "contrasena",
+            "contraseña",
+            "mot_de_passe",
+            "wachtwoord",
+            "пароль",
+            "lösenord",
+        ] {
+            for export in BOTH {
+                let mut m = msg();
+                m.request_text = Some(format!(r#"{{"user":"bob","{name}":"Geheim-7731"}}"#));
+                assert_absent(&export(m), &["Geheim-7731"]);
+                let mut m = msg();
+                m.request_text = Some(format!("user=bob&{name}=Geheim-7731"));
+                assert_absent(&export(m), &["Geheim-7731"]);
+            }
+        }
+    }
+
+    // M-8: `#` in a URL password.
+
+    #[test]
+    fn leak_m8_url_password_with_hash() {
+        for (url, secret) in [
+            (r#"{"url":"redis://:p#ss@cache:6379/0"}"#, "p#ss"),
+            (
+                "mongodb://app:s3cr#t@mongo-0:27017/db?authSource=admin",
+                "s3cr#t",
+            ),
+            ("https://admin:hunter#2@api.example.com/v1", "hunter"),
+            ("dsn admin:p#ss@db.internal", "p#ss"),
+        ] {
+            for export in BOTH {
+                let mut m = msg();
+                m.payload_text = Some(url.into());
+                assert_absent(&export(m), &[secret]);
+                let mut m = msg();
+                m.headers = vec![("x-target".into(), url.into())];
+                assert_absent(&export(m), &[secret]);
+            }
+        }
+    }
+
+    // L-2: values glued to `_` or letters.
+
+    #[test]
+    fn leak_l2_values_glued_to_a_word() {
+        let mut m = msg();
+        m.request_text = Some("user_4111111111111111 tel9876543210".into());
+        assert_absent(&redacted(m), &["4111111111111111", "9876543210"]);
+    }
+
+    // L-5: fullwidth credential names.
+
+    #[test]
+    fn leak_l5_fullwidth_credential_name() {
+        for export in BOTH {
+            let mut m = msg();
+            m.request_text = Some("ｐａｓｓｗｏｒｄ=hunter2".into());
+            assert_absent(&export(m), &["hunter2"]);
+            let mut m = msg();
+            m.request_text = Some(r#"{"ｐａｓｓｗｏｒｄ":"hunter2"}"#.into());
+            assert_absent(&export(m), &["hunter2"]);
+        }
     }
 }
