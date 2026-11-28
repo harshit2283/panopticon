@@ -181,7 +181,8 @@ for mode in $MODES; do
       [[ $reqs -ge $N ]] || { echo "FAIL: tshark decoded fewer than $N requests"; status=1; }
     fi
   fi
-  "$PY" -I "$HERE/score_modes.py" "$mode" "$D" "$MIN_RECALL" || status=1
+  # The TLS leg's server listens on 127.0.0.1, the others on $HOST_IP.
+  MODES_HOSTS="$HOST_IP 127.0.0.1" "$PY" -I "$HERE/score_modes.py" "$mode" "$D" "$MIN_RECALL" || status=1
 done
 echo "artifacts: $OUT"
 exit $status

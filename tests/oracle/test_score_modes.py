@@ -177,6 +177,7 @@ CASES = [
     ("clean_metrics_only", "metrics_only", None, None),
     ("audit_tls_view_lost", "redacted", edit("audit.jsonl", drop_audit("127.0.0.1:18445", "Email", 0.5)),
      "audit recall tls Email"),
+    ("foreign_kafka_ignored", "redacted", edit("audit.jsonl", lambda ls: ls + ['{"category": "Email", "service_addr": "172.17.0.2:9092"}'] * 50), None),
     ("audit_excess", "redacted", edit("audit.jsonl", lambda ls: ls + ['{"category": "Email", "service_addr": "10.99.0.1:18091"}']),
      "audit http Email"),
     ("audit_proto_lost", "metrics_only", edit("audit.jsonl", drop_audit("10.99.0.1:9092", "Email", 1)),
@@ -218,7 +219,8 @@ for name, mode, mutate, want in CASES:
         if mutate:
             mutate(d)
         p = subprocess.run([sys.executable, "-I", SCORER, mode, d, "0.99"], capture_output=True, text=True,
-                           env={**os.environ, "MODES_PORTS": "http=18091 tls=18445 proto=9092 proto=53"})
+                           env={**os.environ, "MODES_PORTS": "http=18091 tls=18445 proto=9092 proto=53",
+                                "MODES_HOSTS": "10.99.0.1 127.0.0.1"})
         out = p.stdout + p.stderr
         ok = p.returncode == 0 if want is None else (p.returncode != 0 and want in out)
     finally:

@@ -35,10 +35,11 @@ Fails when:
     from two sockets (http, proto: client and server on the node,
     cgroup_skb) or two processes (tls), and a request counts only when both
     views exported it;
-  - PII detection recall in the audit log, per leg (by the server port in
-    `service_addr`) and category, is below MIN_RECALL of what was planted
-    times the views, or above it (a detection counted twice could hide one
-    lost). Each audit line is one detection.
+  - PII detection recall in the audit log, per leg (by the server address
+    in `service_addr`: a MODES_HOSTS host and the leg's port) and category,
+    is below MIN_RECALL of what was planted times the views, or above it (a
+    detection counted twice could hide one lost). Each audit line is one
+    detection; lines for other servers on the node are reported, not scored.
 `test_score_modes.py` checks these gates on fixtures, each failing case
 included.
 """
@@ -58,6 +59,12 @@ LEGS = {"http": 2, "tls": 2, "proto": 2}
 PORTS = {"18091": "http", "18445": "tls", "9092": "proto", "53": "proto"}
 if os.environ.get("MODES_PORTS"):
     PORTS = {p: leg for leg, p in (x.split("=") for x in os.environ["MODES_PORTS"].split())}
+# The oracle's server hosts (run_modes.sh: its veth address and 127.0.0.1).
+# The capture is node-wide, so other workloads' traffic to the same ports
+# (another Kafka on the host, seen through docker's bridge) lands in the
+# same audit log; only the oracle's own servers are scored, the rest is
+# reported. Unset: every host counts.
+HOSTS = set(os.environ.get("MODES_HOSTS", "").split())
 failures = []
 
 truth = {leg: [json.loads(l) for l in open(f"{d}/{leg}/truth.jsonl")] for leg in ("http", "tls")}
@@ -209,8 +216,9 @@ for t in proto:
 audit = collections.defaultdict(collections.Counter)
 for line in (sinks["audit log"] or b"").splitlines():
     e = json.loads(line)
-    port = (e.get("service_addr") or "").rsplit(":", 1)[-1]
-    audit[PORTS.get(port, f"other ({e.get('service_addr')})")][e["category"]] += 1
+    host, _, port = (e.get("service_addr") or "").rpartition(":")
+    leg = PORTS.get(port) if not HOSTS or host.strip("[]") in HOSTS else None
+    audit[leg or f"other ({e.get('service_addr')})"][e["category"]] += 1
 for leg in ("http", "tls", "proto"):
     for cat in ("Email", "Ssn"):
         w, got = want[leg][cat], audit[leg][cat]
@@ -229,9 +237,9 @@ for leg in ("http", "tls", "proto"):
         elif got > w:
             failures.append(f"audit {leg} {cat}: {got} detections for {w} planted x views "
                             f"(a value detected twice can hide one lost)")
-for leg in audit:
+for leg in sorted(audit):
     if leg not in LEGS:
-        print(f"  audit {leg}: {dict(audit[leg])} (no leg)")
+        print(f"  audit {leg}: {dict(audit[leg])} (not the oracle's server: not scored)")
 
 for f in failures:
     print(f"  FAIL: {f}")
