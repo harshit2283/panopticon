@@ -75,7 +75,13 @@ production-hardened compliance platform.
   `access_token=`) and in Redis AUTH / HELLO AUTH and Kafka client ids,
   searched for in every output (export, OTLP spans received by a stand-in
   collector, `--log-events` lines, raw dump and its pcap conversion
-  (decoded by tshark), audit log, agent log at every level, `/metrics`,
+  (decoded by tshark: each leg's requests once in the reassembled TCP
+  streams and, tshark 3+, as HTTP requests; since 2026-11-28 a node-local
+  connection captured at both sockets is written once, from one socket's
+  view, where before every segment and request appeared twice; tshark 2.6,
+  RHEL 8's, decodes few of the oracle's requests as HTTP from any capture,
+  TLS plaintext included, because it waits for a body on a GET with a
+  Content-Type), audit log, agent log at every level, `/metrics`,
   `/debug/state`): values appear only where the mode allows, recall 100%
   (`tests/oracle/run_modes.sh`, kernel 7.0; on 7.0, 6.8, 5.15 and RHEL 9
   with `cgroup_skb`, where the Redis AUTH / HELLO and Kafka ApiVersions

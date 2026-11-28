@@ -7,6 +7,22 @@
 //! (LINKTYPE_RAW). TCP sequence numbers run per flow and direction, advanced
 //! by each event's original length: "Follow TCP stream" shows the payload in
 //! order and a truncated capture shows up as missing bytes, not garbage.
+//! (The packets' own numbers are not used: with no SYN in the file, a later
+//! connection on the same addresses would start at an unrelated number and
+//! tshark would not dissect it.)
+//!
+//! When both sockets of a TCP connection are on the node (loopback, or a
+//! pod talking to a pod or host process), the agent captures every segment
+//! twice: leaving the sender's socket and arriving at the receiver's. Two
+//! sockets reporting the same segment (addresses, `tcp_seq`, length)
+//! are the two views of one connection, and only one view is written, both
+//! directions: the one with more captured payload bytes, the client's on a
+//! tie. A connection is then one valid TCP stream, in the order its socket
+//! saw it (the capture keeps each socket's records in order, not the two
+//! sockets' relative order). Bytes only the other socket captured (its view
+//! lost fewer records) are left out of the pcap; the capture and its JSON
+//! decode keep both views. UDP datagrams carry no sequence number and are
+//! written as captured, once per socket.
 //!
 //! TLS plaintext from the uprobes appears as cleartext streams:
 //! - packets of a connection whose plaintext was captured are dropped (they
@@ -24,6 +40,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 
 use anyhow::{Context, Result};
+use panopticon_common::scope::ROLE_CLIENT;
 use panopticon_common::{DataEvent, Direction, EventType};
 
 use crate::replay::CaptureReader;
@@ -34,9 +51,31 @@ const IPPROTO_UDP: u8 = 17;
 
 type Endpoint = (u32, u16);
 type Flow = (Endpoint, Endpoint);
+/// A captured TCP segment: (sender, receiver), SEG.SEQ, captured bytes.
+type Segment = (Flow, u32, u32);
+
+/// Segments per socket remembered to recognize the other socket's view of
+/// the same connection: every segment of a view is looked up, so one shared
+/// segment among the first ones of either view pairs them.
+const PAIR_SAMPLE: u8 = 32;
+
+/// What `convert` wrote and left out.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Converted {
+    /// Packets written.
+    pub packets: u64,
+    /// Records left out as the second view of a node-local connection: the
+    /// other socket's packets of a TCP connection captured at both ends, or
+    /// the client's plaintext of a TLS connection whose server is on the
+    /// node too.
+    pub duplicates: u64,
+    /// Records left out otherwise: no payload, or ciphertext of a TLS
+    /// connection whose plaintext is written.
+    pub skipped: u64,
+}
 
 /// `convert_file` writes the pcap owner-only: it holds decrypted payloads.
-pub fn convert_file(input: &str, output: &str) -> Result<(u64, u64)> {
+pub fn convert_file(input: &str, output: &str) -> Result<Converted> {
     let open = || {
         std::fs::File::open(input)
             .map(io::BufReader::new)
@@ -46,23 +85,60 @@ pub fn convert_file(input: &str, output: &str) -> Result<(u64, u64)> {
     convert(open()?, open()?, io::BufWriter::new(out))
 }
 
-/// Read the capture twice (`first` to learn TLS connections' addresses,
-/// `second` to write) and write pcap to `out`. Returns (packets written,
-/// events skipped).
-pub fn convert<R: Read, W: Write>(first: R, second: R, out: W) -> Result<(u64, u64)> {
+/// Read the capture twice (`first` to learn TLS connections' addresses and
+/// which socket's view of each node-local TCP connection to write, `second`
+/// to write) and write pcap to `out`.
+pub fn convert<R: Read, W: Write>(first: R, second: R, out: W) -> Result<Converted> {
     let mut plan = Plan::default();
     for_each_event(first, |e| plan.observe(e))?;
+    plan.pick_views();
     let mut pcap = PcapWriter::new(out)?;
-    let mut skipped = 0;
+    let mut done = Converted::default();
     for_each_event(second, |e| match plan.endpoints(e) {
-        Some((src, dst)) => pcap.packet(e, src, dst),
-        None => {
-            skipped += 1;
+        Emit::Packet(src, dst) => pcap.packet(e, src, dst),
+        Emit::Duplicate => {
+            done.duplicates += 1;
+            Ok(())
+        }
+        Emit::Skip => {
+            done.skipped += 1;
             Ok(())
         }
     })?;
     pcap.out.flush()?;
-    Ok((pcap.records, skipped))
+    done.packets = pcap.records;
+    Ok(done)
+}
+
+/// What to do with one event.
+enum Emit {
+    /// Write it from sender to receiver.
+    Packet(Endpoint, Endpoint),
+    /// Another socket's view of the same bytes is written.
+    Duplicate,
+    Skip,
+}
+
+/// The segment a TCP packet event carries, or None for anything else.
+fn tcp_segment(e: &DataEvent) -> Option<Segment> {
+    (e.event_type == EventType::TcPacket && e.ip_proto == IPPROTO_TCP && e.payload_len > 0).then(
+        || {
+            let flow = ((e.src_addr, e.src_port), (e.dst_addr, e.dst_port));
+            (flow, e.tcp_seq, e.payload_len)
+        },
+    )
+}
+
+/// One socket's view of a TCP connection.
+#[derive(Default)]
+struct TcpView {
+    /// Captured payload bytes.
+    bytes: u64,
+    client: bool,
+    /// Segments of it in `Plan::tcp_seen`.
+    sampled: u8,
+    /// The other socket of the same connection, when both were captured.
+    peer: Option<u64>,
 }
 
 fn for_each_event<R: Read>(
@@ -115,10 +191,40 @@ struct Plan {
     /// Address pair -> (pid, its local port): the process whose plaintext
     /// view is written.
     tls_owner: HashMap<Flow, (u32, u16)>,
+    /// Socket cookie -> its view of a TCP connection.
+    tcp_views: HashMap<u64, TcpView>,
+    /// The first `PAIR_SAMPLE` segments of each view -> its socket cookie.
+    tcp_seen: HashMap<Segment, u64>,
+    /// Sockets whose view is left out: the other view of their connection
+    /// is written.
+    tcp_dropped: std::collections::HashSet<u64>,
 }
 
 impl Plan {
     fn observe(&mut self, e: &DataEvent) -> io::Result<()> {
+        if let Some(seg) = tcp_segment(e) {
+            let cookie = e.socket_cookie;
+            let other = self.tcp_seen.get(&seg).copied();
+            let view = self.tcp_views.entry(cookie).or_default();
+            view.bytes += u64::from(e.payload_len);
+            view.client |= e.role == ROLE_CLIENT;
+            match other {
+                Some(other) if other != cookie => {
+                    view.peer.get_or_insert(other);
+                    self.tcp_views
+                        .entry(other)
+                        .or_default()
+                        .peer
+                        .get_or_insert(cookie);
+                }
+                Some(_) => {}
+                None if view.sampled < PAIR_SAMPLE => {
+                    view.sampled += 1;
+                    self.tcp_seen.insert(seg, cookie);
+                }
+                None => {}
+            }
+        }
         if e.event_type == EventType::TlsData
             && let Some(lr) = tls_local_remote(e)
         {
@@ -139,6 +245,21 @@ impl Plan {
             }
         }
         Ok(())
+    }
+
+    /// Of each connection captured at both sockets, keep the view with more
+    /// payload bytes, then the client's, then the older socket's.
+    fn pick_views(&mut self) {
+        self.tcp_seen = HashMap::new();
+        let rank = |cookie: u64, v: &TcpView| (v.bytes, v.client, std::cmp::Reverse(cookie));
+        for (&cookie, view) in &self.tcp_views {
+            if let Some(peer) = view.peer
+                && let Some(p) = self.tcp_views.get(&peer)
+                && rank(cookie, view) < rank(peer, p)
+            {
+                self.tcp_dropped.insert(cookie);
+            }
+        }
     }
 
     /// (local, remote) for a TLS event. Addresses are only missing before a
@@ -170,15 +291,22 @@ impl Plan {
         }
     }
 
-    /// (sender, receiver) of the event's payload, or None to skip it.
-    fn endpoints(&mut self, e: &DataEvent) -> Option<Flow> {
+    /// Whether and from whom to whom the event's payload is written.
+    fn endpoints(&mut self, e: &DataEvent) -> Emit {
         if e.payload_len == 0 {
-            return None;
+            return Emit::Skip;
         }
         match e.event_type {
             EventType::TcPacket => {
                 let (src, dst) = ((e.src_addr, e.src_port), (e.dst_addr, e.dst_port));
-                (!self.tls_owner.contains_key(&unordered(src, dst))).then_some((src, dst))
+                if self.tls_owner.contains_key(&unordered(src, dst)) {
+                    return Emit::Skip;
+                }
+                if e.ip_proto == IPPROTO_TCP && self.tcp_dropped.contains(&e.socket_cookie) {
+                    Emit::Duplicate
+                } else {
+                    Emit::Packet(src, dst)
+                }
             }
             EventType::TlsData => {
                 let (local, remote) = self.tls_endpoints(e);
@@ -187,14 +315,14 @@ impl Plan {
                     .get(&unordered(local, remote))
                     .is_some_and(|&(owner, _)| owner != e.pid)
                 {
-                    return None;
+                    return Emit::Duplicate;
                 }
-                Some(match e.direction {
-                    Direction::Egress => (local, remote),
-                    Direction::Ingress => (remote, local),
-                })
+                match e.direction {
+                    Direction::Egress => Emit::Packet(local, remote),
+                    Direction::Ingress => Emit::Packet(remote, local),
+                }
             }
-            _ => None,
+            _ => Emit::Skip,
         }
     }
 }
@@ -424,6 +552,131 @@ mod tests {
         // The truncated segment advances by its original length.
         assert_eq!(recs[2].orig_len, 40 + 100);
         assert_eq!(seq(&recs[3].pkt), 1 + req.len() as u32 + 100);
+    }
+
+    fn ack(pkt: &[u8]) -> u32 {
+        u32::from_be_bytes(pkt[28..32].try_into().unwrap())
+    }
+
+    /// A packet event of socket `cookie` (role `role`) carrying `data` at
+    /// SEG.SEQ `seq`, acknowledging `ack` (the converter pairs views by them).
+    fn view(
+        (cookie, role): (u64, u8),
+        dir: Direction,
+        (src, dst): Flow,
+        (seq, ack): (u32, u32),
+        data: &[u8],
+    ) -> DataEvent {
+        let mut e = event(EventType::TcPacket, dir, src, dst, data);
+        (e.socket_cookie, e.role) = (cookie, role);
+        (e.tcp_seq, e.tcp_ack) = (seq, ack);
+        e
+    }
+
+    /// Payload bytes per (sender, receiver) in record order. Each segment
+    /// must start where the previous one of its direction ended (the first
+    /// at 1) and acknowledge everything the other direction sent before it
+    /// in the file.
+    fn tcp_streams(recs: &[Record]) -> HashMap<Flow, Vec<u8>> {
+        let ep = |p: &[u8], a: usize, b: usize| {
+            (
+                u32::from_be_bytes(p[a..a + 4].try_into().unwrap()),
+                u16::from_be_bytes([p[b], p[b + 1]]),
+            )
+        };
+        let mut streams: HashMap<Flow, Vec<u8>> = HashMap::new();
+        for r in recs {
+            let p = &r.pkt;
+            let (src, dst) = (ep(p, 12, 20), ep(p, 16, 22));
+            let back = streams.get(&(dst, src)).map_or(0, Vec::len) as u32;
+            let s = streams.entry((src, dst)).or_default();
+            assert_eq!(
+                seq(p),
+                1 + s.len() as u32,
+                "{src:?} -> {dst:?}: out of sequence"
+            );
+            assert_eq!(
+                ack(p),
+                1 + back,
+                "{src:?} -> {dst:?}: ack is not the peer's next byte"
+            );
+            s.extend_from_slice(&p[40..]);
+        }
+        streams
+    }
+
+    #[test]
+    fn node_local_connection_written_once_from_one_view() {
+        use panopticon_common::scope::ROLE_SERVER;
+        let (req, resp) = (
+            &b"GET /a HTTP/1.1\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\n\r\n"[..],
+        );
+        // The client's socket and the server's (the server's is older here).
+        let (c, s) = ((12, ROLE_CLIENT), (11, ROLE_SERVER));
+        let (cs, ss) = (1_000_000, 7_000_000); // each end's first sequence number
+        let (n, m) = (req.len() as u32, resp.len() as u32);
+        let (up, down) = ((CLIENT, SERVER), (SERVER, CLIENT));
+        let src_ports = |recs: &[Record]| -> Vec<u16> {
+            recs.iter()
+                .map(|r| u16::from_be_bytes([r.pkt[20], r.pkt[21]]))
+                .collect()
+        };
+        // Both sockets of one connection on the node: every segment twice,
+        // leaving one socket and arriving at the other, the two sockets'
+        // records interleaved in any order.
+        let both = [
+            view(s, Direction::Ingress, up, (cs, ss), req),
+            view(s, Direction::Egress, down, (ss, cs + n), resp),
+            view(c, Direction::Egress, up, (cs, ss), req),
+            view(c, Direction::Ingress, down, (ss, cs + n), resp),
+            view(c, Direction::Egress, up, (cs + n, ss + m), req),
+            view(s, Direction::Ingress, up, (cs + n, ss + m), req),
+        ];
+        let (_, recs) = convert_events(&both);
+        assert_eq!(recs.len(), 3, "each segment once");
+        let streams = tcp_streams(&recs);
+        assert_eq!(streams[&up], [req, req].concat());
+        assert_eq!(streams[&down], resp);
+
+        // The client's view lost a record: the server's, more complete, is
+        // written.
+        let partial = [
+            view(c, Direction::Egress, up, (cs, ss), req),
+            view(s, Direction::Ingress, up, (cs, ss), req),
+            view(s, Direction::Egress, down, (ss, cs + n), resp),
+            view(c, Direction::Egress, up, (cs + n, ss + m), req),
+            view(s, Direction::Ingress, up, (cs + n, ss + m), req),
+        ];
+        let (_, recs) = convert_events(&partial);
+        assert_eq!(recs.len(), 3);
+        let streams = tcp_streams(&recs);
+        assert_eq!(streams[&up], [req, req].concat());
+        assert_eq!(streams[&down], resp);
+
+        // The same 4-tuple reused by a later connection with only its
+        // server's socket in scope: written as well, its bytes continuing
+        // the flow's numbering.
+        let mut later = both.to_vec();
+        later.push(view(
+            (13, ROLE_SERVER),
+            Direction::Ingress,
+            up,
+            (50, 60),
+            b"PUT /b",
+        ));
+        let (_, recs) = convert_events(&later);
+        assert_eq!(recs.len(), 4);
+        assert_eq!(&recs[3].pkt[40..], b"PUT /b");
+        assert_eq!(seq(&recs[3].pkt), 1 + 2 * n);
+
+        // A retransmission both sockets captured: once, from the kept view.
+        let mut rexmit = both.to_vec();
+        rexmit.push(view(s, Direction::Ingress, up, (cs, ss + m), req));
+        rexmit.push(view(c, Direction::Egress, up, (cs, ss + m), req));
+        let (_, recs) = convert_events(&rexmit);
+        assert_eq!(src_ports(&recs), [40_000, 80, 40_000, 40_000]);
+        assert_eq!(seq(&recs[3].pkt), 1 + 2 * n);
     }
 
     #[test]

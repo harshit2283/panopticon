@@ -22,9 +22,13 @@
 # forbids (the debug-level log included, outside full), on a required sink
 # that is missing or carried nothing, on a full-mode dump that misses them,
 # or on recall below MIN_RECALL. tshark (required; TSHARK=skip prints SKIP
-# and fails the run) checks that the pcap opens and shows the requests as
-# HTTP. metrics_only must refuse to start with --log-events or [otlp]
-# enabled: both are tried first and must exit non-zero with the refusal.
+# and fails the run) checks that the pcap opens and that each leg's
+# requests appear once (at least MIN_RECALL of them, none twice), in the
+# reassembled TCP streams and (tshark 3+) as decoded HTTP requests: the http
+# leg's connections are captured at both sockets, and the pcap writes each
+# connection once. metrics_only must refuse to start with --log-events or
+# [otlp] enabled: both are tried first and must exit non-zero with the
+# refusal.
 #
 # Usage: sudo tests/oracle/run_modes.sh [requests=300] [seed=1234] [min_recall=0.99] [modes="full redacted metrics_only"]
 # Needs: root, a built agent (target/release/panopticon-agent), openssl,
@@ -176,9 +180,37 @@ for mode in $MODES; do
   if [[ -f $D/raw.pncap ]]; then
     "$AGENT" --privacy-mode full --decode-capture "$D/raw.pncap" --pcap "$D/raw.pcap"
     if [[ ${TSHARK:-} != skip ]]; then
-      reqs=$(tshark -r "$D/raw.pcap" -Y 'http.request' 2>/dev/null | wc -l)
-      echo "tshark: $reqs HTTP requests decoded from the pcap (cgroup_skb packets and TLS plaintext)"
-      [[ $reqs -ge $N ]] || { echo "FAIL: tshark decoded fewer than $N requests"; status=1; }
+      # Each leg's requests once (MIN_RECALL of them, none twice), checked
+      # twice: in the TCP streams as tshark reassembles them (Follow TCP
+      # Stream; fewer is a stream it could not put together, more a
+      # connection written twice), and as requests its HTTP dissector
+      # decodes. tshark 2.x (RHEL 8) waits for a body on a request with a
+      # Content-Type and no Content-Length (the oracle's GETs carry one), so
+      # it decodes few requests from any capture: there only the streams are
+      # checked.
+      least=$(awk -v n="$N" -v r="$MIN_RECALL" 'BEGIN { m = n * r; print (m == int(m)) ? m : int(m) + 1 }')
+      tsv=$(tshark --version 2>/dev/null | sed -n '1s/[^0-9]*\([0-9][0-9]*\)\..*/\1/p')
+      for leg in "http $HTTP_PORT cgroup_skb packets" "tls $TLS_PORT TLS plaintext"; do
+        read -r name port what <<<"$leg"
+        follow=()
+        for s in $(tshark -r "$D/raw.pcap" -Y "tcp.port == $port" -T fields -e tcp.stream 2>/dev/null | sort -un); do
+          follow+=(-z "follow,tcp,ascii,$s")
+        done
+        lines=0
+        ((${#follow[@]})) &&
+          lines=$(tshark -r "$D/raw.pcap" -q "${follow[@]}" 2>/dev/null | grep -cE '^(GET|POST|PUT|DELETE|HEAD) /[^ ]* HTTP/1\.1' || true)
+        echo "tshark: $lines request lines in the pcap's reassembled TCP streams on port $port ($what)"
+        ((lines >= least && lines <= N)) ||
+          { echo "FAIL: the $name leg's streams hold $lines requests, not $least to $N"; status=1; }
+        if [[ ${tsv:-0} -ge 3 ]]; then
+          reqs=$(tshark -r "$D/raw.pcap" -Y "http.request && tcp.port == $port" 2>/dev/null | wc -l)
+          echo "tshark: $reqs HTTP requests decoded from the pcap on port $port ($what)"
+          ((reqs >= least && reqs <= N)) ||
+            { echo "FAIL: tshark decoded $reqs requests of the $name leg, not $least to $N"; status=1; }
+        else
+          echo "tshark ${tsv:-?}.x: decoded HTTP requests not counted (a 2.x request waits for a body without Content-Length)"
+        fi
+      done
     fi
   fi
   # The TLS leg's server listens on 127.0.0.1, the others on $HOST_IP.
