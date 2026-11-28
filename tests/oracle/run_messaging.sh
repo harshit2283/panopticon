@@ -247,7 +247,7 @@ for proto in $PROTOS; do
   stop_bounded "$AP" || status=1; AP=
   leg=0
   "$PY" -I "$HERE/score_mq.py" "$OUT/$proto-truth.jsonl" "$OUT/$proto-agent.jsonl" \
-    "$MIN_RECALL" --agent-config "$cfg" --metrics "$OUT/$proto-metrics.txt" || leg=1
+    "$MIN_RECALL" --agent-config "$cfg" --metrics "$OUT/$proto-metrics.txt" --views 2 || leg=1
   echo "$counters"
   [[ $leg == 0 ]] || status=1
   summary+=("$proto $([[ $leg == 0 ]] && echo pass || echo FAIL):${counters#*counters:}")
