@@ -1,14 +1,22 @@
 name: Ground-truth accuracy
 
 # Runs the agent against the traffic oracles in tests/oracle/ on the runner's
-# own kernel and fails if capture recall drops below 99% for any protocol,
-# or if any raw PII value reaches the export. The privacy-modes step checks
-# every sink (export, raw dump, audit log, logs, HTTP endpoints) against
-# what each [privacy] mode allows. See docs/BENCHMARKS.md.
+# own kernel and fails if capture recall drops below 99% for any protocol
+# (in every socket's view where both client and server run on the node), if
+# a field the scorer checks (method, status, size, topic, error code, DNS
+# type and answers, PII flagged) is wrong, or if any raw PII value reaches
+# the export. The privacy-modes step checks every sink (export, raw dump and
+# its pcap decoded by tshark, OTLP spans, --log-events, audit log, logs at
+# every level, HTTP endpoints) against what each [privacy] mode allows. See
+# docs/BENCHMARKS.md. The scope, sampling and overlay suites need a lab VM:
+# they run in the lab gate (tests/lab/gate.sh), not here.
 
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
+  workflow_call: # release.yml runs it on the tagged commit
 
 env:
   CARGO_TERM_COLOR: always
@@ -38,7 +46,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-18 llvm-18 libelf-dev \
-            "linux-headers-$(uname -r)" pkg-config libssl-dev openssl
+            "linux-headers-$(uname -r)" pkg-config libssl-dev openssl curl
+          # tshark checks that the full-mode raw dump converts to a pcap
+          # Wireshark decodes (run_modes.sh fails without it).
+          echo "wireshark-common wireshark-common/install-setuid boolean false" | sudo debconf-set-selections
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
           cargo +${{ env.BPF_TOOLCHAIN }} install bpf-linker --locked --version ${{ env.BPF_LINKER_VERSION }}
           python3 -m venv /tmp/oracle-venv
           /tmp/oracle-venv/bin/pip install redis 'psycopg[binary]' pymysql cryptography grpcio mysql-connector-python \

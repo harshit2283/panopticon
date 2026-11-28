@@ -42,9 +42,21 @@ jobs:
           done
           echo "version=$tag" >> "$GITHUB_OUTPUT"
 
+  # Nothing is published unless the unit tests and the ground-truth oracles
+  # pass on the tagged commit itself (the same workflows a pull request runs).
+  # The lab gate (docs/CURRENT-STATE.md, "The lab gate") is not run here:
+  # the maintainer commits its results under docs/gate-results/ first.
+  ci:
+    name: CI on the tagged commit
+    uses: ./.github/workflows/ci.yml
+
+  oracle:
+    name: Ground-truth oracles on the tagged commit
+    uses: ./.github/workflows/oracle.yml
+
   image:
     name: Build, push and sign image
-    needs: verify-version
+    needs: [verify-version, ci, oracle]
     runs-on: ubuntu-latest
     outputs:
       digest: ${{ steps.build.outputs.digest }}
@@ -67,8 +79,8 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          # arm64 is not published yet: the Go TLS uprobe path is x86_64-only
-          # and arm64 runtime validation is still limited.
+          # arm64 is not published yet: the arm64 runtime (Go TLS uprobes
+          # included) builds but has not been validated.
           platforms: linux/amd64
           push: true
           build-args: VERSION=${{ needs.verify-version.outputs.version }}
