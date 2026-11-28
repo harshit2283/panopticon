@@ -300,6 +300,9 @@ struct TcpTracker {
     /// A FIN of this side was accepted: its RST may also come at the
     /// FIN's own sequence number (one before `next`).
     fin: [bool; 2],
+    /// A segment of this side was accepted: its handshake is over, so a
+    /// SYN from it is not one of its stream (review H1).
+    fed: [bool; 2],
 }
 
 /// `a - b` in sequence space (RFC 1982 serial arithmetic, so wraparound
@@ -336,8 +339,16 @@ impl TcpTracker {
         // this a blind forger who clears ACK skips the acknowledgment check
         // and only has to land its sequence number in the window.
         let no_ack = seg.ack.is_none() && !seg.syn && !seg.rst;
+        // Nor may a SYN skip it once a segment of this side was accepted:
+        // Linux answers a SYN on an established socket with a challenge
+        // ACK and reads nothing of it (RFC 5961 §4), and a forger setting
+        // SYN with ACK clear would otherwise only have to land in the
+        // window. A SYN before that (one carrying data, TCP Fast Open)
+        // is the stream's start and goes through the window check; an
+        // RST is judged as an RST below (Linux checks it first).
+        let late_syn = seg.syn && !seg.rst && self.fed[side];
         let verdict = match expected {
-            _ if !ack_ok || no_ack => SegmentVerdict::Drop,
+            _ if !ack_ok || no_ack || late_syn => SegmentVerdict::Drop,
             None => SegmentVerdict::Accept { gap: 0, trim: 0 },
             // An RST is judged by its own sequence number, as the receiver
             // judges it: the raw `seq`, not moved past a SYN flag it carries
@@ -390,6 +401,7 @@ impl TcpTracker {
             }
         };
         if verdict != SegmentVerdict::Drop {
+            self.fed[side] = true;
             self.fin[side] |= seg.fin;
             let next = self.next[side].unwrap_or(end);
             self.next[side] = Some(if seq_diff(end, next) > 0 { end } else { next });
@@ -1061,10 +1073,12 @@ mod tests {
         m
     }
 
-    /// Admit `s` as the genuine peer sends it: a data segment without an
-    /// acknowledgment of its own carries ACK for what the other side sent
-    /// (or acknowledged) so far. [`admit_raw`] sends it as given.
-    fn admit(m: &ConnectionFsmManager, src: Endpoint, mut s: TcpSegment) -> SegmentVerdict {
+    /// Admit `s` as the genuine peer would send it: a segment built
+    /// without an acknowledgment gets the ACK of what the other side sent
+    /// (or acknowledged) so far, filled in here, explicitly by name.
+    /// Tests of forged or flag-less input use [`admit_raw`], which sends
+    /// the segment as given.
+    fn admit_acked(m: &ConnectionFsmManager, src: Endpoint, mut s: TcpSegment) -> SegmentVerdict {
         if s.ack.is_none() && !s.syn && !s.rst {
             let e = m.connections.get(&1).unwrap();
             let other = match e.direction_of(src, Direction::Ingress) {
@@ -1090,21 +1104,21 @@ mod tests {
             ack: Some(5_000_000),
             ..seg(1000, 100)
         };
-        assert_eq!(admit(&m, CLIENT, first), ACCEPT);
-        assert_eq!(admit(&m, CLIENT, seg(1100, 100)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, first), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, seg(1100, 100)), ACCEPT);
         // Exact and partial retransmissions of bytes already parsed.
-        assert_eq!(admit(&m, CLIENT, seg(1000, 100)), SegmentVerdict::Drop);
-        assert_eq!(admit(&m, CLIENT, seg(1100, 50)), SegmentVerdict::Drop);
+        assert_eq!(admit_acked(&m, CLIENT, seg(1000, 100)), SegmentVerdict::Drop);
+        assert_eq!(admit_acked(&m, CLIENT, seg(1100, 50)), SegmentVerdict::Drop);
         // A coalesced retransmission that also carries new bytes: only the
         // new tail is parsed.
         assert_eq!(
-            admit(&m, CLIENT, seg(1150, 100)),
+            admit_acked(&m, CLIENT, seg(1150, 100)),
             SegmentVerdict::Accept { gap: 0, trim: 50 }
         );
-        assert_eq!(admit(&m, CLIENT, seg(1250, 10)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, seg(1250, 10)), ACCEPT);
         // The other direction is tracked on its own.
-        assert_eq!(admit(&m, SERVER, seg(5_000_000, 10)), ACCEPT);
-        assert_eq!(admit(&m, SERVER, seg(5_000_000, 10)), SegmentVerdict::Drop);
+        assert_eq!(admit_acked(&m, SERVER, seg(5_000_000, 10)), ACCEPT);
+        assert_eq!(admit_acked(&m, SERVER, seg(5_000_000, 10)), SegmentVerdict::Drop);
         assert_eq!(
             m.admit_segment(99, CLIENT, Direction::Egress, seg(0, 1)),
             None
@@ -1114,18 +1128,18 @@ mod tests {
     #[test]
     fn tcp_sequence_wraparound() {
         let m = tcp_manager();
-        assert_eq!(admit(&m, CLIENT, seg(u32::MAX - 49, 100)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, seg(u32::MAX - 49, 100)), ACCEPT);
         assert_eq!(
-            admit(&m, CLIENT, seg(50, 10)),
+            admit_acked(&m, CLIENT, seg(50, 10)),
             ACCEPT,
             "next byte after the wrap"
         );
         assert_eq!(
-            admit(&m, CLIENT, seg(u32::MAX - 49, 100)),
+            admit_acked(&m, CLIENT, seg(u32::MAX - 49, 100)),
             SegmentVerdict::Drop
         );
         assert_eq!(
-            admit(&m, CLIENT, seg(u32::MAX - 9, 80)),
+            admit_acked(&m, CLIENT, seg(u32::MAX - 9, 80)),
             SegmentVerdict::Accept { gap: 0, trim: 70 }
         );
     }
@@ -1133,27 +1147,27 @@ mod tests {
     #[test]
     fn tcp_forged_segments_out_of_window_are_dropped() {
         let m = tcp_manager();
-        assert_eq!(admit(&m, CLIENT, seg(1000, 100)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, seg(1000, 100)), ACCEPT);
         // Missed bytes (ring drops) within the window: skipped as a gap.
         assert_eq!(
-            admit(&m, CLIENT, seg(1100 + 3000, 100)),
+            admit_acked(&m, CLIENT, seg(1100 + 3000, 100)),
             SegmentVerdict::Accept { gap: 3000, trim: 0 }
         );
         // A forged segment far from the stream, ahead or behind.
         assert_eq!(
-            admit(&m, CLIENT, seg(1_000_000_000, 100)),
+            admit_acked(&m, CLIENT, seg(1_000_000_000, 100)),
             SegmentVerdict::Drop
         );
         assert_eq!(
-            admit(&m, CLIENT, seg(4200 + TCP_WINDOW, 1)),
+            admit_acked(&m, CLIENT, seg(4200 + TCP_WINDOW, 1)),
             SegmentVerdict::Drop
         );
         assert_eq!(
-            admit(&m, CLIENT, seg(4200u32.wrapping_sub(1 << 30), 100)),
+            admit_acked(&m, CLIENT, seg(4200u32.wrapping_sub(1 << 30), 100)),
             SegmentVerdict::Drop
         );
         // The stream goes on.
-        assert_eq!(admit(&m, CLIENT, seg(4200, 5)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, seg(4200, 5)), ACCEPT);
     }
 
     #[test]
@@ -1161,26 +1175,26 @@ mod tests {
         let m = tcp_manager();
         let mut req = seg(1000, 100);
         req.ack = Some(7_000_000); // the server's next byte
-        assert_eq!(admit(&m, CLIENT, req), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, req), ACCEPT);
         // The server never sent data: its RST is checked against the
         // client's acknowledgment. A spoofed one with a guessed sequence
         // number is out of window...
-        assert_eq!(admit(&m, SERVER, rst(123_456)), SegmentVerdict::Drop);
-        assert_eq!(admit(&m, SERVER, rst(6_999_999)), SegmentVerdict::Drop);
+        assert_eq!(admit_acked(&m, SERVER, rst(123_456)), SegmentVerdict::Drop);
+        assert_eq!(admit_acked(&m, SERVER, rst(6_999_999)), SegmentVerdict::Drop);
         // Inside the window but not at the next byte: still not honoured.
-        assert_eq!(admit(&m, SERVER, rst(7_000_010)), SegmentVerdict::Drop);
+        assert_eq!(admit_acked(&m, SERVER, rst(7_000_010)), SegmentVerdict::Drop);
         // ...the real one, at the acknowledged sequence number, is.
-        assert_eq!(admit(&m, SERVER, rst(7_000_000)), ACCEPT);
+        assert_eq!(admit_acked(&m, SERVER, rst(7_000_000)), ACCEPT);
         // A client RST behind the stream (stale) is dropped, also when its
         // payload reaches past the next byte (Codex: seq 1099, 2 bytes, at
         // 1100 expected): it is not trimmed into place.
-        assert_eq!(admit(&m, CLIENT, rst(1050)), SegmentVerdict::Drop);
+        assert_eq!(admit_acked(&m, CLIENT, rst(1050)), SegmentVerdict::Drop);
         let overlap = TcpSegment {
             rst: true,
             ..seg(1099, 2)
         };
-        assert_eq!(admit(&m, CLIENT, overlap), SegmentVerdict::Drop);
-        assert_eq!(admit(&m, CLIENT, rst(1100)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, overlap), SegmentVerdict::Drop);
+        assert_eq!(admit_acked(&m, CLIENT, rst(1100)), ACCEPT);
     }
 
     /// Codex R12 #4: an RST is judged by its raw sequence number. A
@@ -1189,14 +1203,14 @@ mod tests {
     #[test]
     fn tcp_syn_rst_is_judged_by_its_raw_sequence_number() {
         let m = tcp_manager();
-        assert_eq!(admit(&m, CLIENT, seg(4000, 1000)), ACCEPT); // next 5000
+        assert_eq!(admit_acked(&m, CLIENT, seg(4000, 1000)), ACCEPT); // next 5000
         let syn_rst = TcpSegment {
             syn: true,
             rst: true,
             ..seg(4999, 1)
         };
-        assert_eq!(admit(&m, CLIENT, syn_rst), SegmentVerdict::Drop);
-        assert_eq!(admit(&m, CLIENT, rst(5000)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, syn_rst), SegmentVerdict::Drop);
+        assert_eq!(admit_acked(&m, CLIENT, rst(5000)), ACCEPT);
     }
 
     /// Codex R12 #4: after a side's FIN (which takes one sequence number),
@@ -1210,14 +1224,14 @@ mod tests {
             fin: true,
             ..seg(1000, 100)
         };
-        assert_eq!(admit(&m, CLIENT, fin), ACCEPT); // next 1101
-        assert_eq!(admit(&m, CLIENT, rst(1099)), SegmentVerdict::Drop);
-        assert_eq!(admit(&m, CLIENT, rst(1100)), ACCEPT);
-        assert_eq!(admit(&m, CLIENT, rst(1101)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, fin), ACCEPT); // next 1101
+        assert_eq!(admit_acked(&m, CLIENT, rst(1099)), SegmentVerdict::Drop);
+        assert_eq!(admit_acked(&m, CLIENT, rst(1100)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, rst(1101)), ACCEPT);
 
         let m = tcp_manager();
-        assert_eq!(admit(&m, CLIENT, seg(1000, 100)), ACCEPT); // next 1100
-        assert_eq!(admit(&m, CLIENT, rst(1099)), SegmentVerdict::Drop);
+        assert_eq!(admit_acked(&m, CLIENT, seg(1000, 100)), ACCEPT); // next 1100
+        assert_eq!(admit_acked(&m, CLIENT, rst(1099)), SegmentVerdict::Drop);
     }
 
     #[test]
@@ -1227,16 +1241,16 @@ mod tests {
             ack: Some(ack),
             ..seg(seq, len)
         };
-        assert_eq!(admit(&m, CLIENT, with_ack(1000, 100, 50_000)), ACCEPT);
-        assert_eq!(admit(&m, SERVER, with_ack(50_000, 10, 1100)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, with_ack(1000, 100, 50_000)), ACCEPT);
+        assert_eq!(admit_acked(&m, SERVER, with_ack(50_000, 10, 1100)), ACCEPT);
         // A forger whose sequence number landed in the window, but whose
         // acknowledgment is far from the server's stream, is rejected.
         assert_eq!(
-            admit(&m, CLIENT, with_ack(1600, 10, 50_010 + TCP_WINDOW)),
+            admit_acked(&m, CLIENT, with_ack(1600, 10, 50_010 + TCP_WINDOW)),
             SegmentVerdict::Drop
         );
         assert_eq!(
-            admit(
+            admit_acked(
                 &m,
                 CLIENT,
                 with_ack(1100, 10, 50_010u32.wrapping_sub(TCP_WINDOW))
@@ -1244,7 +1258,7 @@ mod tests {
             SegmentVerdict::Drop,
             "lagging that far is never genuine"
         );
-        assert_eq!(admit(&m, CLIENT, with_ack(1100, 10, 50_010)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, with_ack(1100, 10, 50_010)), ACCEPT);
     }
 
     /// Audit M1: once the handshake is done Linux discards a segment that
@@ -1262,8 +1276,8 @@ mod tests {
             ack: Some(ack),
             ..seg(seq, len)
         };
-        assert_eq!(admit(&m, CLIENT, with_ack(1000, 100, 50_000)), ACCEPT);
-        assert_eq!(admit(&m, SERVER, with_ack(50_000, 10, 1100)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, with_ack(1000, 100, 50_000)), ACCEPT);
+        assert_eq!(admit_acked(&m, SERVER, with_ack(50_000, 10, 1100)), ACCEPT);
         let no_ack = |seq, len| seg(seq, len);
         // In the window, ahead of the next byte (a gap the parser would
         // account for), and at the next byte.
@@ -1281,8 +1295,37 @@ mod tests {
         };
         assert_eq!(admit_raw(&m, CLIENT, fin), SegmentVerdict::Drop);
         // The stream is where it was: the genuine next segment fits.
-        assert_eq!(admit(&m, CLIENT, with_ack(1100, 10, 50_010)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, with_ack(1100, 10, 50_010)), ACCEPT);
         assert_eq!(admit_raw(&m, CLIENT, rst(1110)), ACCEPT);
+    }
+
+    /// Review H1: a SYN mid-connection, ACK clear, in the window (with
+    /// data, at the next byte or ahead of it), is dropped: it would
+    /// otherwise skip the acknowledgment check.
+    #[test]
+    fn tcp_syn_without_ack_mid_connection_is_dropped() {
+        let m = tcp_manager();
+        let with_ack = |seq, len, ack| TcpSegment {
+            ack: Some(ack),
+            ..seg(seq, len)
+        };
+        assert_eq!(admit_raw(&m, CLIENT, with_ack(1000, 100, 50_000)), ACCEPT);
+        assert_eq!(admit_raw(&m, SERVER, with_ack(50_000, 10, 1100)), ACCEPT);
+        for seq in [1099, 1100 + 4096] {
+            let syn = TcpSegment {
+                syn: true,
+                ..seg(seq, 100)
+            };
+            assert_eq!(admit_raw(&m, CLIENT, syn), SegmentVerdict::Drop, "{seq}");
+        }
+        // With a far ACK too.
+        let syn = TcpSegment {
+            syn: true,
+            ack: Some(50_010u32.wrapping_add(1 << 30)),
+            ..seg(1099, 100)
+        };
+        assert_eq!(admit_raw(&m, CLIENT, syn), SegmentVerdict::Drop);
+        assert_eq!(admit_raw(&m, CLIENT, with_ack(1100, 10, 50_010)), ACCEPT);
     }
 
     /// Audit M1: with the other side silent so far, a segment's ACK is
@@ -1294,22 +1337,22 @@ mod tests {
             ack: Some(ack),
             ..seg(seq, len)
         };
-        assert_eq!(admit(&m, CLIENT, with_ack(1000, 100, 7_000_000)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, with_ack(1000, 100, 7_000_000)), ACCEPT);
         // Ahead of the next byte, with an acknowledgment far ahead or far
         // behind: a guess, not the client.
         assert_eq!(
-            admit(&m, CLIENT, with_ack(1150, 10, 7_000_000 + 2 * TCP_WINDOW)),
+            admit_acked(&m, CLIENT, with_ack(1150, 10, 7_000_000 + 2 * TCP_WINDOW)),
             SegmentVerdict::Drop
         );
         assert_eq!(
-            admit(
+            admit_acked(
                 &m,
                 CLIENT,
                 with_ack(1100, 10, 7_000_000u32.wrapping_sub(2 * TCP_WINDOW))
             ),
             SegmentVerdict::Drop
         );
-        assert_eq!(admit(&m, CLIENT, with_ack(1100, 10, 7_000_000)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, with_ack(1100, 10, 7_000_000)), ACCEPT);
     }
 
     #[test]
@@ -1318,13 +1361,13 @@ mod tests {
         // TCP Fast Open: data in the SYN starts at ISN + 1.
         let mut syn = seg(999, 10);
         syn.syn = true;
-        assert_eq!(admit(&m, CLIENT, syn), ACCEPT);
-        assert_eq!(admit(&m, CLIENT, seg(1010, 10)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, syn), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, seg(1010, 10)), ACCEPT);
         let mut fin = seg(1020, 0);
         fin.fin = true;
-        assert_eq!(admit(&m, CLIENT, fin), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, fin), ACCEPT);
         assert_eq!(
-            admit(&m, CLIENT, fin),
+            admit_acked(&m, CLIENT, fin),
             SegmentVerdict::Drop,
             "retransmitted FIN"
         );
@@ -1333,21 +1376,21 @@ mod tests {
     #[test]
     fn tcp_loss_beyond_the_window_resyncs_on_the_peers_ack() {
         let m = tcp_manager();
-        assert_eq!(admit(&m, CLIENT, seg(1, 10)), ACCEPT);
-        assert_eq!(admit(&m, SERVER, seg(0, 100)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, seg(1, 10)), ACCEPT);
+        assert_eq!(admit_acked(&m, SERVER, seg(0, 100)), ACCEPT);
         // 20 MB of the server's data were lost: out of window...
         let far = 100 + 20_000_000;
-        assert_eq!(admit(&m, SERVER, seg(far, 100)), SegmentVerdict::Drop);
+        assert_eq!(admit_acked(&m, SERVER, seg(far, 100)), SegmentVerdict::Drop);
         // ...until the client, at its next byte, acknowledges past it. The
         // same acknowledgment on a guessed sequence number is rejected.
         let ack = |seq| TcpSegment {
             ack: Some(far + 100),
             ..seg(seq, 10)
         };
-        assert_eq!(admit(&m, CLIENT, ack(5000)), SegmentVerdict::Drop);
-        assert_eq!(admit(&m, CLIENT, ack(11)), ACCEPT);
+        assert_eq!(admit_acked(&m, CLIENT, ack(5000)), SegmentVerdict::Drop);
+        assert_eq!(admit_acked(&m, CLIENT, ack(11)), ACCEPT);
         assert_eq!(
-            admit(&m, SERVER, seg(far + 100, 10)),
+            admit_acked(&m, SERVER, seg(far + 100, 10)),
             SegmentVerdict::Accept { gap: far, trim: 0 }
         );
     }
