@@ -12,17 +12,18 @@ For day-to-day usage and output formats see [`USER-GUIDE.md`](USER-GUIDE.md).
 
 | Requirement | Detail |
 |---|---|
-| Kernel | **5.8+** on every node (RingBuf, `bpf_probe_read_{kernel,user}`), or a distro kernel with both backported: RHEL 8 (validated on Rocky Linux 8.10, 4.18) and RHEL 9 (Rocky 9.8, 5.14). Kernels without them fail at load time. |
+| Kernel | Validated: upstream **5.15, 6.8 and 7.0**, and RHEL 8 (Rocky Linux 8.10, 4.18) and RHEL 9 (Rocky 9.8, 5.14), which backport the ring buffer and `bpf_probe_read_{kernel,user}` ([current state](CURRENT-STATE.md), "The lab gate"). Upstream 5.8-5.14 has both features and is expected to load but is not validated. Kernels without them (upstream before 5.8) fail to load or are refused. |
 | Architecture | x86_64. arm64 builds are not published yet. |
-| Privileges | Root/privileged, or `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` (+ `CAP_SYS_ADMIN` for some tracefs/debugfs setups). |
+| Privileges | Root/privileged (the chart's default), or the reduced profile in §6: `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`, `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN` (not validated). |
 | cgroup v2 and BTF | Capture attaches to the host's cgroup v2 root ([ADR-014](adr/ADR-014-cgroup-skb-capture-scope.md)). On a cgroup v1 host (RHEL 8) the agent mounts a private cgroup2 at `/run/panopticon/cgroup2`; `cgroup_filter` / `pod_filter` are then refused. Kernel BTF (`/sys/kernel/btf/vmlinux`) is required. |
 | Host namespaces | Host network (the metrics endpoint binds the node IP) and host PID (finding TLS libraries via `/proc/<pid>/root`; `pid_filter` names host PIDs). |
 | Mounts | The host's `/sys/fs/cgroup` (a container's own is its cgroup namespace's view, which would capture the agent pod only), `/sys/fs/bpf`, `/run/panopticon` (instance lock, private cgroup2 mount), `/sys/kernel/tracing` (process events), `/sys/kernel/debug` (older kernels' tracefs location). |
-| Resources | Default request 200m CPU / 256Mi, limit 1 CPU / 512Mi. Measured, preliminary (see [`BENCHMARKS.md`](BENCHMARKS.md), cgroup_skb capture backend): scoped by `pid_filter`, kernel time per request is 1.4–1.8x that of the removed TC backend, whose figures were ~1.2–2 µs per captured packet, agent CPU of roughly one core per 60K captured packets/s with JSON export on, and 60–120 MiB RSS under load. Unscoped, capture covers both ends of node-local connections, roughly doubling agent CPU on such traffic. If `panopticon_kernel_ringbuf_drops_total` or `panopticon_drops_channel_full_total` keep rising, raise the CPU limit. |
+| Resources | Default request 200m CPU / 256Mi, limit 1 CPU / 512Mi. Measured, preliminary (see [`BENCHMARKS.md`](BENCHMARKS.md), cgroup_skb capture backend): scoped by `pid_filter`, kernel time per request is 1.4–1.8x that of the removed TC backend, whose figures were ~1.2–2 µs per captured packet, agent CPU of roughly one core per 60K captured packets/s with JSON export on. Peak RSS was 122 MiB on 4 vCPUs and 176-252 MiB at 1K-4K connections on 64 vCPUs ([current state](CURRENT-STATE.md); measured with the removed TC backend, historical, not re-run on `cgroup_skb`). Unscoped, capture covers both ends of node-local connections, roughly doubling agent CPU on such traffic. If `panopticon_kernel_ringbuf_drops_total` or `panopticon_drops_channel_full_total` keep rising, raise the CPU limit. |
 
 ## 2. Get the image
 
-**From a release.** Tagged releases publish a signed image and chart:
+**From a release.** No release has been tagged yet. A tagged release
+publishes a signed image and chart:
 
 ```bash
 IMAGE=ghcr.io/harshit2283/panopticon:0.1.0
@@ -213,7 +214,7 @@ journalctl -u panopticon -f
   including TLS plaintext. Enable it only on nodes and for the time you need
   it; the files are owner-only (`0600`) but readable by anything with root
   or access to the host path.
-- **Reduced privileges (kernels with `CAP_BPF`: 5.8+, RHEL 8/9).** Instead of `privileged: true`:
+- **Reduced privileges (kernels with `CAP_BPF`: 5.8+, RHEL 8/9; not validated).** Instead of `privileged: true`, the capabilities the Requirements table lists:
 
   ```yaml
   securityContext:
@@ -224,8 +225,8 @@ journalctl -u panopticon -f
     appArmorProfile: {type: Unconfined}
   ```
 
-  This profile has not yet been validated on all distributions — test it on
-  one node pool first.
+  This profile has not been validated on any distribution: no test runs
+  it. Test it on one node pool first.
 - Core dumps are disabled by the agent (`PR_SET_DUMPABLE=0`) so captured data
   cannot leak through them; the agent refuses to start if that call fails.
 
@@ -268,10 +269,13 @@ journalctl -u panopticon -f
 1. Bump `version` in `panopticon-agent/Cargo.toml` and both `version` and
    `appVersion` in `helm/panopticon/Chart.yaml` to the same value.
 2. Push a tag `vX.Y.Z`. `.github/workflows/release.yml` checks the versions
-   match, pushes the image to GHCR with SBOM and provenance, signs it with
+   match, runs `ci.yml` and `oracle.yml` on the tagged commit (nothing is
+   published unless both pass), pushes the image to GHCR with SBOM and provenance, signs it with
    cosign (keyless), publishes the chart to
    `oci://ghcr.io/<owner>/charts/panopticon`, and creates a GitHub pre-release
    with the binary and `SHA256SUMS`.
-3. Before tagging, run the ground-truth capture check on a Linux host
-   (`sudo tests/oracle/run.sh`, see [`BENCHMARKS.md`](BENCHMARKS.md)); it
-   fails below 99% recall.
+3. Before tagging, run the lab gate (`tests/lab/gate.sh`) on the gate
+   kernels and commit each VM's result as
+   `docs/gate-results/<sha>-<kernel>.md` ([current state](CURRENT-STATE.md),
+   "The lab gate"): the workflow runs the oracles on one runner kernel only
+   and none of the scope, sampling or overlay suites.

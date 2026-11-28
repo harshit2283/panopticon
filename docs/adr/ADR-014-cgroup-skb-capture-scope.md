@@ -155,7 +155,9 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
 - **Looped VRF multicast / broadcast is never seen.** The kernel does not
   run the capture hook for a sender's looped copy on a VRF member
   interface, whatever `capture_loopback` says.
-- **IPv6 is not captured.**
+- **IPv6 is not captured.** The programs drop IPv6 packets and count them
+  in a map no metric exposes; TLS plaintext over IPv6 (uprobes) and
+  v4-mapped sockets are untested.
 - **HTTP/2 late join or loss withholds the stream.** On a connection the
   agent did not see whole (every HTTP/2 connection over TLS, below), or
   after a lost header block, headers are not
@@ -438,7 +440,9 @@ fail-closed.
 - Helm mounts the host's `/sys/fs/cgroup` read-only and `/run/panopticon`.
 - Tests: `panopticon-agent/tests/scope_attach.rs` (lab, five kernels:
   7.0, 6.8, 5.15, RHEL 9, RHEL 8), `tests/oracle/run_scope.sh` and
-  `scope_lab.py` (end-to-end scope oracles), `narrowing_tests.rs`.
+  `scope_lab.py` (end-to-end scope oracles), `narrowing_tests.rs`. The lab
+  suites run in the lab gate (`tests/lab/gate.sh`; docs/CURRENT-STATE.md,
+  "The lab gate"), not in CI; results go to `docs/gate-results/`.
 
 ## References
 

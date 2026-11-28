@@ -28,10 +28,14 @@ mutable per-release status table.
 ## Platform Constraints
 
 - Linux is the only runtime target for live eBPF attachment.
-- IPv6 capture is not implemented.
-- Multi-kernel CI is a smoke layer, not exhaustive protocol correctness across
-  every kernel. Use `docs/CURRENT-STATE.md` for the current validated kernel and
-  platform coverage.
+- IPv6 capture is not implemented: IPv6 packets are dropped in the kernel and
+  counted in a map no metric exposes. TLS plaintext over IPv6 and v4-mapped
+  sockets are untested.
+- Multi-kernel CI is a load-and-capture smoke layer on upstream (mainline)
+  kernels, not exhaustive protocol correctness across every kernel: 5.4 must
+  be refused, 5.10 to 6.8 must load and capture one request; its 5.14 leg is
+  upstream, not RHEL 9. Use `docs/CURRENT-STATE.md` for the current validated
+  kernel and platform coverage.
 
 ## TLS Constraints
 
@@ -44,8 +48,11 @@ mutable per-release status table.
 
 ## Identity And Graph Constraints
 
-- Service identity is DNS/IP based.
-- Kubernetes pod or service identity resolution is not implemented.
+- Service identity is DNS/IP based outside Kubernetes.
+- Kubernetes pod and service identity (`namespace/workload`) is implemented
+  and validated against a fake API server and on a three-node kind cluster
+  (cross-node IPv4 attribution; `tests/k8s/run_kind.sh`, not yet run on
+  GitHub); IPv4 only.
 - Graph output should be read as network-observed identity, not cluster-aware
   service topology.
 

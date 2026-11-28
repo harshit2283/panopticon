@@ -39,10 +39,13 @@ Depth varies — see the support matrix in the [README](../README.md).
 ## 2. Requirements
 
 - Linux **kernel 5.8 or newer**, or RHEL 8 / 9 (their 4.18 and 5.14 kernels carry
-  the BPF ring buffer backport; validated on Rocky Linux 8.10 and 9.8). x86_64;
-  arm64 is untested.
-- Root, or the capabilities `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN` (plus
-  `CAP_SYS_PTRACE` for TLS library discovery in other processes).
+  the BPF ring buffer backport). Validated on upstream 5.15, 6.8 and 7.0 and on
+  Rocky Linux 8.10 and 9.8; upstream 5.8-5.14 is expected to work but is not
+  validated (CURRENT-STATE.md, "The lab gate"). x86_64; arm64 is untested.
+- Root, or the capabilities `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN`,
+  `CAP_SYS_PTRACE` (TLS library discovery in other processes),
+  `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN` (the reduced profile of
+  DEPLOYMENT.md §6, not validated).
 - The host's cgroup v2 hierarchy (the agent mounts a private one on a cgroup
   v1 host such as RHEL 8, where `cgroup_filter` / `pod_filter` are then
   refused) and kernel BTF (`/sys/kernel/btf/vmlinux`). In a container, mount
@@ -536,7 +539,10 @@ validated on x86_64 only and refused elsewhere.
   `pid_filter` / cgroup selection like any other (in a scoped mode without
   its addresses, while loopback packets are dropped). Set it to `true` to
   capture app-to-local-database and sidecar packets.
-- IPv6 is not captured.
+- IPv6 is not captured: the capture programs drop IPv6 packets (counted in
+  a map no metric exposes yet). TLS plaintext over IPv6 comes from uprobes
+  and is untested; so are dual-stack listeners receiving IPv4 as v4-mapped
+  addresses.
 
 **Relayed plaintext.** "No TLS plaintext outside `full` sampling" covers a
 TLS connection's own plaintext: what the TLS library reads and writes, and
@@ -560,7 +566,7 @@ TLS: the hook sees the socket's cleartext before the tunnel encrypts it.
 | `pid_filter_listener = "creator"` | Nothing is held: a listed acceptor on a listener it does not select loses the bytes before `accept()` (above). |
 | `capture_loopback = false` (default) | Loopback and VRF packets are not captured; TLS plaintext is not affected (packets only). |
 | Looped multicast / broadcast on a VRF member interface | The sender's looped copy is never seen, whatever `capture_loopback` says. |
-| IPv6 | Not captured. |
+| IPv6 | Not captured (packets dropped in the kernel, counted in a map no metric exposes). TLS plaintext over IPv6 and v4-mapped sockets untested. |
 | HTTP/2 joined late or with bytes lost | That connection's headers and bodies are withheld for its life (§5.3). |
 | HTTP/2 content type over 256 bytes, or repeated | With credential masking on, that stream's body is withheld (§5.3). |
 | Any TLS connection (OpenSSL or Go) | Starts latched: HTTP/2 and gRPC export no headers and no bodies; Redis replies keep status, timing and sizes only; AMQP keeps known method names, reply codes, timing and sizes; PostgreSQL and MySQL keep the statement keyword only. HTTP/1.1 and Kafka are not latched but follow TLS rules: an HTTP/1.1 path with a credential word is withheld, Kafka topic IDs stay on their connection; with an integrity limit (§5.3). |
@@ -636,8 +642,13 @@ happened.
 Each mode is checked against ground truth: `tests/oracle/run_modes.sh`
 plants unique PII values and credentials in HTTP, HTTPS, Redis and Kafka
 traffic and searches every output
-(export, raw dump, pcap, audit log, agent log at debug level, `/metrics`,
-`/debug/state`) for them; results are in [`CURRENT-STATE.md`](CURRENT-STATE.md).
+(export, OTLP spans sent to a stand-in collector, `--log-events` lines, raw
+dump, its pcap (decoded with tshark), audit log, agent log at every level,
+`/metrics`, `/debug/state`) for them. In `redacted` and `metrics_only` a
+planted value in any of them, the debug-level log included, fails the run;
+`metrics_only` must refuse to start with `--log-events` or `[otlp]` enabled.
+It also gates export recall in both views of each exchange and PII audit
+recall per traffic leg. Results are in [`CURRENT-STATE.md`](CURRENT-STATE.md).
 
 ## 5. Reading the output
 
@@ -1769,9 +1780,11 @@ Details worth knowing:
   account token; the Helm chart sets both up (`kubernetes.enabled`, see
   [`DEPLOYMENT.md`](DEPLOYMENT.md)).
 
-Validated only against a fake API server in the unit tests (realistic
-PodList/ServiceList/watch responses, pagination, 403, outages); not yet on a
-real cluster.
+Validated against a fake API server in the unit tests (realistic
+PodList/ServiceList/watch responses, pagination, 403, outages) and on a
+three-node kind cluster (cross-node IPv4 attribution, `tests/k8s/run_kind.sh`);
+not yet on a production cluster. A pod's first traffic, before the agent's
+watch has its IP (under a second on kind), is exported without its name.
 
 ## 6. Troubleshooting
 
@@ -1796,7 +1809,7 @@ IPv4 only; the capture-scope trade-offs (§4.2); at most `max_packet_bytes`
 (default 16 KiB; 64 KiB on connections `raise_packet_cap` raises, every
 protocol but HTTP/1.1) of one packet and 16 KiB of one TLS read or write are
 captured (§5.5), and capturing large packets whole costs kernel time and
-ring space under bulk transfers (`max_packet_bytes`, §4.2); Kubernetes names not yet validated on a real cluster (§5.6); HTTPS only via
+ring space under bulk transfers (`max_packet_bytes`, §4.2); Kubernetes names validated on kind only, not a production cluster (§5.6); HTTPS only via
 OpenSSL/Go; PII detection is regex-based by default; TCP checksums are not
 verified, so a forger who knows a connection's sequence numbers (on path)
 can still slip a segment in; DNS-derived names say what a client asked for

@@ -29,7 +29,9 @@ hardening work.
   and a raw dump of every payload, TLS decrypted, convertible to pcap for
   Wireshark), `redacted` (PII masked; default) or `metrics_only` (metrics,
   service map and PII audit only). Each mode is checked against planted PII
-  in every output (`tests/oracle/run_modes.sh`).
+  in every output: the JSON export, OTLP spans, `--log-events`, the raw dump
+  and its pcap, the PII audit log, the agent log at every level and the HTTP
+  endpoints (`tests/oracle/run_modes.sh`).
 
 ## Documentation
 
@@ -38,8 +40,9 @@ hardening work.
 - [Deployment](docs/DEPLOYMENT.md): Kubernetes (Helm), Docker, systemd,
   hardening, upgrades and releases.
 - [Benchmarks](docs/BENCHMARKS.md): measured capture accuracy, kernel and
-  agent overhead, a 64-vCPU scale test, parser/PII micro-benchmarks,
-  fuzzing, and how to reproduce.
+  agent overhead and a 64-vCPU scale test (historical: measured with the
+  removed TC backend, not re-run on `cgroup_skb`), parser/PII
+  micro-benchmarks, fuzzing, and how to reproduce.
 
 ## Public Source Of Truth
 
@@ -56,9 +59,10 @@ current release report.
 
 | Capability | MVP Status | Notes |
 |---|---|---|
-| Linux x86_64 on kernel 5.8+ | Supported | Primary development path with RingBuf support. |
-| RHEL 8 / 9 (Rocky Linux 8.10 on 4.18, 9.8 on 5.14) | Supported | Red Hat backports the BPF ring buffer and the 5.5+ probe-read helpers. On 8.10 the messaging, protocol and TLS oracles pass at the default config (the 2026-11-28 lab gate; Kafka under the stricter past-body-cap rule with the deterministic Kafka workload), AMQP deliveries included (AMQP, Kafka and every protocol but HTTP/1.1 capture whole packets by default, `raise_packet_cap`). On 9.8 the eBPF program matrix (`scope_attach`) loads and the capture-scope oracle passes; the HTTP, HTTPS, protocol and messaging oracles (Kafka, AMQP, DNS 100%) pass in the 2026-11-28 lab gate. Kafka fetch records past the export body cap (`max_body_bytes`) are not exported by design and are reported apart by the messaging oracle when the run lost nothing and their place past the cut is proven (see [current state](docs/CURRENT-STATE.md)). |
-| Linux x86_64 on upstream kernel 4.15-5.7 | Unsupported | A PerfEventArray fallback path exists, but the eBPF object always creates a RingBuf map and uses 5.5+ helpers, so it fails to load on kernels without them. |
+| Linux x86_64 on upstream kernel 5.15+ | Supported | Validated by the lab gate on 5.15, 6.8 and 7.0 ([current state](docs/CURRENT-STATE.md), "The lab gate"). |
+| Linux x86_64 on upstream kernel 5.8-5.14 | Partial | Expected to load (BPF ring buffer, 5.5+ helpers) but not validated: no lab gate kernel in this range, and these kernels lack attach cookies. The multi-kernel workflow adds a load-and-capture smoke on 5.10 and 5.14 (added, not yet run in CI). |
+| RHEL 8 / 9 (Rocky Linux 8.10 on 4.18, 9.8 on 5.14) | Supported | Red Hat backports the BPF ring buffer and the 5.5+ probe-read helpers. On 8.10 the messaging, protocol and TLS oracles pass at the default config (the 2026-11-28 lab gate, a manual run whose results are not committed; see "The lab gate" in [current state](docs/CURRENT-STATE.md); Kafka under the stricter past-body-cap rule with the deterministic Kafka workload), AMQP deliveries included (AMQP, Kafka and every protocol but HTTP/1.1 capture whole packets by default, `raise_packet_cap`). On 9.8 the eBPF program matrix (`scope_attach`) loads and the capture-scope oracle passes; the HTTP, HTTPS, protocol and messaging oracles (Kafka, AMQP, DNS 100%) pass in the 2026-11-28 lab gate. Kafka fetch records past the export body cap (`max_body_bytes`) are not exported by design and are reported apart by the messaging oracle when the run lost nothing and their place past the cut is proven (see [current state](docs/CURRENT-STATE.md)). |
+| Linux x86_64 on upstream kernel 4.15-5.7 | Unsupported | A PerfEventArray fallback path exists, but the eBPF object always creates a RingBuf map and uses 5.5+ helpers, so it fails to load or is refused on kernels without them. |
 | Linux ARM64 | Partial | Build/runtime path exists, but validation coverage is still limited. |
 | macOS agent development | Partial | User-space code compiles and tests run, but eBPF loading is Linux-only. |
 | Windows runtime | Unsupported | No Windows eBPF/runtime support. |
@@ -74,16 +78,20 @@ current release report.
 | OpenSSL TLS plaintext capture | Supported | Shared `libssl` 1.1.1/3.x, `SSL_read`/`SSL_write` and `_ex` variants; 100% recall against ground truth from both client and server processes. Exchanges carry socket addresses (validated with the `sock_send/recv_length` tracepoints, 6.3+, and with the fentry fallback on RHEL 8 and 9; kprobe fallback untested). Statically linked OpenSSL/BoringSSL is not found. |
 | Go TLS plaintext capture | Supported | `crypto/tls` reads and writes (gc builds of Go 1.18+ for amd64 or arm64 with the register ABI, established from the binary's build information; amd64 validated; binaries stripped of symbols are not found). Received plaintext is taken per TLS record where `(*halfConn).decrypt` returns it, in the connection's own input buffer, never from the caller's `Read` buffer ([current state](docs/CURRENT-STATE.md)). |
 | Regex-first PII detection | Supported | 16 validated patterns, including Aadhaar, PAN, UPI, GSTIN, Indian passport and phone, and IBAN. Precision and recall are measured per type on a labelled corpus, and a `cargo test` gate fails on regressions (`docs/BENCHMARKS.md`). Names and addresses need the ML path. |
-| Privacy modes (`full`, `redacted`, `metrics_only`) | Supported | Enforced at startup and only tightened on reload. Ground-truth leak test over HTTP, OpenSSL TLS, Redis AUTH and Kafka: planted values found only where the mode allows, at 100% recall ([current state](docs/CURRENT-STATE.md)). |
+| Privacy modes (`full`, `redacted`, `metrics_only`) | Supported | Enforced at startup and only tightened on reload. Ground-truth leak test over HTTP, OpenSSL TLS, Redis AUTH and Kafka: planted values found only where the mode allows (OTLP spans, `--log-events` and the debug-level log included), export recall 100% in both views of each exchange, PII audit recall exact per traffic leg ([current state](docs/CURRENT-STATE.md)). Not run on RHEL 8. |
 | ONNX-backed ML inference | Partial | Optional runtime/model dependency with throughput trade-offs. |
-| Kubernetes identity (`namespace/workload` names) | Partial | Pod/Service list + watch with owner → workload mapping; validated only against a fake API server in unit tests, not on a real cluster yet. IPv4 only. |
+| Kubernetes identity (`namespace/workload` names) | Partial | Pod/Service list + watch with owner → workload mapping; validated against a fake API server in unit tests and on a three-node kind cluster (cross-node IPv4 attribution, `tests/k8s/run_kind.sh`), not on a production cluster. A new pod's first traffic (under a second) lacks its name until the pod watch catches up. IPv4 only. |
 | Kubernetes deployment hardening | Out of scope | Helm chart exists, but production hardening is not part of this MVP. |
 
 ## Explicitly Not Done Yet
 
-- IPv6 capture is not implemented.
-- Kubernetes pod/service identity has not been validated on a real cluster
-  (only against a fake API server).
+- IPv6 capture is not implemented: the capture programs drop IPv6 packets and
+  count them in a map that no metric exposes. TLS plaintext over IPv6
+  (uprobes) is untested. IPv4 to a dual-stack `[::]` listener (v4-mapped
+  addresses) was exported and attributed in the kind job (reported, not
+  gated).
+- Kubernetes pod/service identity has not been validated on a production
+  cluster (a fake API server in unit tests, and a three-node kind cluster).
 - On kernels without BTF (no fentry), TLS socket addresses come from a kprobe
   fallback that has not been validated yet.
 - Broad TLS library coverage beyond the current OpenSSL and partial Go paths is
@@ -124,8 +132,10 @@ The agent captures at every socket on the node (loopback packets only with
 
 ### Kubernetes (Helm)
 
-Releases publish a signed image to `ghcr.io/harshit2283/panopticon` and the
-chart as an OCI artifact:
+No release has been tagged yet. Once one is, a release publishes a signed
+image to `ghcr.io/harshit2283/panopticon` and the chart as an OCI artifact
+(only after the unit tests and the ground-truth oracles pass on the tagged
+commit):
 
 ```bash
 helm install panopticon oci://ghcr.io/harshit2283/charts/panopticon \
@@ -134,7 +144,8 @@ helm install panopticon oci://ghcr.io/harshit2283/charts/panopticon \
 
 The DaemonSet runs privileged with `hostNetwork`/`hostPID`, serves
 `/healthz`, `/readyz` and `/metrics` on the node IP at port 9435, and
-auto-detects each node's uplink interface. See `helm/panopticon/values.yaml`.
+captures at the host's cgroup v2 root (no interface to choose). See
+`helm/panopticon/values.yaml`.
 
 For TLS or cleartext harnesses, see `tests/e2e/README.md` and
 `tests/integration/README.md`.
@@ -143,15 +154,26 @@ For TLS or cleartext harnesses, see `tests/e2e/README.md` and
 
 - Fast correctness: `cargo test -p panopticon-common`, `cargo test -p xtask`,
   `cargo test -p panopticon-agent`
-- Capture accuracy against ground truth: `sudo tests/oracle/run.sh`
+- Capture accuracy against ground truth: `sudo tests/oracle/run.sh` and the
+  other oracles in `tests/oracle/` (`.github/workflows/oracle.yml` runs
+  `run.sh`, `run_tls.sh`, `run_modes.sh`, `run_protocols.sh` and
+  `run_messaging.sh`); their scorers' negative controls
+  (`tests/oracle/test_*.py`) run in `ci.yml`
+- Lab gate (every kernel-level suite, scope rules included, on a lab VM):
+  `tests/lab/gate.sh` (see "The lab gate" in `docs/CURRENT-STATE.md`)
+- Kubernetes: `tests/k8s/run_kind.sh` (`.github/workflows/k8s.yml`, three-node
+  dual-stack kind; passed on a VM, not yet run on GitHub)
 - Parser robustness: `cd fuzz && cargo +nightly-2026-02-17 fuzz run parsers`
 - eBPF build correctness: `cargo xtask build-ebpf`
-- Cleartext integration: `tests/integration/`
-- TLS behavior: `tests/e2e/`
+- Cleartext integration smoke (no ground truth): `tests/integration/`
+- TLS smoke (existence of OpenSSL and Go TLS records): `tests/e2e/`
 - Multi-kernel compatibility: `.github/workflows/multi-kernel.yml`
 
-The multi-kernel workflow is currently a smoke layer, not full protocol
-correctness across every kernel.
+The multi-kernel workflow is a load-and-capture smoke layer on upstream
+(Ubuntu mainline) kernels under virtme-ng: 5.4 must be refused, and 5.10,
+5.14 (upstream, no RHEL backports), 5.15, 6.1 and 6.8 must load and capture a
+known HTTP/1.1 request. It checks no scope rule, TLS path or protocol beyond
+that request.
 
 ## Security Guidance
 
