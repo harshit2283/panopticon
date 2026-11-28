@@ -38,17 +38,21 @@ Depth varies — see the support matrix in the [README](../README.md).
 
 ## 2. Requirements
 
-- Linux **kernel 5.8 or newer**, or RHEL 8 / 9 (their 4.18 and 5.14 kernels carry
-  the BPF ring buffer backport). Validated on upstream 5.15, 6.8 and 7.0 and on
-  Rocky Linux 8.10 and 9.8; upstream 5.8-5.14 is expected to work but is not
-  validated (CURRENT-STATE.md, "The lab gate"). x86_64; arm64 is untested.
-  5.8 is enough for unscoped capture only. The restricted modes
-  (`pid_filter`, `cgroup_filter` / `pod_filter`, `connection_sample`,
-  `head_only`) need upstream **5.11+**, and `pid_filter` **5.12+**: their
-  tracing programs call `bpf_sk_storage_get` and `bpf_get_socket_cookie`
-  (versions from upstream history, not measured; the lab's lowest upstream
-  kernel is 5.15). RHEL 8 and 9 have them. Below that the agent refuses the
-  mode at start, naming the program.
+- Linux **kernel 5.12 or newer** (upstream), or RHEL 8 / 9 (their 4.18 and
+  5.14 kernels carry the BPF backports the agent needs). Validated on upstream
+  5.15, 6.8 and 7.0 and on Rocky Linux 8.10 and 9.8 (CURRENT-STATE.md, "The
+  lab gate"). x86_64; arm64 is untested. The capture programs use BPF atomic
+  fetch instructions (`BPF_ADD|BPF_FETCH`, upstream 5.12 from upstream
+  history), so on an upstream kernel older than 5.12 the agent refuses to
+  start (measured on 5.10 and 5.4; 5.11 is not measured). 5.12 and 5.13 are
+  expected to work, not measured; 5.14 loads and captures in the
+  multi-kernel smoke, not validated. Every mode has the same floor: the
+  restricted modes' (`pid_filter`, `cgroup_filter` / `pod_filter`,
+  `connection_sample`, `head_only`) tracing programs call
+  `bpf_sk_storage_get` and `bpf_get_socket_cookie`, and `pid_filter`'s
+  accept hook needs upstream 5.12 (history), the same as the floor. RHEL 8
+  and 9 have them. Where one does not load the agent refuses the mode at start,
+  naming the program.
 - Root, or the capabilities `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN`,
   `CAP_SYS_PTRACE` (TLS library discovery in other processes),
   `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN` (the reduced profile of
@@ -1269,8 +1273,8 @@ What is exported then:
   real call repeated with identical bytes is kept (two server containers
   and a client container of one Go image: 100% of 300 HTTPS exchanges in
   both views, no duplicate). This needs attach cookies (kernel 5.15 or
-  newer, or RHEL 9's 5.14). On kernels without them (upstream before
-  5.15, such as 5.10 on Debian 11 or Amazon Linux 2, and RHEL 8's 4.18)
+  newer, or RHEL 9's 5.14). On kernels without them (upstream 5.12-5.14
+  and RHEL 8's 4.18)
   every copy would export its records, so there the agent records the
   inode each attach landed on, as the kernel shows the agent's own
   mapping of the file, and does not attach another container whose
@@ -1282,7 +1286,7 @@ What is exported then:
   attached and every copy exports its records: OpenSSL
   writes with an unrestricted capture scope, Go reads, and Go writes of a
   binary without the guarded `Write` probe are exported once per
-  container of the image. Upstream kernels before 5.15 show the inode
+  container of the image. Upstream 5.12-5.14 show the inode
   behind an overlay file, as RHEL does, but were not measured. A repeated record there repeats an exported
   record or makes its parser withhold more; the TLS rules above hold for
   every record, and no value is exported that the record alone would not
@@ -2027,12 +2031,12 @@ watch has its IP (under a second on kind), is exported without its name.
 |---|---|
 | `received` stays 0 | The scope drops everything: check `panopticon_scope_dropped_events_total{reason}`. Only loopback traffic (`capture_loopback = false`, `reason="loopback"`), sockets opened before the agent started (`uninit`), or an unlisted process (`out_of_scope`, `no_owner`). The agent's own metrics/health traffic is captured like any other (no port is exempt, so no peer can hide behind one). |
 | `unexpected argument '--interface'`, or `` `interfaces` is no longer supported `` | The TC backend was removed: drop the flag or key; capture covers every socket, select with `pid_filter`, `cgroup_filter` or `pod_filter`. |
-| `refusing to start: capture needs cgroup_skb ...` or a refusal naming a program | The kernel lacks a hook the capture needs (§2). |
-| Fails to start with `has no BPF ring buffer` | Kernel older than 5.8 without the RHEL-style backport. Not supported in this release. |
+| `refusing to start: capture needs cgroup_skb ...` or a refusal naming a program | The kernel lacks a hook or instruction the capture needs (§2), as every upstream kernel older than 5.12 does (no BPF atomic fetch instructions). Not supported in this release. |
+| Fails to start with `has no BPF ring buffer` | Kernel older than 5.8 (no ring buffer, so also below the 5.12 floor) without the RHEL-style backport. Not supported in this release. |
 | `Failed to attach tracepoint ... tracefs not found` | Mount tracefs: `mount -t tracefs nodev /sys/kernel/tracing`. Capture still works; process events don't. |
 | `Failed to attach kprobe` | A TLS address hook is unavailable on this kernel/VM; TLS events carry no addresses. Packet capture is not affected. |
 | HTTPS traffic not decoded | TLS is decoded only for processes using a shared OpenSSL `libssl` (`SSL_read`/`SSL_write` and their `_ex` variants) or Go's `crypto/tls` (gc builds of Go 1.18+ for amd64 or arm64 with the register ABI, binaries with a symbol table; others are logged at debug level as `Go binary not probed`). Other statically linked TLS stacks (BoringSSL in Envoy/Chrome, the OpenSSL inside official nodejs.org `node` binaries, rustls, Java) and Go binaries built with `-ldflags=-s` appear as unknown traffic. Uprobes are per library file, so they cover every process using that `libssl`. Libraries are found at startup and every `tls_scan_interval_secs` (60 s; there is no scan on exec), so one loaded later, e.g. from a new container image, can take up to a minute to appear; look for `TLS uprobes attached` in the log. Probes are released (`TLS uprobes released` in the log) only once, for two scans, the filesystem a file lives on is mounted in no live mount namespace (its container ended) or the file was unlinked, and no process maps it, or at once when the code the probes are on is rewritten; a host file on disk stays probed between runs of the processes that load it. Past 4,096 files or 65,536 probes no new file is attached (`panopticon_tls_attach_refused_full_total`). |
-| TLS records exported twice, or HTTPS requests left unpaired, for a containerised workload | On a kernel without BPF attach cookies (upstream before 5.15, such as 5.10 on Debian 11 or Amazon Linux 2, and RHEL 8's 4.18) the agent attaches an image's TLS library or Go binary once for every container that maps the same inode, where the kernel shows that inode in the process's maps (RHEL 8 does; measured there, no duplicate). Where it does not (maps that show an overlay's own inode, as the Ubuntu kernels do), or the file changed during the attach, each container adds a copy of every probe and some records are exported once per copy ([§5.3](#53-what-gets-redacted)). No value is exported that a single copy would not give. Kernels with attach cookies (5.15+, RHEL 9) export each record once. A file changed under the probes (an image file copied up by a chmod, touch or write) is attached again, which adds a copy of each probe; without attach cookies its records are then exported twice, on RHEL 8 only after a ctime change without a copy-up (a chmod of a host library already attached). |
+| TLS records exported twice, or HTTPS requests left unpaired, for a containerised workload | On a kernel without BPF attach cookies (upstream 5.12-5.14, and RHEL 8's 4.18) the agent attaches an image's TLS library or Go binary once for every container that maps the same inode, where the kernel shows that inode in the process's maps (RHEL 8 does; measured there, no duplicate). Where it does not (maps that show an overlay's own inode, as the Ubuntu kernels do), or the file changed during the attach, each container adds a copy of every probe and some records are exported once per copy ([§5.3](#53-what-gets-redacted)). No value is exported that a single copy would not give. Kernels with attach cookies (5.15+, RHEL 9) export each record once. A file changed under the probes (an image file copied up by a chmod, touch or write) is attached again, which adds a copy of each probe; without attach cookies its records are then exported twice, on RHEL 8 only after a ctime change without a copy-up (a chmod of a host library already attached). |
 | HTTP/2 or gRPC over TLS shows no path, status or headers | Expected: every TLS connection starts latched, so HTTP/2 and gRPC over TLS export timing, sizes and addresses only (Redis and AMQP over TLS lose their text too, and PostgreSQL and MySQL keep the statement keyword only; [§5.3](#53-what-gets-redacted)). HTTP/1.1 and Kafka over TLS are decoded, with TLS rules (an HTTP/1.1 path with a credential word withheld) and an integrity limit (§5.3). DNS is never parsed over TLS. |
 | Each exchange appears twice | Both ends of the connection run on this node: each end's socket is captured (two views). The two records are alike in the JSON export: without NAT between the ends they carry the same addresses, ports and direction, and differ only in timestamp and latency (by microseconds). Select one side with `pid_filter` or `cgroup_filter`. |
 | Event log empty after restart | `--json-export` truncates the file at startup; copy it before restarting. |

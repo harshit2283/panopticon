@@ -4,7 +4,8 @@ name: Multi-Kernel eBPF Tests
 # .github/scripts/kernel-smoke.sh as root in the guest: on a kernel the agent
 # supports it must load, become ready and capture a known HTTP/1.1 request
 # over loopback; on one it must refuse (5.4: no BPF ring buffer, no BTF for
-# the capture programs) it must exit non-zero with the refusal message. These
+# the capture programs; 5.10: no BPF atomic fetch instructions, upstream
+# 5.12+) it must exit non-zero with the refusal message. These
 # are upstream kernels without distribution backports: RHEL 8 and 9 are
 # covered by the lab gate (docs/CURRENT-STATE.md, "The lab gate"), not here.
 # This is a load-and-capture smoke layer, not a scope, TLS or protocol test.
@@ -44,8 +45,8 @@ jobs:
             expect: refuse
             note: "upstream 5.4: below the supported floor, must refuse"
           - kernel: "5.10"
-            expect: load
-            note: "upstream 5.10 (Debian 11, AL2 era): no attach cookies"
+            expect: refuse
+            note: "upstream 5.10: no BPF atomic fetch instructions, must refuse"
           - kernel: "5.14"
             expect: load
             note: "upstream mainline 5.14, no RHEL backports"

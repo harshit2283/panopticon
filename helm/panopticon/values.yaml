@@ -73,10 +73,10 @@ resources:
     memory: 512Mi
 
 # Loading eBPF and attaching uprobes into other containers needs broad kernel
-# privileges. `privileged: true` is the compatible default. On kernels >= 5.8
-# (and RHEL 8/9) you can instead drop privileged and grant only the list
-# below (docs/DEPLOYMENT.md §1 and §6; this reduced profile is not
-# validated: no test runs it):
+# privileges. `privileged: true` is the compatible default. On every kernel
+# the agent runs on (upstream 5.12+, RHEL 8/9; all have CAP_BPF) you can
+# instead drop privileged and grant only the list below (docs/DEPLOYMENT.md
+# §1 and §6; this reduced profile is not validated: no test runs it):
 #   capabilities: { add: [BPF, PERFMON, NET_ADMIN, SYS_PTRACE, SYS_RESOURCE, SYS_ADMIN] }
 #   seccompProfile: { type: Unconfined }
 #   appArmorProfile: { type: Unconfined }

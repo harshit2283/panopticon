@@ -12,7 +12,7 @@ For day-to-day usage and output formats see [`USER-GUIDE.md`](USER-GUIDE.md).
 
 | Requirement | Detail |
 |---|---|
-| Kernel | Validated: upstream **5.15, 6.8 and 7.0**, and RHEL 8 (Rocky Linux 8.10, 4.18) and RHEL 9 (Rocky 9.8, 5.14), which backport the ring buffer and `bpf_probe_read_{kernel,user}` ([current state](CURRENT-STATE.md), "The lab gate"). Upstream 5.8-5.14 has both features and is expected to load unscoped capture but is not validated. Kernels without them (upstream before 5.8) fail to load or are refused. Restricted modes need more: upstream 5.11+, and 5.12+ for `pid_filter` (USER-GUIDE §2); below that the agent refuses the mode at start. |
+| Kernel | Validated: upstream **5.15, 6.8 and 7.0**, and RHEL 8 (Rocky Linux 8.10, 4.18) and RHEL 9 (Rocky 9.8, 5.14), which backport the ring buffer, `bpf_probe_read_{kernel,user}` and the BPF atomic fetch instructions ([current state](CURRENT-STATE.md), "The lab gate"). Upstream floor: **5.12**, for any capture and every mode. The capture programs use BPF atomic fetch instructions (upstream 5.12 from history; RHEL 8 and 9 backport them), so on an upstream kernel older than 5.12 the agent refuses to start (measured on 5.10 and 5.4; 5.11 not measured). Upstream 5.12 and 5.13 are expected to load, not measured; 5.14 loads and captures in the multi-kernel smoke; none of them is validated (USER-GUIDE §2). |
 | Architecture | x86_64. arm64 builds are not published yet. |
 | Privileges | Root/privileged (the chart's default), or the reduced profile in §6: `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`, `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN` (not validated). |
 | cgroup v2 and BTF | Capture attaches to the host's cgroup v2 root ([ADR-014](adr/ADR-014-cgroup-skb-capture-scope.md)). On a cgroup v1 host (RHEL 8) the agent mounts a private cgroup2 at `/run/panopticon/cgroup2`; `cgroup_filter` / `pod_filter` are then refused. Kernel BTF (`/sys/kernel/btf/vmlinux`) is required. |
@@ -72,11 +72,11 @@ curl -s "$NODE_IP:9435/metrics" | grep -E 'events_received_total|drops_'
 ```
 
 Pods become Ready as soon as the eBPF programs are attached — a quiet node is
-still Ready. If a pod crash-loops, loading the eBPF programs failed (usually a
-kernel without the BPF ring buffer, i.e. older than 5.8 and not RHEL 8/9,
-missing privileges, or a `refusing` line naming a program or setting, such
-as a restricted mode on an upstream kernel older than 5.11, or `pid_filter`
-older than 5.12). If it runs but captures nothing, check
+still Ready. If a pod crash-loops, loading the eBPF programs failed (usually
+an upstream kernel older than 5.12 that is not RHEL 8/9, which logs
+`refusing to start: capture needs cgroup_skb ...` or, older than 5.8, `has
+no BPF ring buffer`; missing privileges; or a `refusing` line naming a
+program or setting). If it runs but captures nothing, check
 `panopticon_scope_dropped_events_total{reason}` (USER-GUIDE §5.4).
 
 ### 3.3 Values
@@ -220,7 +220,7 @@ journalctl -u panopticon -f
   including TLS plaintext. Enable it only on nodes and for the time you need
   it; the files are owner-only (`0600`) but readable by anything with root
   or access to the host path.
-- **Reduced privileges (kernels with `CAP_BPF`: 5.8+, RHEL 8/9; not validated).** Instead of `privileged: true`, the capabilities the Requirements table lists:
+- **Reduced privileges (every kernel the agent runs on has `CAP_BPF`: upstream 5.12+, RHEL 8/9; not validated).** Instead of `privileged: true`, the capabilities the Requirements table lists:
 
   ```yaml
   securityContext:

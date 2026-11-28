@@ -32,10 +32,11 @@ mutable per-release status table.
   counted in a map no metric exposes. TLS plaintext over IPv6 and v4-mapped
   sockets are untested.
 - Multi-kernel CI is a load-and-capture smoke layer on upstream (mainline)
-  kernels, not exhaustive protocol correctness across every kernel: 5.4 must
-  be refused, 5.10 to 6.8 must load and capture one request; its 5.14 leg is
-  upstream, not RHEL 9. Upstream 5.10 is refused at load today
-  (`docs/CURRENT-STATE.md`, "Linux kernel support"), so that leg fails.
+  kernels, not exhaustive protocol correctness across every kernel: 5.4 and
+  5.10 (below the upstream floor of 5.12, no BPF atomic fetch instructions)
+  must be refused, 5.14 to 6.8 must load and capture one request; its 5.14
+  leg is upstream, not RHEL 9 (`docs/CURRENT-STATE.md`, "Linux kernel
+  support").
   Use `docs/CURRENT-STATE.md` for the current validated kernel and platform
   coverage.
 

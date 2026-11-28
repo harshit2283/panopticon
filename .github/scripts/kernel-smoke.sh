@@ -8,7 +8,7 @@
 #           unique id over loopback (capture_loopback = true) must be in its
 #           JSON export with its method, path and status
 #   refuse  the agent must exit non-zero before it is ready, with a log line
-#           matching REFUSE_RE (an unsupported kernel, e.g. 5.4), and must
+#           matching REFUSE_RE (an unsupported kernel, e.g. 5.4 or 5.10), and must
 #           never report ready or export a record
 #
 # REFUSE_RE (env): the refusals the agent prints on a kernel it cannot run

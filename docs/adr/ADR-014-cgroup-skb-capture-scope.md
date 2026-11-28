@@ -327,8 +327,8 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
   7.0, 6.8, 5.15 and 5.14 (RHEL 9): two plain copies emit each call twice,
   two or three `_dedup` copies once, for identical calls back to back
   (OpenSSL) and for 20 identical exchanges on one Go connection. Attach
-  cookies are probed: upstream kernels before 5.15 (5.10 on Debian 11 or
-  Amazon Linux 2, for example) have no BPF perf links, and RHEL 8 (4.18)
+  cookies are probed: upstream kernels before 5.15 (5.12-5.14, from the
+  upstream floor of 5.12) have no BPF perf links, and RHEL 8 (4.18)
   no `bpf_get_attach_cookie` (RHEL 9's 5.14 has both); there the plain
   programs are attached and every copy emits, so copies are avoided in
   user space instead, where that can be proven. After each attach the

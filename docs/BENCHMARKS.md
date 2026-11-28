@@ -1934,8 +1934,9 @@ The fuzzing harness is in `fuzz/` (libFuzzer via `cargo fuzz`, nightly). It has 
 ## 8. Reproducing
 
 Requirements: root on Linux (validated: upstream 5.15, 6.8 and 7.0, RHEL 8
-and 9; upstream 5.8-5.14 expected to work unscoped, not validated; the
-scoped runs need 5.12+), a release build
+and 9; upstream 5.12-5.14 expected to work (5.14 loads in the multi-kernel
+smoke), not validated; the agent
+refuses to start on upstream kernels older than 5.12), a release build
 (`cargo build -p panopticon-agent --release`), Docker for the database and
 messaging runs, iproute2, Python with `pip install redis 'psycopg[binary]'
 pymysql mysql-connector-python cryptography grpcio confluent-kafka kafka-python

@@ -186,7 +186,8 @@ pub fn load_check(ebpf: &mut Ebpf, setup: &ScopeSetup) -> Result<LoadReport> {
     for p in [SKB_INGRESS, SKB_EGRESS] {
         load_program(ebpf, p, None).with_context(|| {
             "refusing to start: capture needs cgroup_skb with \
-             sk_storage (BPF_F_CLONE), bpf_tcp_sock and BPF_ADD|BPF_FETCH"
+             sk_storage (BPF_F_CLONE), bpf_tcp_sock and BPF_ADD|BPF_FETCH \
+             (upstream 5.12+, or a distro kernel with them backported, such as RHEL 8 and 9)"
         })?;
     }
     let mut writers = true;
@@ -207,8 +208,8 @@ pub fn load_check(ebpf: &mut Ebpf, setup: &ScopeSetup) -> Result<LoadReport> {
             return Err(e.context(format!(
                 "refusing {settings}: every mode except unscoped full needs the kTLS \
                  key-install marker, an fentry program that calls bpf_sk_storage_get \
-                 (upstream 5.11+, or a distro kernel with it backported, such as RHEL 8 \
-                 and 9); unscoped full runs on 5.8+"
+                 (every upstream kernel the capture loads on, 5.12+, has it, as do RHEL 8 \
+                 and 9); unscoped full runs without it"
             )));
         }
         Err(e) => {

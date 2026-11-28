@@ -255,35 +255,35 @@ production-hardened compliance platform.
 
 - Linux kernel support:
   - Validated: upstream 5.15, 6.8 and 7.0, and RHEL 8.10 (4.18) and 9.8
-    (5.14) with their backports. Unscoped capture is meant to load on
-    upstream 5.8+, but 5.8-5.14 is not validated and upstream 5.10 is
-    measured to refuse (below). The restricted modes need more:
-    every one needs the kTLS key-install marker (an fentry program calling
-    `bpf_sk_storage_get`, upstream 5.11+), and `pid_filter` also the
-    accept hook (fexit `inet_csk_accept`, which also calls
-    `bpf_get_socket_cookie`, upstream 5.12+). The agent refuses the mode
-    at start when they do not load. Those versions come from upstream
-    history, not measured: the lab gate's lowest upstream kernel is 5.15.
-    The messaging, protocol and TLS oracles
-    (`run_messaging.sh`, `run_protocols.sh`, `run_tls.sh`) pass on 5.15,
+    (5.14) with their backports. On upstream kernels the floor is 5.12 for
+    any capture, every mode alike: the capture programs use BPF atomic
+    fetch instructions (`BPF_ADD|BPF_FETCH`, upstream 5.12 from upstream
+    history), and below that the agent refuses to start. The restricted modes need nothing
+    newer: every one needs the kTLS key-install marker (an fentry program
+    calling `bpf_sk_storage_get`), and `pid_filter` also the accept hook
+    (fexit `inet_csk_accept`, which also calls `bpf_get_socket_cookie`,
+    upstream 5.12 from history, the same as the floor). The agent refuses
+    the mode at start when they do not load. The messaging, protocol and
+    TLS oracles (`run_messaging.sh`, `run_protocols.sh`, `run_tls.sh`) pass on 5.15,
     6.8 and 7.0, and on RHEL 8.10 (2026-11-26, at the default config); the
     program matrix (`scope_attach`) loads on those and RHEL 9.8 (also
     loaded on 6.18). These were manual lab runs (see "The lab gate").
-  - Upstream 5.8-5.14 (Debian 11 and AL2's 5.10, for example) is expected
-    to load (ring buffer, 5.5+ helpers) but is not validated: no lab gate
-    kernel is in that range, those kernels lack attach cookies (so the
-    `_dedup` TLS probes fall back), and verifier headroom there is
-    unmeasured. `multi-kernel.yml` runs a load-and-capture smoke on
-    upstream 5.10 and 5.14. On the build VM (2026-11-28, under virtme-ng
-    without KVM, as the workflow runs it) 5.14.21 loaded and captured, and
-    5.10.275 refused to start: `scope_skb_ingress` does not load (verifier:
-    "BPF_STX uses reserved fields", i.e. its `BPF_ADD|BPF_FETCH` atomics,
-    upstream 5.12+ from upstream history). So unscoped capture does not
-    load on upstream 5.10 today, and the 5.8+ floor above is unproven below
-    5.12. Not yet run in CI; until both legs pass this range is partial,
-    not supported.
+  - Upstream 5.12-5.14 is partial, not validated: no lab gate kernel is in
+    that range, those kernels lack attach cookies (so the `_dedup` TLS
+    probes fall back), and verifier headroom there is unmeasured. 5.12 and
+    5.13 are expected to load (upstream history), not measured.
+    `multi-kernel.yml` runs a load-and-capture smoke on upstream 5.4,
+    5.10, 5.14, 5.15, 6.1 and 6.8. On the build VM (2026-11-28, under
+    virtme-ng without KVM, as the workflow runs it) 5.14.21, 5.15.226,
+    6.1.193 and 6.8.12 loaded and captured (5/5 requests); 5.10.275 refused
+    to start (`refusing to start: capture needs cgroup_skb with sk_storage
+    (BPF_F_CLONE), bpf_tcp_sock and BPF_ADD|BPF_FETCH`: `scope_skb_ingress`
+    does not load, verifier "BPF_STX uses reserved fields", i.e. its
+    atomic fetch instructions); 5.4.293 refused (no BPF ring buffer).
+    Upstream 5.11 is not measured. Not yet run in CI.
   - RHEL 8 and 9 are supported: their 4.18 and 5.14 kernels carry the BPF
-    ring buffer and 5.5+ probe-read helpers. Measured on Rocky Linux 8.10
+    ring buffer, the 5.5+ probe-read helpers and the atomic fetch
+    instructions (backports; the lab gate loads the capture on both). Measured on Rocky Linux 8.10
     (4.18.0-553) and 9.8 (5.14.0-687), SELinux enforcing with no AVC denials
     (agent run as root from an unconfined shell): HTTP, HTTPS, Redis,
     PostgreSQL, MySQL, gRPC, Kafka and DNS at 99.4-100% recall
@@ -403,11 +403,14 @@ production-hardened compliance platform.
     every field by 8 bytes). The agent checks each tracepoint's tracefs
     `format` against the offsets its programs read and uses fentry instead
     when they differ.
-  - Upstream 4.15-5.7 is unsupported: the PerfEventArray fallback exists
-    in code, but the object always creates a RingBuf map and uses 5.5+
-    helpers, so it fails to load or is refused. `multi-kernel.yml` checks
-    that upstream 5.4 is refused (passed on the build VM 2026-11-28: no BPF
-    ring buffer; not yet run in CI).
+  - Upstream kernels before 5.12 are unsupported: the agent refuses to
+    start (see "Linux kernel support" above). 5.8-5.11 lack the BPF atomic
+    fetch instructions (5.10.275 refused on the build VM, 2026-11-28; 5.11
+    not measured). Before 5.8 the PerfEventArray fallback exists in code,
+    but the object always creates a RingBuf map and uses 5.5+ helpers, so
+    it fails to load or is refused. `multi-kernel.yml` checks that upstream
+    5.4 and 5.10 are refused (both refused on the build VM 2026-11-28, 5.4
+    for its missing BPF ring buffer; not yet run in CI).
   - ARM64 support exists but validation remains limited; no arm64 image yet.
 - TLS plaintext capture:
   - OpenSSL via a shared `libssl` (including the `_ex` API) is validated
@@ -437,8 +440,8 @@ production-hardened compliance platform.
     (9.0% client and 41.3% server before, on 7.0), and gated since by
     `tests/oracle/run_overlay.sh` on 7.0, 6.8, 5.15 and 5.14 (no duplicate,
     no unmatched record, HTTP/2 one record per exchange). Kernels without attach
-    cookies (upstream before 5.15, such as 5.10 on Debian 11 or Amazon
-    Linux 2, and RHEL 8's 4.18; RHEL 9's 5.14 has them) would export those
+    cookies (upstream 5.12-5.14 and RHEL 8's 4.18; RHEL 9's 5.14 has
+    them) would export those
     records once per copy, so there each attach also records the inode
     its probes landed on, as the kernel shows the agent's own mapping of
     the attach descriptor, taken after the attach and only if the file is
@@ -454,7 +457,7 @@ production-hardened compliance platform.
     exported once per copy, where such a kernel's maps show an overlay's
     own inode instead of the one behind it (as the Ubuntu kernels do; none
     without attach cookies was measured) or the file changed during the
-    attach. Upstream kernels before 5.15 name the inode behind an overlay
+    attach. Upstream 5.12-5.14 name the inode behind an overlay
     file in their maps, as RHEL does, but were not measured. Parsers on
     TLS keys export nothing more from repeated records than from the
     records alone (`protocol/dup_tests.rs`).
@@ -857,17 +860,18 @@ production-hardened compliance platform.
     scale.
 - CI coverage:
   - Multi-kernel coverage is a load-and-capture smoke layer on upstream
-    kernels (5.4 must be refused; 5.10, 5.14, 5.15, 6.1 and 6.8 must load
-    and capture one known HTTP/1.1 request), not complete feature
+    kernels (5.4 and 5.10, below the 5.12 floor, must be refused; 5.14,
+    5.15, 6.1 and 6.8 must load and capture one known HTTP/1.1 request),
+    not complete feature
     validation. Its 5.14 leg is upstream mainline, not RHEL 9. Each leg
     boots the Ubuntu mainline image together with its modules package:
     virtme-ng mounts the host rootfs over 9p, and 9p, 9pnet_virtio and
     overlayfs are modules in those configs. Until 2026-11-28 the job
     fetched the image alone, so every leg panicked at boot ("VFS: Unable
     to mount root fs") and the smoke never ran. On the build VM
-    (2026-11-28) 5.4 is refused and 5.14, 5.15, 6.1 and 6.8 load and
-    capture; 5.10 fails, refused at load (see "Linux kernel support"
-    above). Not yet run in CI.
+    (2026-11-28) 5.4 and 5.10 refused to start and 5.14, 5.15, 6.1 and
+    6.8 loaded and captured (see "Linux kernel support" above). Not yet
+    run in CI.
   - The scope, sampling, overlay and kernel-matrix suites run in the lab
     gate only (see "The lab gate"), not in any workflow.
 

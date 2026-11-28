@@ -153,9 +153,9 @@ pub fn load_and_attach(
             e
         } else {
             e.context(format!(
-                "kernel {}.{}.{} has no BPF ring buffer: the agent needs it and the 5.5+ \
-                 probe-read helpers (upstream 5.8+, or a distro kernel with them \
-                 backported, such as RHEL 8's 4.18)",
+                "kernel {}.{}.{} has no BPF ring buffer: the agent needs it, the 5.5+ \
+                 probe-read helpers and BPF atomic fetch instructions (upstream 5.12+, \
+                 or a distro kernel with them backported, such as RHEL 8's 4.18)",
                 caps.version.0, caps.version.1, caps.version.2
             ))
         }
