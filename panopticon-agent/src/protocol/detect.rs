@@ -90,6 +90,11 @@ pub fn detect_tls_protocol(
 
 /// Whether the payload that triggered detection was sent by the *client*
 /// (`Some(true)`), by the *server* (`Some(false)`), or cannot tell (`None`).
+/// Only content one side alone sends names it: a message type both sides
+/// use (PostgreSQL `E` `D` `C` `S`: Execute / ErrorResponse, Describe /
+/// DataRow, Close / CommandComplete, Sync / ParameterStatus) is `None`,
+/// so the socket's role or the port decides (audit L1). A Redis array
+/// still names the client (see below).
 ///
 /// Capture direction says nothing about role: at the server's socket,
 /// requests arrive on ingress and responses leave on egress — the opposite of
@@ -108,16 +113,16 @@ pub fn sent_by_client(protocol: Protocol, payload: &[u8]) -> Option<bool> {
             let code = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
             if code == 80877103 || code == 196608 {
                 Some(true) // SSLRequest / StartupMessage
-            } else if matches!(
-                payload[0],
-                b'R' | b'K' | b'Z' | b'T' | b'D' | b'C' | b'E' | b'N' | b'S'
-            ) {
-                Some(false) // backend message
+            } else if matches!(payload[0], b'R' | b'K' | b'Z' | b'T' | b'N') {
+                Some(false) // backend only
             } else {
                 None
             }
         }
-        // Clients send commands as RESP arrays; servers reply with scalars.
+        // Clients send commands as RESP arrays; servers reply with
+        // scalars. A RESP2 array reply looks like a command too, but over
+        // TLS (no socket role) the array is what tells a server process
+        // its writes are replies, so it still names the client.
         Protocol::Redis if payload.first() == Some(&b'*') => Some(true),
         Protocol::Redis if matches!(payload.first(), Some(b'+' | b'-' | b':' | b'$')) => {
             Some(false)
@@ -471,6 +476,36 @@ mod tests {
         assert_eq!(
             detect_tls_protocol(p, 40000, 6379, Direction::Egress),
             Some(Protocol::Redis)
+        );
+    }
+
+    /// Audit L1: content names a side only where one side alone sends it.
+    /// PostgreSQL `E` `D` `C` `S` are frontend Execute, Describe, Close,
+    /// Sync as well as backend messages: they leave the side to the
+    /// socket's role.
+    #[test]
+    fn sides_are_named_only_by_one_sided_content() {
+        let pg = |t: u8| {
+            let mut m = vec![t];
+            m.extend_from_slice(&9u32.to_be_bytes());
+            m.extend_from_slice(b"\0\0\0\0\0");
+            m
+        };
+        for t in [b'E', b'D', b'C', b'S'] {
+            assert_eq!(
+                sent_by_client(Protocol::Postgres, &pg(t)),
+                None,
+                "{}",
+                t as char
+            );
+        }
+        for t in [b'R', b'K', b'Z', b'T', b'N'] {
+            assert_eq!(sent_by_client(Protocol::Postgres, &pg(t)), Some(false));
+        }
+        assert_eq!(sent_by_client(Protocol::Redis, b"+PONG\r\n"), Some(false));
+        assert_eq!(
+            sent_by_client(Protocol::Http1, b"GET / HTTP/1.1\r\n"),
+            Some(true)
         );
     }
 }

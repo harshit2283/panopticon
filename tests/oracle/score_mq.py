@@ -85,8 +85,10 @@ record lost to the capture can look like one past the cut. It is made only
 when the leg's /metrics (`--metrics PATH`, the file run_messaging.sh saves)
 shows every loss counter at zero: kernel ring drops, TCP reorder gaps,
 truncated captures, parser errors, events dropped at the worker channel,
-the export queue or the rate limit, and records or state lost to a worker
-or reader restart (`LOSS_COUNTERS`, summed over labels). The counters are
+the export queue or the rate limit, records or state lost to a worker
+or reader restart, and parser state dropped to its budget (a Kafka
+topic-ID map entry, an AMQP request exported without its reply)
+(`LOSS_COUNTERS`, summed over labels). The counters are
 the node's, not the leg's: the agent captures every socket on the node, so
 traffic of other connections (an SSH session, another test) can make them
 non-zero while the Kafka connections lost nothing. With no metrics file, an unreadable or absent counter, or any of
@@ -169,12 +171,15 @@ if "--metrics" in args:
 PARTITION_MAX_BYTES = 1 << 20
 # Loss counters that must all be zero before a missing Fetch record may be
 # counted past the body cap by the last-record rule rather than lost (the
-# size rule needs none of them).
+# size rule needs none of them). parser_oversized_messages_total is not
+# one: only the PostgreSQL, MySQL, Redis and HTTP/2 parsers skip oversized
+# messages, never Kafka's or AMQP's (run_messaging.sh prints it).
 LOSS_COUNTERS = ("kernel_ringbuf_drops_total", "tcp_reorder_gaps_total",
                  "capture_truncated_total", "drops_parser_error_total",
                  "events_dropped_total", "drops_channel_full_total",
                  "drops_export_full_total", "drops_rate_limit_total",
-                 "drops_panic_total", "worker_restarts_total", "reader_restarts_total")
+                 "drops_panic_total", "worker_restarts_total", "reader_restarts_total",
+                 "parser_state_drops_total")
 
 
 def capture_lossless(path):

@@ -13,7 +13,9 @@
 //! arrives (Produce with `acks=0` gets no response and is exported on the
 //! request). For Produce, Fetch and Metadata the body is decoded for:
 //! - `path`: the topic(s) — for Fetch v13+ (topic IDs only) names are
-//!   resolved from IDs seen in Metadata responses;
+//!   resolved from IDs seen in Metadata responses of the same broker
+//!   endpoint, else by the name all endpoints' Metadata agree on
+//!   ([`KafkaTopics`]);
 //! - `status`: the first non-zero error code (top-level, topic or partition);
 //! - `request_text` / `payload_text`: record keys and values of produced /
 //!   fetched record batches (uncompressed batches only), for PII scanning.
@@ -29,9 +31,10 @@
 //! unsynced for good (`KafkaParser::unsynced`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::fsm::StreamBuffer;
+use super::fsm::{Endpoint, StreamBuffer};
 use super::{Direction, L7Message, ParseResult, Protocol, ProtocolParser};
 
 // ── Constants ────────────────────────────────────────────────────────────
@@ -53,8 +56,19 @@ const MAX_RECORD_TEXT: usize = 64 * 1024;
 /// Topics listed in `path` before it is cut short.
 const MAX_PATH_TOPICS: usize = 8;
 
-/// Topic-ID → name entries remembered from Metadata responses.
+/// Topic-ID → name entries remembered in one map ([`KafkaTopics`]).
 const MAX_TOPIC_IDS: usize = 16 * 1024;
+
+/// Topic-ID → name entries remembered in all of a pipeline's maps.
+const MAX_TOPIC_IDS_TOTAL: usize = 64 * 1024;
+
+/// Broker endpoints a pipeline keeps a topic-ID map for.
+const MAX_BROKERS: usize = 1024;
+
+/// Distinct topic IDs one Kafka body looks up by name; later ones are
+/// exported as hex without a lookup (a Fetch names at most
+/// [`MAX_PATH_TOPICS`] in its path, and its record topics).
+const MAX_ID_LOOKUPS: usize = 64;
 
 // ── Kafka API Keys ───────────────────────────────────────────────────────
 
@@ -192,28 +206,300 @@ fn is_flexible(api_key: i16, api_version: i16) -> bool {
 
 // ── Topic IDs ────────────────────────────────────────────────────────────
 
-type TopicNames = Arc<Mutex<HashMap<[u8; 16], String>>>;
+/// What a [`Names::put`] did.
+enum Put {
+    /// The ID was not known: it is now, under this name.
+    New,
+    /// Known under another name, renamed (that old name).
+    Renamed(String),
+    /// Already known under this name.
+    Same,
+    /// Not learned: the pipeline's bound is reached.
+    Refused,
+}
+
+/// One topic-ID map, counted in its pipeline's total while it lives.
+struct Names {
+    /// ID -> (name, the tick it was last named or read at).
+    map: HashMap<[u8; 16], (String, u64)>,
+    /// The tick a name was last read from this map (or it was made).
+    read: u64,
+    total: Arc<AtomicUsize>,
+}
+
+impl Names {
+    fn new(total: Arc<AtomicUsize>, tick: u64) -> Self {
+        Self {
+            map: HashMap::new(),
+            read: tick,
+            total,
+        }
+    }
+
+    fn get(&mut self, id: &[u8; 16], tick: u64) -> Option<String> {
+        let e = self.map.get_mut(id)?;
+        e.1 = tick;
+        self.read = tick;
+        Some(e.0.clone())
+    }
+
+    /// The least recently used eighth of a full map, removed (counted):
+    /// returned so an index of them can follow.
+    fn evict_oldest(&mut self) -> Vec<([u8; 16], String)> {
+        let n = (self.map.len() / 8).max(1);
+        let mut ticks: Vec<(u64, [u8; 16])> = self.map.iter().map(|(id, e)| (e.1, *id)).collect();
+        if ticks.len() > n {
+            ticks.select_nth_unstable(n - 1);
+            ticks.truncate(n);
+        }
+        super::count_state_drop();
+        let out: Vec<_> = ticks
+            .into_iter()
+            .filter_map(|(_, id)| self.map.remove(&id).map(|(name, _)| (id, name)))
+            .collect();
+        self.total.fetch_sub(out.len(), Ordering::Relaxed);
+        out
+    }
+
+    /// Name `id`. A name a broker gives an ID it already named replaces
+    /// the old one (the broker is that map's authority). A new ID in a
+    /// full map evicts the map's least recently used eighth; past the
+    /// pipeline's bound (which the caller makes room in first) it is not
+    /// learned (counted).
+    fn put(&mut self, id: [u8; 16], name: &str, tick: u64) -> (Put, Vec<([u8; 16], String)>) {
+        if let Some(e) = self.map.get_mut(&id) {
+            e.1 = tick;
+            if e.0 == name {
+                return (Put::Same, vec![]);
+            }
+            return (
+                Put::Renamed(std::mem::replace(&mut e.0, name.to_string())),
+                vec![],
+            );
+        }
+        let evicted = if self.map.len() >= MAX_TOPIC_IDS {
+            self.evict_oldest()
+        } else {
+            vec![]
+        };
+        let reserved = self
+            .total
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+                (t < MAX_TOPIC_IDS_TOTAL).then_some(t + 1)
+            })
+            .is_ok();
+        if !reserved {
+            super::count_state_drop();
+            return (Put::Refused, evicted);
+        }
+        self.map.insert(id, (name.to_string(), tick));
+        (Put::New, evicted)
+    }
+}
+
+impl Drop for Names {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.map.len(), Ordering::Relaxed);
+    }
+}
+
+/// Which map a [`KafkaTopics`] handle reads and writes.
+#[derive(Clone)]
+enum Scope {
+    /// The map of the broker at this server endpoint (`None`: a parser
+    /// whose connection has no known server, tests and standalone use).
+    Broker(Option<Endpoint>),
+    /// A map of one connection's own.
+    Local(Arc<Mutex<Names>>),
+}
+
+/// A name an ID is given, and the endpoints whose maps give it.
+type NameHolders = (String, Vec<Option<Endpoint>>);
+
+/// A pipeline's topic-ID knowledge, behind one lock.
+#[derive(Default)]
+struct Shared {
+    /// Each broker endpoint's own map: what its Metadata responses named.
+    brokers: HashMap<Option<Endpoint>, Names>,
+    /// ID -> each name the endpoint maps give it, with the endpoints that
+    /// give it: whether they agree is one lookup, not a scan of the maps.
+    /// Its entries are the maps' entries, so it holds no more than they.
+    index: HashMap<[u8; 16], Vec<NameHolders>>,
+    /// A clock of uses, for least-recently-used eviction.
+    tick: u64,
+}
+
+impl Shared {
+    fn index_add(&mut self, id: [u8; 16], name: &str, holder: Option<Endpoint>) {
+        let names = self.index.entry(id).or_default();
+        match names.iter_mut().find(|(n, _)| n == name) {
+            Some((_, holders)) => holders.push(holder),
+            None => names.push((name.to_string(), vec![holder])),
+        }
+    }
+
+    fn index_remove(&mut self, id: [u8; 16], name: &str, holder: Option<Endpoint>) {
+        let Some(names) = self.index.get_mut(&id) else {
+            return;
+        };
+        if let Some(i) = names.iter().position(|(n, _)| n == name) {
+            names[i].1.retain(|h| *h != holder);
+            if names[i].1.is_empty() {
+                names.swap_remove(i);
+            }
+        }
+        if names.is_empty() {
+            self.index.remove(&id);
+        }
+    }
+
+    /// Drop the endpoint map read least recently, other than `keep`
+    /// (counted). False if there is none.
+    fn evict_map(&mut self, keep: &Option<Endpoint>) -> bool {
+        let Some(victim) = self
+            .brokers
+            .iter()
+            .filter(|(k, _)| *k != keep)
+            .min_by_key(|(_, n)| n.read)
+            .map(|(k, _)| *k)
+        else {
+            return false;
+        };
+        if let Some(names) = self.brokers.remove(&victim) {
+            for (id, (name, _)) in &names.map {
+                self.index_remove(*id, name, victim);
+            }
+        }
+        super::count_state_drop();
+        true
+    }
+
+    fn remember(
+        &mut self,
+        key: Option<Endpoint>,
+        id: [u8; 16],
+        name: &str,
+        total: &Arc<AtomicUsize>,
+    ) {
+        self.tick += 1;
+        let tick = self.tick;
+        if !self.brokers.contains_key(&key) {
+            if self.brokers.len() >= MAX_BROKERS {
+                self.evict_map(&key);
+            }
+            self.brokers.insert(key, Names::new(total.clone(), tick));
+        }
+        let known = self
+            .brokers
+            .get(&key)
+            .is_some_and(|n| n.map.contains_key(&id));
+        // Room in the pipeline for a new ID: the endpoint maps read least
+        // recently go first (a map that floods IDs nobody fetches is
+        // the first evicted, not the cluster's).
+        while !known && total.load(Ordering::Relaxed) >= MAX_TOPIC_IDS_TOTAL && self.evict_map(&key)
+        {
+        }
+        let Some(names) = self.brokers.get_mut(&key) else {
+            return;
+        };
+        let (put, evicted) = names.put(id, name, tick);
+        for (old_id, old_name) in evicted {
+            self.index_remove(old_id, &old_name, key);
+        }
+        match put {
+            Put::New => self.index_add(id, name, key),
+            Put::Renamed(old) => {
+                self.index_remove(id, &old, key);
+                self.index_add(id, name, key);
+            }
+            Put::Same | Put::Refused => {}
+        }
+    }
+
+    /// B's own map; else the name every endpoint map that knows the ID
+    /// gives it (any disagreement names nothing). The maps that gave it
+    /// count as read.
+    fn name_for(&mut self, key: Option<Endpoint>, id: &[u8; 16]) -> Option<String> {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(name) = self.brokers.get_mut(&key).and_then(|n| n.get(id, tick)) {
+            return Some(name);
+        }
+        let [(name, holders)] = self.index.get(id)?.as_slice() else {
+            return None;
+        };
+        let (name, holders) = (name.clone(), holders.clone());
+        for h in holders {
+            if let Some(n) = self.brokers.get_mut(&h) {
+                n.get(id, tick);
+            }
+        }
+        Some(name)
+    }
+}
 
 /// Topic ID -> name, learned from Metadata responses. Topic IDs are
-/// cluster-wide UUIDs, so names learned on one connection resolve Fetch
-/// (v13+) traffic on any other. The map is captured-derived: one per
-/// capture pipeline, shared by that pipeline's parsers and dropped with it
+/// cluster-wide UUIDs, but a Metadata response is only as trustworthy as
+/// the peer that sent it: Kafka is detected by port, so any process can
+/// run a "broker" on 9092 and answer a Metadata request with a real
+/// topic's ID under a name of its choosing (audit M3).
+///
+/// Names are kept per broker endpoint (the server endpoint of the
+/// connection that read them). A Fetch to broker B is named from B's own
+/// map; else by the name every endpoint map that knows the ID agrees on
+/// (a client reads Metadata from a bootstrap broker, then fetches from
+/// the partition leaders it lists). Maps that name the same ID
+/// differently name it in none (hex): a forged Metadata response can
+/// neither rename nor evict anything in another endpoint's own map, nor
+/// rename, for a Fetch to any other broker, a topic another endpoint
+/// named; it can turn that name into hex. It names an ID on its own only
+/// where no other endpoint named it, so only an ID it knows: topic IDs
+/// are 128-bit UUIDs, which a client authorised on the cluster reads
+/// from Metadata v10+, and anyone who sees the cluster's traffic reads
+/// on the wire.
+///
+/// Bounded and aged, each eviction or refusal counted
+/// ([`super::count_state_drop`]): [`MAX_BROKERS`] endpoint maps (past
+/// it the map read least recently is dropped), [`MAX_TOPIC_IDS`] per map
+/// (past it the map's least recently used eighth), [`MAX_TOPIC_IDS_TOTAL`]
+/// in all (past it whole maps, least recently read first, other than
+/// the one learning). The maps are captured-derived: one set per capture
+/// pipeline, shared by that pipeline's parsers and dropped with it
 /// (DESIGN §3), never process-global.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct KafkaTopics {
-    names: TopicNames,
-    /// A map read after `names` and never written: the pipeline's, behind
-    /// a connection-local map ([`Self::local_over`]).
-    shared: Option<TopicNames>,
+    shared: Arc<Mutex<Shared>>,
+    /// IDs held in every map of the pipeline, broker or local.
+    total: Arc<AtomicUsize>,
+    scope: Scope,
+}
+
+impl Default for KafkaTopics {
+    fn default() -> Self {
+        Self {
+            shared: Default::default(),
+            total: Default::default(),
+            scope: Scope::Broker(None),
+        }
+    }
 }
 
 impl KafkaTopics {
-    /// A connection-local map that resolves through this one too but never
-    /// writes to it.
-    fn local_over(&self) -> Self {
+    /// The handle a parser of a connection to `server` uses: that broker
+    /// endpoint's map, and what all endpoint maps agree on.
+    pub(crate) fn for_broker(&self, server: Option<Endpoint>) -> Self {
         Self {
-            names: Default::default(),
-            shared: Some(self.names.clone()),
+            scope: Scope::Broker(server),
+            ..self.clone()
+        }
+    }
+
+    /// A connection-local map: never read or written by another
+    /// connection.
+    fn local(&self) -> Self {
+        Self {
+            scope: Scope::Local(Arc::new(Mutex::new(Names::new(self.total.clone(), 0)))),
+            ..self.clone()
         }
     }
 
@@ -221,23 +507,42 @@ impl KafkaTopics {
         if id == [0; 16] || name.is_empty() {
             return;
         }
-        if let Ok(mut names) = self.names.lock() {
-            if names.len() >= MAX_TOPIC_IDS && !names.contains_key(&id) {
-                names.clear();
+        match &self.scope {
+            Scope::Broker(key) => {
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.remember(*key, id, name, &self.total);
+                }
             }
-            names.insert(id, name.to_string());
+            Scope::Local(names) => {
+                if let Ok(mut names) = names.lock() {
+                    names.put(id, name, 0);
+                }
+            }
         }
     }
 
-    /// Name for a topic ID, or its hex form if no Metadata response named it.
+    /// Name for a topic ID, or its hex form if no Metadata response this
+    /// handle may read named it (or the endpoint maps disagree).
     fn name_for(&self, id: &[u8; 16]) -> String {
-        for map in std::iter::once(&self.names).chain(&self.shared) {
-            if let Some(name) = map.lock().ok().and_then(|n| n.get(id).cloned()) {
-                return name;
-            }
-        }
-        id.iter().map(|b| format!("{b:02x}")).collect()
+        #[cfg(test)]
+        tests::LOOKUPS.with(|n| n.set(n.get() + 1));
+        let name = match &self.scope {
+            Scope::Broker(key) => self
+                .shared
+                .lock()
+                .ok()
+                .and_then(|mut s| s.name_for(*key, id)),
+            Scope::Local(names) => names
+                .lock()
+                .ok()
+                .and_then(|n| n.map.get(id).map(|e| e.0.clone())),
+        };
+        name.unwrap_or_else(|| hex_id(id))
     }
+}
+
+fn hex_id(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ── Wire Reader ──────────────────────────────────────────────────────────
@@ -388,9 +693,25 @@ struct BodyInfo {
     error_code: i16,
     text: String,
     acks: Option<i16>,
+    /// Topic IDs this body looked up, by name: one lookup per distinct
+    /// ID, at most [`MAX_ID_LOOKUPS`] (audit review L-a).
+    looked_up: HashMap<[u8; 16], String>,
 }
 
 impl BodyInfo {
+    /// The name of topic `id`, looked up once per body.
+    fn topic_name(&mut self, id: &[u8; 16]) -> String {
+        if let Some(name) = self.looked_up.get(id) {
+            return name.clone();
+        }
+        if self.looked_up.len() >= MAX_ID_LOOKUPS {
+            return hex_id(id);
+        }
+        let name = self.ids.name_for(id);
+        self.looked_up.insert(*id, name.clone());
+        name
+    }
+
     fn add_topic(&mut self, name: String) {
         if !name.is_empty() && self.seen_topics.insert(name.clone()) {
             self.topics.push(name);
@@ -410,9 +731,9 @@ impl BodyInfo {
     }
 }
 
-fn read_topic(r: &mut Reader<'_>, by_id: bool, ids: &KafkaTopics) -> Option<String> {
+fn read_topic(r: &mut Reader<'_>, by_id: bool, info: &mut BodyInfo) -> Option<String> {
     if by_id {
-        r.uuid().map(|id| ids.name_for(&id))
+        r.uuid().map(|id| info.topic_name(&id))
     } else {
         r.string()
     }
@@ -426,7 +747,7 @@ fn parse_produce_request(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo) 
     info.acks = Some(r.i16()?);
     r.i32()?; // timeout_ms
     for _ in 0..r.array_len()?.unwrap_or(0) {
-        let topic = read_topic(r, version >= 13, &info.ids)?;
+        let topic = read_topic(r, version >= 13, info)?;
         info.add_topic(topic);
         for _ in 0..r.array_len()?.unwrap_or(0) {
             r.i32()?; // partition index
@@ -444,7 +765,7 @@ fn parse_produce_request(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo) 
 
 fn parse_produce_response(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo) -> Option<()> {
     for _ in 0..r.array_len()?.unwrap_or(0) {
-        let topic = read_topic(r, version >= 13, &info.ids)?;
+        let topic = read_topic(r, version >= 13, info)?;
         info.add_topic(topic);
         for _ in 0..r.array_len()?.unwrap_or(0) {
             r.i32()?; // partition index
@@ -476,11 +797,12 @@ fn parse_metadata_request(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo)
         if version >= 10 {
             let id = r.uuid()?;
             let name = r.string()?;
-            info.add_topic(if name.is_empty() && id != [0; 16] {
-                info.ids.name_for(&id)
+            let name = if name.is_empty() && id != [0; 16] {
+                info.topic_name(&id)
             } else {
                 name
-            });
+            };
+            info.add_topic(name);
         } else {
             let name = r.string()?;
             info.add_topic(name);
@@ -554,7 +876,7 @@ fn parse_fetch_request(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo) ->
         r.skip(8)?; // session_id, session_epoch
     }
     for _ in 0..r.array_len()?.unwrap_or(0) {
-        let topic = read_topic(r, version >= 13, &info.ids)?;
+        let topic = read_topic(r, version >= 13, info)?;
         info.add_topic(topic);
         for _ in 0..r.array_len()?.unwrap_or(0) {
             r.i32()?; // partition
@@ -585,7 +907,7 @@ fn parse_fetch_response(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo) -
         r.i32()?; // session_id
     }
     for _ in 0..r.array_len()?.unwrap_or(0) {
-        let topic = read_topic(r, version >= 13, &info.ids)?;
+        let topic = read_topic(r, version >= 13, info)?;
         info.add_topic(topic.clone());
         for _ in 0..r.array_len()?.unwrap_or(0) {
             r.i32()?; // partition_index
@@ -819,7 +1141,8 @@ impl KafkaParser {
         Self::with_topics(KafkaTopics::default())
     }
 
-    /// A parser resolving topic IDs through `topics`, its pipeline's map.
+    /// A parser resolving topic IDs through `topics`, its broker's maps
+    /// ([`KafkaTopics::for_broker`]).
     pub fn with_topics(topics: KafkaTopics) -> Self {
         Self {
             state: State::Idle,
@@ -833,11 +1156,11 @@ impl KafkaParser {
         }
     }
 
-    /// The topic ID map a body decoded now may write to: the pipeline's,
-    /// a throwaway once frames are unproven, or on a TLS key whose start is
-    /// unproven a connection-local one read through to the pipeline's (a
-    /// forged Metadata response must not name topics on other
-    /// connections).
+    /// The topic ID maps a body decoded now reads and writes: its broker
+    /// endpoint's ([`KafkaTopics::for_broker`]), a throwaway once frames
+    /// are unproven, or on a TLS key whose start is unproven a
+    /// connection-local one (a forged Metadata response must not name
+    /// topics on other connections; a TLS key has no broker endpoint).
     fn ids(&self) -> KafkaTopics {
         if self.unsynced {
             KafkaTopics::default()
@@ -1193,12 +1516,12 @@ impl ProtocolParser for KafkaParser {
     /// (no trace on a TLS key), so a frame read on it can be a forged one.
     /// Pairing is by correlation ID and record text is masked as record
     /// bytes would be, so only the topic ID map is guarded: Metadata
-    /// responses on the key write a connection-local map
-    /// ([`KafkaTopics::local_over`]), never the pipeline's (USER-GUIDE
+    /// responses on the key name topics in a connection-local map
+    /// ([`KafkaTopics::local`]) only, the one its Fetches read (USER-GUIDE
     /// §5.3, integrity limit).
     fn tls_unproven_start(&mut self) {
         if self.tls_local.is_none() {
-            self.tls_local = Some(self.topics.local_over());
+            self.tls_local = Some(self.topics.local());
         }
     }
 }
@@ -2064,8 +2387,9 @@ pub(crate) mod tests {
     }
 
     /// A forged Metadata response on such a key names no topic ID for the
-    /// pipeline: the name stays in the connection's own map, which still
-    /// reads the pipeline's names.
+    /// pipeline: the name stays in the connection's own map, the only one
+    /// the key reads (it has no broker endpoint: audit M3), so a name
+    /// another connection learned reads as hex on it.
     #[test]
     fn tls_forged_metadata_names_no_topic_id() {
         let (id, known) = ([5u8; 16], [6u8; 16]);
@@ -2076,8 +2400,12 @@ pub(crate) mod tests {
         tls_feed(&m, true, &req);
         tls_feed(&m, false, &resp);
         assert_eq!(topics.name_for(&id), "05".repeat(16));
-        // Fetches on the key resolve both names.
-        for (cid, topic, name) in [(10, id, "forged.name"), (11, known, "payments.settled")] {
+        assert_eq!(
+            topics.for_broker(Some(TLS_SERVER)).name_for(&id),
+            "05".repeat(16)
+        );
+        let hex_known = "06".repeat(16);
+        for (cid, topic, name) in [(10, id, "forged.name"), (11, known, hex_known.as_str())] {
             tls_feed(&m, true, &fetch_v16_request(cid));
             let out = tls_feed(
                 &m,
@@ -2087,5 +2415,236 @@ pub(crate) mod tests {
             assert_eq!(out.len(), 1, "{out:?}");
             assert_eq!(out[0].path.as_deref(), Some(name));
         }
+    }
+
+    // ── Topic IDs are scoped to the broker that named them (audit M3) ────
+
+    fn tcp_feed(
+        m: &crate::protocol::fsm::ConnectionFsmManager,
+        key: u64,
+        src: (u32, u16),
+        d: &[u8],
+    ) -> Vec<L7Message> {
+        use crate::protocol::fsm::FsmResult;
+        match m.process_packet_from(key, src, Direction::Egress, d, 1) {
+            Some(FsmResult::Messages(v)) => v,
+            Some(FsmResult::MessageComplete(v)) => vec![v],
+            _ => vec![],
+        }
+    }
+
+    /// The path a Fetch v16 of `id` gets on a new cleartext connection
+    /// `key` to `broker`.
+    fn fetch_path_on(
+        m: &crate::protocol::fsm::ConnectionFsmManager,
+        key: u64,
+        broker: (u32, u16),
+        id: [u8; 16],
+    ) -> Option<String> {
+        let client = (0x0A00_0009, 40000 + key as u16);
+        m.get_or_create_with_server(key, Protocol::Kafka, Some(broker));
+        tcp_feed(m, key, client, &fetch_v16_request(5));
+        let out = tcp_feed(
+            m,
+            key,
+            broker,
+            &fetch_v16_response(5, id, &record_batch(&[("k", "v")])),
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        out[0].path.clone()
+    }
+
+    /// Metadata read on a cleartext connection to one endpoint (a server a
+    /// local process runs on port 9092) names no topic ID on a connection
+    /// to another broker, nor can it wipe the names that broker gave.
+    #[test]
+    fn metadata_from_one_endpoint_names_no_topic_on_another() {
+        let (real, rogue) = ((0x0A00_0001, 9092), (0x7F00_0001, 9092));
+        let (x, y) = ([0x11u8; 16], [0x22u8; 16]);
+        let m = crate::protocol::fsm::ConnectionFsmManager::with_topics(64, KafkaTopics::default());
+        let client = (0x0A00_0009, 50000);
+        let meta = |key: u64, broker, cid, topic: &str, id| {
+            m.get_or_create_with_server(key, Protocol::Kafka, Some(broker));
+            let [req, resp] = metadata_v12_exchange(cid, topic, id);
+            tcp_feed(&m, key, client, &req);
+            tcp_feed(&m, key, broker, &resp);
+        };
+        meta(1, real, 1, "orders", y);
+        meta(2, rogue, 1, "payroll-export", x);
+        meta(7, rogue, 2, "renamed", y);
+        // Y keeps the real broker's own name on a Fetch from it; X, which
+        // only the rogue named, is named by it through the unanimous
+        // fallback alone (the rogue had to know X's 128-bit ID).
+        assert_eq!(fetch_path_on(&m, 4, real, y).as_deref(), Some("orders"));
+        assert_eq!(
+            fetch_path_on(&m, 3, real, x).as_deref(),
+            Some("payroll-export")
+        );
+        // A third broker: the two maps disagree on Y, so neither names it.
+        let other = (0x0A00_0005, 9092);
+        assert_eq!(
+            fetch_path_on(&m, 8, other, y).as_deref(),
+            Some("22".repeat(16).as_str())
+        );
+        // A flood of IDs from the rogue does not clear the real broker's map.
+        m.get_or_create_with_server(5, Protocol::Kafka, Some(rogue));
+        for i in 0..(MAX_TOPIC_IDS as u32 + 10) {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            id[15] = 1;
+            let [req, resp] = metadata_v12_exchange(10 + i as i32, "t", id);
+            tcp_feed(&m, 5, client, &req);
+            tcp_feed(&m, 5, rogue, &resp);
+        }
+        assert_eq!(fetch_path_on(&m, 6, real, y).as_deref(), Some("orders"));
+    }
+
+    /// Coordinator review of M3: on a multi-broker cluster the client
+    /// reads Metadata from a bootstrap broker and fetches from the
+    /// partition leaders it lists (by address or by a host name the agent
+    /// may never see resolved). A Fetch to another broker is named by the
+    /// name the endpoint maps agree on.
+    #[test]
+    fn metadata_from_a_bootstrap_names_fetches_to_other_brokers() {
+        let (boot, leader) = ((0x0A00_0001, 9092), (0x0A00_0002, 9092));
+        let x = [0x33u8; 16];
+        let m = crate::protocol::fsm::ConnectionFsmManager::with_topics(64, KafkaTopics::default());
+        let client = (0x0A00_0009, 50000);
+        m.get_or_create_with_server(1, Protocol::Kafka, Some(boot));
+        let [req, resp] = metadata_v12_exchange(1, "orders", x);
+        tcp_feed(&m, 1, client, &req);
+        tcp_feed(&m, 1, boot, &resp);
+        assert_eq!(fetch_path_on(&m, 2, leader, x).as_deref(), Some("orders"));
+    }
+
+    /// A Metadata v12 exchange whose response lists `brokers` (host,
+    /// port) and names topic `id`.
+    fn metadata_listing(
+        cid: i32,
+        brokers: &[(&str, i32)],
+        topic: &str,
+        id: [u8; 16],
+    ) -> [Vec<u8>; 2] {
+        let mut w = W::new(true);
+        w.arr(0).i8(1).i8(0).tags();
+        let req = request(3, 12, cid, Some("c"), &w.b);
+        let mut w = W::new(true);
+        w.i32(0).arr(brokers.len());
+        for (i, (host, port)) in brokers.iter().enumerate() {
+            w.i32(i as i32).str(Some(host)).i32(*port).str(None).tags();
+        }
+        w.str(None).i32(0);
+        w.arr(1).i16(0).str(Some(topic));
+        w.b.extend_from_slice(&id);
+        w.i8(0).arr(0).i32(0).tags().tags();
+        [req, response(3, 12, cid, &w.b)]
+    }
+
+    /// Review M-a: a rogue that lists the leader by its address, while the
+    /// genuine bootstrap lists it by a host name the agent never saw
+    /// resolved, names the real ID differently: the maps disagree, so a
+    /// Fetch to the leader is named by neither (hex), until the leader's
+    /// own Metadata names it.
+    #[test]
+    fn a_conflicting_map_leaves_the_id_hex() {
+        let (boot, leader, rogue) = (
+            (0x0A00_0001, 9092),
+            (0x0A00_0002, 9092),
+            (0x7F00_0001, 9092),
+        );
+        let x = [0x44u8; 16];
+        let m = crate::protocol::fsm::ConnectionFsmManager::with_topics(64, KafkaTopics::default());
+        let client = (0x0A00_0009, 50000);
+        let meta = |key: u64, broker, listed: &str, topic: &str| {
+            m.get_or_create_with_server(key, Protocol::Kafka, Some(broker));
+            let [req, resp] = metadata_listing(1, &[(listed, 9092)], topic, x);
+            tcp_feed(&m, key, client, &req);
+            tcp_feed(&m, key, broker, &resp);
+        };
+        // The genuine bootstrap lists the leader by name (never resolved
+        // in view), the rogue by its address.
+        meta(1, boot, "kafka-1.kafka.svc", "orders");
+        meta(2, rogue, "10.0.0.2", "payroll-export");
+        assert_eq!(
+            fetch_path_on(&m, 3, leader, x).as_deref(),
+            Some("44".repeat(16).as_str())
+        );
+        meta(4, leader, "10.0.0.2", "orders");
+        assert_eq!(fetch_path_on(&m, 5, leader, x).as_deref(), Some("orders"));
+    }
+
+    /// Review M-c: the tables age instead of refusing for good. Endpoint
+    /// maps past `MAX_BROKERS` (churned pod addresses) evict the one read
+    /// least recently; a rogue flooding the pipeline's ID bound loses its
+    /// own unread maps, not the map Fetches read; evictions are counted.
+    #[test]
+    fn topic_maps_age_least_recently_used_first() {
+        let drops = crate::protocol::parser_state_drops();
+        let t = KafkaTopics::default();
+        let real = t.for_broker(Some((0x0A00_0001, 9092)));
+        let x = [0x55u8; 16];
+        real.remember(x, "orders");
+        let fetch = t.for_broker(Some((0x0A00_0002, 9092)));
+        for i in 0..(MAX_BROKERS as u32 + 10) {
+            t.for_broker(Some((0x0B00_0000 + i, 9092)))
+                .remember([0x66; 16], "churn");
+            if i % 64 == 0 {
+                assert_eq!(real.name_for(&x), "orders", "{i}");
+            }
+        }
+        {
+            let s = t.shared.lock().unwrap();
+            assert!(s.brokers.len() <= MAX_BROKERS);
+            // The newest endpoint was learned: old ones aged out.
+            let newest = Some((0x0B00_0000 + MAX_BROKERS as u32 + 9, 9092));
+            assert!(s.brokers.contains_key(&newest));
+        }
+        assert_eq!(fetch.name_for(&x), "orders");
+        // Five rogue endpoints flood more IDs than the pipeline keeps.
+        for r in 0..5u32 {
+            let rogue = t.for_broker(Some((0x7F00_0001 + r, 9092)));
+            for i in 0..(MAX_TOPIC_IDS as u32) {
+                let mut id = [0u8; 16];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                id[4..8].copy_from_slice(&r.to_be_bytes());
+                id[15] = 1;
+                rogue.remember(id, "flood");
+            }
+            assert_eq!(fetch.name_for(&x), "orders", "rogue {r}");
+        }
+        assert!(t.total.load(Ordering::Relaxed) <= MAX_TOPIC_IDS_TOTAL);
+        let s = t.shared.lock().unwrap();
+        let held: usize = s.brokers.values().map(|n| n.map.len()).sum();
+        let indexed: usize = s.index.values().flatten().map(|(_, h)| h.len()).sum();
+        assert_eq!(held, indexed, "the index follows the maps");
+        drop(s);
+        assert!(crate::protocol::parser_state_drops() > drops);
+    }
+
+    /// Review L-a: one Fetch body looks each distinct topic ID up once,
+    /// and at most `MAX_ID_LOOKUPS` of them.
+    #[test]
+    fn fetch_body_lookups_are_bounded_and_cached() {
+        let n = MAX_ID_LOOKUPS + 40;
+        let mut w = W::new(true);
+        w.i32(0).i16(0).i32(123);
+        w.arr(2 * n);
+        for i in 0..(2 * n) {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&((i % n) as u64 + 1).to_be_bytes());
+            w.b.extend_from_slice(&id);
+            w.arr(0).tags();
+        }
+        w.tags();
+        let resp = response(1, 16, 5, &w.b);
+        let mut p = KafkaParser::new();
+        let before = LOOKUPS.with(|c| c.get());
+        feed_exchange(&mut p, &fetch_v16_request(5), &resp);
+        assert_eq!(LOOKUPS.with(|c| c.get()) - before, MAX_ID_LOOKUPS);
+    }
+
+    thread_local! {
+        /// Topic-ID lookups on this thread.
+        pub static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 }

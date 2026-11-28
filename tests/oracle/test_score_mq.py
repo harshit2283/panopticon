@@ -107,7 +107,8 @@ LOSS_COUNTERS = ("kernel_ringbuf_drops_total", "tcp_reorder_gaps_total",
                  "capture_truncated_total", "drops_parser_error_total",
                  "events_dropped_total", "drops_channel_full_total",
                  "drops_export_full_total", "drops_rate_limit_total",
-                 "drops_panic_total", "worker_restarts_total", "reader_restarts_total")
+                 "drops_panic_total", "worker_restarts_total", "reader_restarts_total",
+                 "parser_state_drops_total")
 MS = 1_000_000
 
 

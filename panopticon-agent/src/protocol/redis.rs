@@ -69,6 +69,23 @@ pub struct RedisParser {
     /// Nothing more is exported for this connection (monitor or
     /// replication stream, or a request that cannot be paired).
     silent: bool,
+    /// Where the value at the front of the client (0) / server (1)
+    /// buffer ends, found without building it (audit M4).
+    scan: [RespScanner; 2],
+    /// A value larger than the stream buffer being skipped on that side
+    /// (audit M6): its bytes are scanned for its end, not kept.
+    oversized: [Option<Oversized>; 2],
+    /// What this connection's queued commands hold of the parser-state
+    /// budget.
+    account: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// What is known of a value too large to buffer.
+enum Oversized {
+    /// A command: its name, when its first element was in the buffer.
+    Command(Option<String>),
+    /// A reply: its type byte.
+    Reply(u8),
 }
 
 /// A command awaiting its reply.
@@ -77,6 +94,13 @@ struct Pending {
     parts: Vec<String>,
     timestamp_ns: u64,
     expect: Expect,
+    /// The command was larger than the stream buffer and skipped: only
+    /// its name is known (`parts[0]`), so nothing but the name and the
+    /// reply's shape is exported. Also when the parser-state budget could
+    /// not hold its arguments.
+    oversized: bool,
+    /// Held of the parser-state budget while it waits (audit M5).
+    held: super::Held,
 }
 
 enum Expect {
@@ -121,20 +145,86 @@ impl RedisParser {
             subscribed: false,
             desync: false,
             silent: false,
+            scan: Default::default(),
+            oversized: [None, None],
+            account: Default::default(),
+        }
+    }
+
+    /// Queue a command awaiting its reply, held of the parser-state budget.
+    /// Past it the command keeps its name only (`oversized`: neither key
+    /// nor argument is exported), not charged: at most [`MAX_PENDING`]
+    /// short names per connection, the queue's own bound. A name longer
+    /// than a command name ends matching instead.
+    fn queue(
+        &mut self,
+        mut parts: Vec<String>,
+        timestamp_ns: u64,
+        expect: Expect,
+        oversized: bool,
+    ) {
+        let cost = |parts: &[String]| {
+            std::mem::size_of::<Pending>() + parts.iter().map(String::len).sum::<usize>()
+        };
+        let mut held = super::Held::new(&self.account);
+        let mut oversized = oversized;
+        if !held.grow(cost(&parts)) {
+            for p in &mut parts[1..] {
+                zeroize::Zeroize::zeroize(p);
+            }
+            parts.truncate(1);
+            oversized = true;
+            if parts[0].len() > 64 {
+                self.lose_correspondence();
+                return;
+            }
+        }
+        self.pending_queue.push_back(Pending {
+            parts,
+            timestamp_ns,
+            expect,
+            oversized,
+            held,
+        });
+    }
+
+    fn buf(&mut self, side: usize) -> &mut StreamBuffer {
+        if side == 0 {
+            &mut self.client_buf
+        } else {
+            &mut self.server_buf
+        }
+    }
+
+    /// The value at the front of `side`'s buffer, once its last byte is
+    /// there. Each byte is scanned once ([`RespScanner`]); the value is
+    /// then parsed once.
+    fn next_value(&mut self, side: usize) -> Result<Option<RespValue>, String> {
+        let buf = if side == 0 {
+            &mut self.client_buf
+        } else {
+            &mut self.server_buf
+        };
+        let scan = &mut self.scan[side];
+        let from = scan.pos;
+        let Some(len) = scan.advance(&buf.data()[from..])? else {
+            return Ok(None);
+        };
+        match parse_resp_value(&buf.data()[..len]) {
+            RespParse::Complete(value, n) if n == len => {
+                buf.consume(len);
+                Ok(Some(value))
+            }
+            RespParse::Error(e) => Err(e),
+            _ => Err("RESP value ends where its scan did not".into()),
         }
     }
 
     /// Try to parse complete RESP values from the client buffer.
     fn try_parse_request(&mut self, timestamp_ns: u64) -> ParseResult {
-        loop {
-            let data = self.client_buf.data();
-            if data.is_empty() {
-                break;
-            }
-
-            match parse_resp_value(data) {
-                RespParse::Complete(value, consumed) => {
-                    self.client_buf.consume(consumed);
+        while !self.silent {
+            match self.next_value(0) {
+                Ok(Some(value)) => {
                     if !matches!(value, RespValue::Array(Some(_))) {
                         // `$4\r\nPING\r\n`, `$-1`, `_`, `%1`...: the server
                         // reads such bytes as inline commands, one per
@@ -151,11 +241,11 @@ impl RedisParser {
                     }
                     self.state = State::Idle;
                 }
-                RespParse::Incomplete => {
+                Ok(None) => {
                     self.state = State::Parsing;
                     break;
                 }
-                RespParse::Error(e) => return ParseResult::Error(e),
+                Err(e) => return ParseResult::Error(e),
             }
         }
         ParseResult::NeedMoreData
@@ -254,11 +344,7 @@ impl RedisParser {
             self.lose_correspondence();
             return;
         }
-        self.pending_queue.push_back(Pending {
-            parts,
-            timestamp_ns,
-            expect,
-        });
+        self.queue(parts, timestamp_ns, expect, false);
     }
 
     /// Export nothing more for this connection.
@@ -267,6 +353,8 @@ impl RedisParser {
         self.lose_correspondence();
         self.client_buf.clear();
         self.server_buf.clear();
+        self.scan = Default::default();
+        self.oversized = [None, None];
     }
 
     fn lose_correspondence(&mut self) {
@@ -280,25 +368,19 @@ impl RedisParser {
     fn try_parse_response(&mut self, timestamp_ns: u64) -> ParseResult {
         let mut messages = Vec::new();
 
-        loop {
-            let data = self.server_buf.data();
-            if data.is_empty() {
-                break;
-            }
-
-            match parse_resp_value(data) {
-                RespParse::Complete(value, consumed) => {
-                    self.server_buf.consume(consumed);
+        while !self.silent {
+            match self.next_value(1) {
+                Ok(Some(value)) => {
                     self.state = State::Idle;
                     if let Some(msg) = self.answer(value, timestamp_ns) {
                         messages.push(msg);
                     }
                 }
-                RespParse::Incomplete => {
+                Ok(None) => {
                     self.state = State::Parsing;
                     break;
                 }
-                RespParse::Error(e) => return ParseResult::Error(e),
+                Err(e) => return ParseResult::Error(e),
             }
         }
 
@@ -379,12 +461,53 @@ impl RedisParser {
             parts,
             timestamp_ns: req_ts,
             expect,
+            oversized,
+            ..
         }) = pending
         else {
             // No command known to answer: no text, not even its shape.
             return Some(msg);
         };
         msg.method = Some(parts[0].to_uppercase());
+        msg.latency_ns = Some(timestamp_ns.saturating_sub(req_ts));
+        // What the command does to the connection's state (its kind was
+        // decided when it was queued, also for one kept by name only).
+        match &expect {
+            Expect::Subscription(_) if !ack && !matches!(value, RespValue::Error(_)) => {
+                // Not the acknowledgement it should be: lost track.
+                self.lose_correspondence();
+                if !oversized {
+                    self.fill_command(&mut msg, &parts);
+                }
+                return Some(msg);
+            }
+            Expect::Hello(Some(v)) if !matches!(value, RespValue::Error(_)) => {
+                self.resp3 = *v == 3;
+            }
+            Expect::Reset if !matches!(value, RespValue::Error(_)) => {
+                self.resp3 = false;
+                self.subscribed = false;
+            }
+            _ => {}
+        }
+        if oversized {
+            // Only its name was seen: neither its key nor any argument
+            // (nor so any credential context in them).
+            msg.payload_text = Some(reply_shape(&value));
+            return Some(msg);
+        }
+        let withheld = self.fill_command(&mut msg, &parts);
+        msg.payload_text = Some(if withheld {
+            super::FIELD_WITHHELD.to_string()
+        } else {
+            reply_shape(&value)
+        });
+        Some(msg)
+    }
+
+    /// The command's key and arguments into `msg`, withheld (true) when
+    /// they carry credential context.
+    fn fill_command(&self, msg: &mut L7Message, parts: &[String]) -> bool {
         if parts.len() > 1 {
             msg.path = Some(parts[1].clone());
         }
@@ -397,7 +520,7 @@ impl RedisParser {
         // F4): field by field, `SET otp:<id> <code>` would withhold the key
         // and export the code beside it. With credential context anywhere in
         // the key or arguments, neither is exported, nor the reply's shape.
-        let withheld = super::mask_credentials_enabled() && command_has_credential_context(&parts);
+        let withheld = super::mask_credentials_enabled() && command_has_credential_context(parts);
         if withheld {
             super::count_builtin();
             for field in [&mut msg.path, &mut msg.request_text].into_iter().flatten() {
@@ -405,28 +528,89 @@ impl RedisParser {
                 *field = super::FIELD_WITHHELD.to_string();
             }
         }
-        msg.latency_ns = Some(timestamp_ns.saturating_sub(req_ts));
-        match &expect {
-            Expect::Subscription(_) if !ack && !matches!(value, RespValue::Error(_)) => {
-                // Not the acknowledgement it should be: lost track.
-                self.lose_correspondence();
-                return Some(msg);
+        withheld
+    }
+
+    /// The value at the front of `side`'s full buffer does not fit: keep
+    /// what is needed of it (a command's name, a reply's type), drop its
+    /// buffered bytes and scan the rest for its end without keeping it.
+    /// Counted ([`super::count_oversized`]).
+    fn start_oversized(&mut self, side: usize) {
+        super::count_oversized();
+        let data = self.buf(side).data();
+        let kind = data[0];
+        let info = if side == 0 {
+            if kind != b'*' {
+                // Not an array: unpairable, as a complete one would be.
+                self.go_silent();
+                return;
             }
-            Expect::Hello(Some(v)) if !matches!(value, RespValue::Error(_)) => {
-                self.resp3 = *v == 3;
-            }
-            Expect::Reset if !matches!(value, RespValue::Error(_)) => {
-                self.resp3 = false;
-                self.subscribed = false;
-            }
-            _ => {}
-        }
-        msg.payload_text = Some(if withheld {
-            super::FIELD_WITHHELD.to_string()
+            let name = find_crlf(data).and_then(|eol| match parse_resp_value(&data[eol + 2..]) {
+                RespParse::Complete(v, _) => resp_element_to_string(&v),
+                _ => None,
+            });
+            Oversized::Command(name)
         } else {
-            reply_shape(&value)
-        });
-        Some(msg)
+            Oversized::Reply(kind)
+        };
+        self.buf(side).clear();
+        self.oversized[side] = Some(info);
+    }
+
+    /// The skipped value ended: a command is queued by its name only
+    /// ([`Pending::oversized`]); a reply answers its command with the
+    /// shape `(oversized)`.
+    fn finish_oversized(&mut self, side: usize, timestamp_ns: u64) -> Option<L7Message> {
+        match self.oversized[side].take()? {
+            Oversized::Command(name) => {
+                let cmd = name.as_deref().map(str::to_ascii_uppercase);
+                // A command that changes how replies line up needs its
+                // arguments, and one queued in a transaction counts
+                // toward its byte bound: neither can be followed.
+                let changes_pairing = cmd.as_deref().is_none_or(|c| {
+                    matches!(
+                        c,
+                        "MULTI" | "EXEC" | "DISCARD" | "RESET" | "HELLO" | "CLIENT"
+                    ) || SUBSCRIBE_COMMANDS.contains(&c)
+                });
+                if matches!(
+                    cmd.as_deref(),
+                    Some("MONITOR" | "SYNC" | "PSYNC" | "REPLCONF")
+                ) {
+                    self.go_silent();
+                } else if changes_pairing || self.transaction.is_some() {
+                    self.lose_correspondence();
+                } else if !self.desync {
+                    if self.pending_queue.len() >= MAX_PENDING {
+                        self.lose_correspondence();
+                    } else {
+                        let mut parts = vec![name.unwrap_or_default()];
+                        if super::mask_credentials_enabled() {
+                            mask_credentials(&mut parts);
+                        }
+                        self.queue(parts, timestamp_ns, Expect::Reply, true);
+                    }
+                }
+                None
+            }
+            Oversized::Reply(kind) => {
+                // A RESP2 array while subscribed may be a published
+                // message, which answers nothing: cannot tell.
+                if kind == b'*' && self.subscribed && !self.resp3 {
+                    self.lose_correspondence();
+                }
+                let value = match kind {
+                    b'>' => RespValue::Push(Vec::new()),
+                    b'-' | b'!' => RespValue::Error(String::new()),
+                    _ => RespValue::Scalar("oversized"),
+                };
+                let mut msg = self.answer(value, timestamp_ns)?;
+                if kind == b'-' || kind == b'!' {
+                    msg.payload_text = msg.payload_text.map(|_| "(oversized)".into());
+                }
+                Some(msg)
+            }
+        }
     }
 
     pub fn current_state(&self) -> &'static str {
@@ -454,23 +638,52 @@ impl ProtocolParser for RedisParser {
         self.joined_late();
     }
 
+    /// A value larger than the stream buffer is skipped by its framing,
+    /// not buffered (audit M6): see [`RedisParser::start_oversized`].
     fn feed(&mut self, data: &[u8], direction: Direction, timestamp_ns: u64) -> ParseResult {
-        if self.silent {
-            return ParseResult::NeedMoreData;
-        }
-        match direction {
-            Direction::Egress => {
-                if self.client_buf.extend(data).is_err() {
-                    return ParseResult::Error("Redis client buffer overflow".into());
+        let side = (direction == Direction::Ingress) as usize;
+        let mut data = data;
+        let mut out = Vec::new();
+        while !self.silent {
+            if self.oversized[side].is_some() {
+                match self.scan[side].advance(data) {
+                    Err(e) => return ParseResult::Error(e),
+                    Ok(None) => break,
+                    Ok(Some(_)) => {
+                        // The scanner consumed up to the value's end.
+                        let used = data.len() - self.scan[side].unused;
+                        data = &data[used..];
+                        if let Some(msg) = self.finish_oversized(side, timestamp_ns) {
+                            out.push(msg);
+                        }
+                    }
                 }
+            }
+            let take = self.buf(side).room().min(data.len());
+            let _ = self.buf(side).extend(&data[..take]);
+            data = &data[take..];
+            match if side == 0 {
                 self.try_parse_request(timestamp_ns)
-            }
-            Direction::Ingress => {
-                if self.server_buf.extend(data).is_err() {
-                    return ParseResult::Error("Redis server buffer overflow".into());
-                }
+            } else {
                 self.try_parse_response(timestamp_ns)
+            } {
+                ParseResult::Messages(m) => out.extend(m),
+                ParseResult::NeedMoreData => {}
+                err @ ParseResult::Error(_) => return err,
             }
+            if data.is_empty() {
+                break;
+            }
+            if self.buf(side).room() == 0 {
+                // Full, and no value in it ends: the front one is larger
+                // than the buffer.
+                self.start_oversized(side);
+            }
+        }
+        if out.is_empty() {
+            ParseResult::NeedMoreData
+        } else {
+            ParseResult::Messages(out)
         }
     }
 
@@ -757,6 +970,227 @@ fn parse_resp_value_at(data: &[u8], depth: usize) -> RespParse {
             }
         }
         _ => RespParse::Error("unknown RESP type byte".into()),
+    }
+}
+
+// ── Finding a value's end (audit M4) ────────────────────────────────────
+
+/// A signed or unsigned decimal read a byte at a time, as `str::parse`
+/// reads it (an optional `+`, or `-` for a signed one, then digits).
+#[derive(Debug, Default, Clone, Copy)]
+struct Number {
+    neg: bool,
+    value: u64,
+    digits: usize,
+    started: bool,
+    bad: bool,
+}
+
+impl Number {
+    fn push(&mut self, b: u8) {
+        if !self.started && (b == b'+' || b == b'-') {
+            self.neg = b == b'-';
+        } else if b.is_ascii_digit() {
+            self.digits += 1;
+            match self
+                .value
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((b - b'0') as u64))
+            {
+                Some(v) => self.value = v,
+                None => self.bad = true,
+            }
+        } else {
+            self.bad = true;
+        }
+        self.started = true;
+    }
+
+    /// As `parse::<i64>()`: `Some((negative, magnitude))`.
+    fn signed(&self) -> Option<(bool, u64)> {
+        let max = if self.neg { 1 << 63 } else { i64::MAX as u64 };
+        (!self.bad && self.digits > 0 && self.value <= max).then_some((self.neg, self.value))
+    }
+
+    /// As `parse::<usize>()`.
+    fn unsigned(&self) -> Option<u64> {
+        (!self.bad && self.digits > 0 && !self.neg).then_some(self.value)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum ScanState {
+    /// Expecting a type byte.
+    #[default]
+    Type,
+    /// In the line after this type byte, up to its `\r\n`.
+    Line(u8),
+    /// Bulk bytes and their trailing two bytes left to pass.
+    Skip(u64),
+}
+
+/// Values an open aggregate still holds; an attribute's entries
+/// (`attr`) are followed by the value they annotate, in their place.
+#[derive(Debug, Clone, Copy)]
+struct Frame {
+    left: u64,
+    attr: bool,
+}
+
+/// Finds where one RESP value ends, a byte at a time and keeping no byte
+/// of it: nesting as a stack of counts (at most [`MAX_RESP_DEPTH`]), a
+/// bulk string's bytes passed by its length, a line's end found once. A
+/// value fed in one-byte segments costs linear work, where re-parsing
+/// the buffer on every feed cost quadratic (audit M4). It agrees with
+/// [`parse_resp_value`] on where a value ends and on what it refuses.
+#[derive(Debug, Default)]
+struct RespScanner {
+    /// Bytes of the current value scanned so far.
+    pos: usize,
+    /// Of the bytes given to the last [`Self::advance`] that ended a
+    /// value, those after its end.
+    unused: usize,
+    stack: Vec<Frame>,
+    state: ScanState,
+    number: Number,
+    /// The line's last byte was `\r`.
+    cr: bool,
+}
+
+impl RespScanner {
+    /// Scan `data`, the bytes that follow those already scanned. The
+    /// value's length once it ends (the scanner then starts on the next).
+    fn advance(&mut self, data: &[u8]) -> Result<Option<usize>, String> {
+        let mut i = 0;
+        while i < data.len() {
+            match self.state {
+                ScanState::Skip(n) => {
+                    let take = (data.len() - i).min(usize::try_from(n).unwrap_or(usize::MAX));
+                    i += take;
+                    self.pos += take;
+                    let left = n - take as u64;
+                    if left > 0 {
+                        self.state = ScanState::Skip(left);
+                        continue;
+                    }
+                    self.state = ScanState::Type;
+                    if self.value_done() {
+                        return Ok(Some(self.end(data.len() - i)));
+                    }
+                }
+                ScanState::Type => {
+                    let t = data[i];
+                    i += 1;
+                    self.pos += 1;
+                    match t {
+                        b'+' | b'-' | b':' | b'_' | b'#' | b',' | b'(' | b'$' | b'=' | b'!' => {}
+                        b'*' | b'%' | b'~' | b'>' | b'|' => {
+                            if self.stack.len() >= MAX_RESP_DEPTH {
+                                return Err(format!("RESP nesting deeper than {MAX_RESP_DEPTH}"));
+                            }
+                        }
+                        _ => return Err("unknown RESP type byte".into()),
+                    }
+                    self.state = ScanState::Line(t);
+                    self.number = Number::default();
+                    self.cr = false;
+                }
+                ScanState::Line(t) => {
+                    let b = data[i];
+                    i += 1;
+                    self.pos += 1;
+                    if !(self.cr && b == b'\n') {
+                        if self.cr {
+                            self.number.push(b'\r'); // a lone `\r` is line content
+                        }
+                        self.cr = b == b'\r';
+                        if !self.cr {
+                            self.number.push(b);
+                        }
+                        continue;
+                    }
+                    self.state = ScanState::Type;
+                    if self.line_done(t)? && self.value_done() {
+                        return Ok(Some(self.end(data.len() - i)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn end(&mut self, unused: usize) -> usize {
+        self.unused = unused;
+        std::mem::take(&mut self.pos)
+    }
+
+    /// The line after type byte `t` ended. True if that ends the value
+    /// (a scalar, a null, an empty aggregate).
+    fn line_done(&mut self, t: u8) -> Result<bool, String> {
+        match t {
+            b'$' | b'=' | b'!' => match self.number.signed() {
+                Some((true, _)) => Ok(true),
+                Some((false, len)) => {
+                    self.state = ScanState::Skip(len + 2);
+                    Ok(false)
+                }
+                None => Err("invalid bulk string length".into()),
+            },
+            b'*' => match self.number.signed() {
+                Some((true, _)) | Some((false, 0)) => Ok(true),
+                Some((false, n)) => {
+                    self.stack.push(Frame {
+                        left: n,
+                        attr: false,
+                    });
+                    Ok(false)
+                }
+                None => Err("invalid array count".into()),
+            },
+            b'%' | b'~' | b'>' | b'|' => {
+                let n = self
+                    .number
+                    .unsigned()
+                    .ok_or_else(|| "invalid RESP3 count".to_string())?;
+                let left = n.saturating_mul(if matches!(t, b'%' | b'|') { 2 } else { 1 });
+                match (t, left) {
+                    // An attribute's value follows it.
+                    (b'|', 0) => self.stack.push(Frame {
+                        left: 1,
+                        attr: false,
+                    }),
+                    (b'|', _) => self.stack.push(Frame { left, attr: true }),
+                    (_, 0) => return Ok(true),
+                    _ => self.stack.push(Frame { left, attr: false }),
+                }
+                Ok(false)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    /// A value ended: count it in its aggregate. True if that ends the
+    /// top-level value.
+    fn value_done(&mut self) -> bool {
+        loop {
+            let Some(top) = self.stack.last_mut() else {
+                return true;
+            };
+            top.left -= 1;
+            if top.left > 0 {
+                return false;
+            }
+            let attr = top.attr;
+            self.stack.pop();
+            if attr {
+                // The annotated value comes next, in the attribute's place.
+                self.stack.push(Frame {
+                    left: 1,
+                    attr: false,
+                });
+                return false;
+            }
+        }
     }
 }
 
@@ -2495,5 +2929,302 @@ mod tests {
         assert!(parser.pending_queue.is_empty());
         assert!(parser.transaction.is_none() && !parser.desync);
         assert_eq!(parser.state, State::Idle);
+    }
+
+    /// Audit M4: a value fed one byte per segment is scanned once, not
+    /// re-parsed from its first byte on every feed (which made a 140 KB
+    /// command cost ~10^9 element parses). Time-boxed: linear work takes
+    /// milliseconds here, the quadratic re-parse minutes.
+    #[test]
+    fn one_byte_segments_cost_linear_work() {
+        let n = 20_000;
+        let mut cmd = format!("*{}\r\n$4\r\nMSET\r\n", n + 1).into_bytes();
+        for _ in 0..n {
+            cmd.extend_from_slice(b"$1\r\na\r\n");
+        }
+        let mut p = RedisParser::new();
+        let t = std::time::Instant::now();
+        for b in &cmd {
+            assert!(matches!(
+                p.feed(std::slice::from_ref(b), Direction::Egress, 1),
+                ParseResult::NeedMoreData
+            ));
+        }
+        assert_eq!(p.pending_queue.len(), 1, "the command was read whole");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?} for {} one-byte feeds",
+            t.elapsed(),
+            cmd.len()
+        );
+        // A long simple-string reply line, one byte at a time.
+        let mut reply = b"+".to_vec();
+        reply.extend(std::iter::repeat_n(b'x', 200_000));
+        reply.extend_from_slice(b"\r\n");
+        let t = std::time::Instant::now();
+        let mut out = vec![];
+        for b in &reply {
+            if let ParseResult::Messages(m) = p.feed(std::slice::from_ref(b), Direction::Ingress, 2)
+            {
+                out.extend(m);
+            }
+        }
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].method.as_deref(), Some("MSET"));
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    /// The scanner ends every value where `parse_resp_value` does, and
+    /// never earlier: on every prefix of a corpus of RESP2 and RESP3
+    /// values (nested, null, empty, attributes, verbatim, blob errors), and
+    /// it refuses what the parser refuses.
+    #[test]
+    fn scanner_agrees_with_the_parser() {
+        let corpus: &[&[u8]] = &[
+            b"+OK\r\n",
+            b"-ERR x\r\n",
+            b":-12\r\n",
+            b"$0\r\n\r\n",
+            b"$-1\r\n",
+            b"*-1\r\n",
+            b"*0\r\n",
+            b"$5\r\na\r\nbc\r\n",
+            b"+a\rb\r\n",
+            b"*2\r\n$3\r\nGET\r\n*1\r\n:+5\r\n",
+            b"%2\r\n$6\r\nserver\r\n$5\r\nredis\r\n$5\r\nproto\r\n:3\r\n",
+            b"_\r\n",
+            b">2\r\n$10\r\ninvalidate\r\n*1\r\n$1\r\nk\r\n",
+            b"#t\r\n",
+            b",3.14\r\n",
+            b"|1\r\n$3\r\nttl\r\n:5\r\n=9\r\ntxt:hello\r\n",
+            b"|0\r\n+x\r\n",
+            b"*2\r\n|1\r\n+a\r\n+b\r\n+v\r\n:1\r\n",
+            b"!10\r\nERR boom!!\r\n",
+            b"~0\r\n",
+            b"*1\r\n*1\r\n*1\r\n$+2\r\nab\r\n",
+        ];
+        for v in corpus {
+            let RespParse::Complete(_, n) = parse_resp_value(v) else {
+                panic!("{}", String::from_utf8_lossy(v));
+            };
+            assert_eq!(n, v.len(), "{}", String::from_utf8_lossy(v));
+            for k in 0..v.len() {
+                let mut s = RespScanner::default();
+                assert_eq!(s.advance(&v[..k]), Ok(None), "{k} of {:?}", v);
+                assert_eq!(s.advance(&v[k..]), Ok(Some(v.len())), "{k} of {:?}", v);
+                // Byte at a time.
+                let mut s = RespScanner::default();
+                let ends: Vec<_> = v.iter().map(|b| s.advance(&[*b]).unwrap()).collect();
+                assert_eq!(ends.last(), Some(&Some(v.len())));
+                assert!(ends[..v.len() - 1].iter().all(Option::is_none));
+            }
+            // Two values back to back: the first ends exactly.
+            let mut two = v.to_vec();
+            two.extend_from_slice(b"+x\r\n");
+            let mut s = RespScanner::default();
+            assert_eq!(s.advance(&two), Ok(Some(v.len())));
+            assert_eq!(s.unused, 4);
+        }
+        for bad in [
+            &b"?x\r\n"[..],
+            b"$x\r\n",
+            b"*1x\r\n",
+            b"%-1\r\n",
+            b"$99999999999999999999\r\n",
+        ] {
+            assert!(matches!(parse_resp_value(bad), RespParse::Error(_)));
+            assert!(RespScanner::default().advance(bad).is_err(), "{bad:?}");
+        }
+        let deep = "*1\r\n".repeat(MAX_RESP_DEPTH + 1);
+        assert!(matches!(
+            parse_resp_value(deep.as_bytes()),
+            RespParse::Error(_)
+        ));
+        assert!(RespScanner::default().advance(deep.as_bytes()).is_err());
+    }
+
+    /// Fed a byte at a time or whole, a stream of commands and replies is
+    /// read the same.
+    #[test]
+    fn one_byte_segments_read_the_same_as_whole() {
+        let mut cmds = Vec::new();
+        for c in [
+            &["HELLO", "3"][..],
+            &["SET", "k", "v"],
+            &["GET", "k"],
+            &["MGET", "a", "b"],
+            &["HGETALL", "h"],
+        ] {
+            cmds.extend(resp(c));
+        }
+        let replies: &[u8] = b"%1\r\n$5\r\nproto\r\n:3\r\n+OK\r\n$1\r\nv\r\n\
+            *2\r\n$1\r\n1\r\n_\r\n|1\r\n+a\r\n+b\r\n%1\r\n+f\r\n+v\r\n";
+        let run = |step: usize| {
+            let mut p = RedisParser::new();
+            let mut out = vec![];
+            for (d, dir) in [
+                (&cmds[..], Direction::Egress),
+                (replies, Direction::Ingress),
+            ] {
+                for c in d.chunks(step) {
+                    if let ParseResult::Messages(m) = p.feed(c, dir, 1) {
+                        out.extend(m);
+                    }
+                }
+            }
+            format!("{out:?}")
+        };
+        let whole = run(usize::MAX);
+        assert!(whole.contains("HGETALL"), "{whole}");
+        assert_eq!(run(1), whole);
+        assert_eq!(run(3), whole);
+    }
+
+    /// Audit M5: queued commands are held of the parser-state budget, at
+    /// most `PARSER_STATE_PER_CONNECTION` per connection. Past it a
+    /// command keeps its name only (no key or argument) and still pairs;
+    /// the drops are counted and everything is released with the parser.
+    #[test]
+    fn queued_commands_are_bounded_per_connection() {
+        let before = crate::protocol::state_held();
+        let drops = crate::protocol::parser_state_drops();
+        let mut p = RedisParser::new();
+        let v = "v".repeat(2048);
+        let n = 3000; // ~6 MB of arguments: more than one connection may hold
+        let mut cmds = Vec::new();
+        for i in 0..n {
+            cmds.extend(resp(&["SET", &format!("k{i}"), &v]));
+        }
+        feed_chunks(&mut p, &cmds, Direction::Egress);
+        assert_eq!(p.pending_queue.len(), n);
+        assert!(
+            p.account.load(std::sync::atomic::Ordering::Relaxed)
+                <= crate::protocol::PARSER_STATE_PER_CONNECTION
+        );
+        assert!(crate::protocol::parser_state_drops() > drops);
+        let out = feed_chunks(&mut p, &b"+OK\r\n".repeat(n), Direction::Ingress);
+        assert_eq!(out.len(), n);
+        assert_eq!(out[0].path.as_deref(), Some("k0"));
+        let last = &out[n - 1];
+        assert_eq!(
+            (last.method.as_deref(), last.path.as_deref()),
+            (Some("SET"), None)
+        );
+        assert!(last.request_text.is_none());
+        drop(p);
+        assert_eq!(crate::protocol::state_held(), before);
+    }
+
+    /// Review: a HELLO kept by its name only (the budget refused its
+    /// arguments) still switches the connection to RESP3 when answered.
+    #[test]
+    fn hello_kept_by_name_still_switches_protocol() {
+        let limit = crate::protocol::state_held() + 1;
+        crate::protocol::STATE_BUDGET_LIMIT.with(|l| l.set(limit));
+        let mut p = RedisParser::new();
+        feed_chunks(&mut p, &resp(&["HELLO", "3"]), Direction::Egress);
+        crate::protocol::STATE_BUDGET_LIMIT.with(|l| l.set(crate::protocol::PARSER_STATE_BUDGET));
+        assert!(p.pending_queue.front().is_some_and(|c| c.oversized));
+        let out = feed_chunks(&mut p, b"%1\r\n+proto\r\n:3\r\n", Direction::Ingress);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(p.resp3);
+    }
+
+    /// The brief: a connection joined late keeps no correspondence through
+    /// an oversized value skipped by its framing: its replies name no
+    /// command, and nothing of the commands or replies leaves.
+    #[test]
+    fn joined_late_then_oversized_exports_no_command_text() {
+        let mut p = RedisParser::new();
+        p.joined_late();
+        let big = "canary-arg ".repeat(30_000);
+        let mut cmds = resp(&["SET", "canary-key", &big]);
+        cmds.extend(resp(&["GET", "canary-two"]));
+        feed_chunks(&mut p, &cmds, Direction::Egress);
+        let mut replies = format!("$300000\r\n{}\r\n", "x".repeat(300_000)).into_bytes();
+        replies.extend_from_slice(b"+OK\r\n");
+        let out = feed_chunks(&mut p, &replies, Direction::Ingress);
+        assert!(p.desync);
+        let all = format!("{out:?}");
+        assert!(!all.contains("canary") && !all.contains("xxxx"), "{all}");
+        assert!(
+            out.iter()
+                .all(|m| m.method.is_none() && m.path.is_none() && m.request_text.is_none()),
+            "{all}"
+        );
+    }
+
+    fn feed_chunks(p: &mut RedisParser, data: &[u8], dir: Direction) -> Vec<L7Message> {
+        let mut out = vec![];
+        for c in data.chunks(16 * 1024) {
+            match p.feed(c, dir, 1) {
+                ParseResult::Messages(m) => out.extend(m),
+                ParseResult::NeedMoreData => {}
+                ParseResult::Error(e) => panic!("error: {e}"),
+            }
+        }
+        out
+    }
+
+    /// Audit M6: a reply larger than the 256 KiB stream buffer (a `GET`
+    /// of a large value) is skipped by its length and still answers its
+    /// command; replies after it pair as before.
+    #[test]
+    fn oversized_reply_is_skipped_and_pairing_holds() {
+        let mut p = RedisParser::new();
+        let mut cmds = resp(&["GET", "big"]);
+        cmds.extend(resp(&["GET", "small"]));
+        feed_chunks(&mut p, &cmds, Direction::Egress);
+        let mut replies = format!("$300000\r\n{}\r\n", "x".repeat(300_000)).into_bytes();
+        replies.extend_from_slice(b"$2\r\nok\r\n");
+        let out = feed_chunks(&mut p, &replies, Direction::Ingress);
+        let got: Vec<_> = out
+            .iter()
+            .map(|m| (m.path.as_deref(), m.payload_text.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Some("big"), Some("(oversized)")),
+                (Some("small"), Some("(bulk, 2 bytes)"))
+            ]
+        );
+        assert!(!p.desync);
+    }
+
+    /// Audit M6: a command larger than the buffer (`SET k <300 KB>`) is
+    /// skipped; its record keeps the command name only (no key or
+    /// argument: what made it large is not seen, so neither is any
+    /// credential context in it), and the next command pairs.
+    #[test]
+    fn oversized_command_keeps_its_name_only() {
+        let mut p = RedisParser::new();
+        let big = "v".repeat(300_000);
+        let mut cmds = resp(&["SET", "user:1", &big]);
+        cmds.extend(resp(&["GET", "small"]));
+        feed_chunks(&mut p, &cmds, Direction::Egress);
+        let out = feed_chunks(&mut p, b"+OK\r\n$2\r\nok\r\n", Direction::Ingress);
+        let got: Vec<_> = out
+            .iter()
+            .map(|m| {
+                (
+                    m.method.as_deref(),
+                    m.path.as_deref(),
+                    m.request_text.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Some("SET"), None, None),
+                (Some("GET"), Some("small"), None)
+            ]
+        );
+        assert!(!format!("{out:?}").contains("vvvv"));
     }
 }

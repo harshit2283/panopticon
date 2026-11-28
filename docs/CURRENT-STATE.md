@@ -329,7 +329,8 @@ production-hardened compliance platform.
     response that carried it is reported as "past body cap", apart from
     recall, when the leg's loss counters (ring drops, reorder gaps,
     truncated captures, parser errors, channel, export-queue,
-    rate-limit and panic drops, worker and reader restarts) are all zero; any other missing
+    rate-limit and panic drops, worker and reader restarts, parser state
+    drops) are all zero; any other missing
     record, and every one in a leg with any loss, is still lost
     (BENCHMARKS.md, Kafka, AMQP, DNS). Rescored that way the 96.8% run is 419/419 with 14 past
     body cap. Since 2026-11-28 "after the cut" must be proven: later in
@@ -398,7 +399,10 @@ production-hardened compliance platform.
   - OpenSSL via a shared `libssl` (including the `_ex` API) is validated
     against ground truth: 100% recall from both client and server processes
     (`tests/oracle/run_tls.sh`). Statically linked TLS libraries are not
-    found. A workload's mapped file is first pinned without being opened
+    found: an official nodejs.org `node` binary (OpenSSL linked in) is
+    not captured (v22.12.0, 2026-11-28: no record of its HTTPS client or
+    server, while a Python client of the same server, on the shared
+    `libssl`, was). A workload's mapped file is first pinned without being opened
     (`O_PATH`, resolved inside the workload's own root with `openat2`; a
     kernel without `openat2` gets no workload file opened, and every lab
     kernel, RHEL 8.10 included, has it), and that same file is opened for
@@ -466,9 +470,46 @@ production-hardened compliance platform.
     anonymous device, which can forge an attached key on kernels whose
     maps show the overlay's inode (needs `/dev/fuse` and user namespaces,
     denied by default Docker and Kubernetes); copies that grow with every
-    ctime change, whose cookies repeat past 63 on one uprobe; and a
-    process still running a deleted (replaced) library, skipped until it
-    restarts.
+    ctime change while processes still map the file, whose cookies repeat
+    past 63 on one uprobe; and a process still running a deleted
+    (replaced) library, skipped until it restarts.
+  - An attach is released (probes detached, key forgotten) only when, for
+    two scans in a row, the filesystem its file lives on is mounted in no
+    live mount namespace (its container ended) or the file was unlinked,
+    and no process maps it in any executable mapping, deleted ones
+    included; or at once when the code at a probe offset was rewritten
+    (ADR-014 gives the exact rule). The mount is read from the attached
+    file itself before the attach, so a process that exits during its
+    attach (a one-shot client) is released with its container too. An
+    ended container's attach stays until the container is removed, not
+    when it stops, while some namespace still mounts its filesystem: an
+    observer with the host root bind-mounted `rprivate` (`-v /:/host`),
+    or the btrfs and vfs storage drivers. Host files on disk stay attached for the
+    agent's life, as before, whichever process they were attached for (a
+    `libssl` only cron jobs or a sandboxed service load included); a
+    container's while it runs; a replaced library while old processes
+    still run it. Container churn no longer grows the agent's uprobes and
+    descriptors: unit-tested with 10,000 containers in sequence (two
+    attaches kept, against 10,000 and 70,000 probes before), and measured
+    on 6.8 with 40 short-lived processes each on its own libssl copy,
+    deleted after use (all 40 released, at most 9 attaches at once,
+    descriptors 107 to 116 after; before, 163 to 642 and nothing
+    released), while a copy that stays on disk, loaded by one short run,
+    stayed attached and covered the next run. Each attach keeps
+    its file open (one descriptor). Bounded at 4,096 attaches and 65,536
+    probes; past either, new TLS files are not attached
+    (`panopticon_tls_attach_refused_full_total`) until others are
+    released. Detach on a real kernel (no emission after, descriptors
+    closed, a re-attach emits once) is the lab test
+    `tls_release_detaches`, and release under real container churn
+    `tests/oracle/run_tls_churn.sh` (`docker run --rm` containers of a Go
+    TLS image beside a long-running one, killed after a scan, and
+    containers whose process is killed as soon as its attach begins: on
+    6.8, 10 and 20 of them, all 30 churn attaches released, at most two
+    above the baseline at once, uprobe descriptors back to the baseline,
+    the long-running container attached once; the previous build kept 7
+    of the 20 whose process was gone, with 357 extra descriptors); both
+    run on 6.8 so far.
   - TLS exchanges carry their socket addresses and join the service graph:
     validated via the `sock_send/recv_length` tracepoints (kernel 6.3+) and
     via the fentry fallback (RHEL 8 and 9); the kprobe fallback for kernels
@@ -594,7 +635,16 @@ production-hardened compliance platform.
     before them reach the cap, or when the leg lost nothing,
     and every leg prints the
     agent's loss counters and `raise_packet_cap` counters). Compressed Kafka record batches are
-    not decoded, and Kafka is recognised on port 9092 only.
+    not decoded, and Kafka is recognised on port 9092 only. Topic IDs
+    are named per cluster (USER-GUIDE §5.3): a Fetch v13+ is named from the
+    broker's own Metadata, else by the name all broker endpoints that
+    know the ID agree on (a client reads Metadata from a bootstrap
+    broker and fetches from the leaders it lists). Any disagreement
+    exports the topic ID in hex: a forged Metadata response can turn a
+    name into hex, not into another name, and names an ID alone only if
+    no other endpoint named it. The maps age (least recently used
+    evicted, counted). Not yet rescored by
+    `run_messaging.sh` since that change.
   - Pairing and late joins (USER-GUIDE §5.3). MySQL error text is never
     exported: an error adds only its code and SQLSTATE. MySQL replies
     pair with commands only for commands whose replies are modelled
@@ -622,6 +672,24 @@ production-hardened compliance platform.
     they reconnect; verified on Linux for
     HTTP/1.1, MySQL, PostgreSQL and Kafka. gRPC/HTTP/2
     pair by stream ID.
+  - Large messages and parser memory (USER-GUIDE §5.3). A message larger
+    than the 256 KiB stream buffer (PostgreSQL, MySQL, Redis, HTTP/2) is
+    skipped by its declared length, its exchange still exported without
+    what was skipped (a statement as its keyword, no bound value); it
+    used to end the connection's parsing and latch its replacement for
+    the connection's life. Parser state between packets is bounded at
+    4 MiB per connection and 256 MiB per agent for PostgreSQL, MySQL,
+    Redis, HTTP/2 and AMQP, with counted drops; past half the agent
+    budget a connection grows only to an equal share of the rest among
+    the connections then holding state. That slows one process taking
+    the rest but does not prevent it: shares are taken as connections
+    grow, so one process opening connections over time can still fill
+    the budget, and then no connection on the node can grow (counted). HTTP/1.1 and Kafka
+    keep their per-connection queue bounds only. Unit-tested; not yet
+    measured under load. Redis scans a value fed in small segments once
+    (linear); HTTP/1.1 parses a header block fed in small segments once
+    per line that ended (at most its 64 headers and start line), not on
+    every segment.
 - PII detection:
   - Regex-first scanning is the stable baseline: 18 validated patterns
     (checksums, issuer prefixes, context keywords), including Indian
@@ -742,12 +810,18 @@ production-hardened compliance platform.
     Redis AUTH and Kafka client ids; withheld SQL statements and AMQP
     metadata are covered by unit tests only.
 - Service graphing:
-  - DNS/IP-based identity works. DNS names come only from answers to
-    queries seen on the same flow, are validated hostnames, last at most an
+  - DNS/IP-based identity works. DNS names come only from answers sent
+    by the flow's server side to queries seen on the same flow (A records
+    of the query name or its CNAME chain), are validated hostnames, last at most an
     hour, and are dropped when they hold PII (except in `full`); there is no
     list of trusted resolvers, so a workload can still name an address of
     its choosing through a resolver it runs. The audit log records the
-    address beside the name (`service_addr`).
+    address beside the name (`service_addr`). Known limit: an answer
+    that arrives from another address than the query went to names
+    nothing (an unconnected UDP socket asking several resolvers, a
+    multi-homed resolver answering from another address); accepting
+    it would let any local sender that guesses the 16-bit transaction ID name an
+    address.
   - Kubernetes-aware identity (`namespace/workload`, `svc:namespace/service`,
     `node:name`) is implemented and tested against a fake API server in
     unit tests, and on a kind cluster: `.github/workflows/k8s.yml`

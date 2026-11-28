@@ -431,8 +431,8 @@ response of 1 MiB or more or one without a latency, can equally be one the
 agent dropped from a later response, and counts as lost (`score_mq.py` docstring; its fixtures are in
 `tests/oracle/test_score_mq.py`). The exclusion is made only when the
 leg's saved `/metrics` shows kernel ring drops, TCP reorder gaps, truncated captures, parser
-errors, channel, export-queue, rate-limit and panic drops, and worker and
-reader restarts all at zero
+errors, channel, export-queue, rate-limit and panic drops, worker and
+reader restarts, and parser state drops all at zero
 (`score_mq.py --metrics`): a record the capture lost
 can look like one past the cut, so with any loss, or no metrics, every
 missing record counts as lost. The rescorings that follow were made under

@@ -298,7 +298,9 @@ mod tests {
             resp.headers().get("content-type").unwrap(),
             "text/plain; version=0.0.4; charset=utf-8"
         );
-        let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("panopticon_events_received_total"));
         assert!(
@@ -323,7 +325,9 @@ mod tests {
             .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        let first_body = axum::body::to_bytes(first.into_body(), 8192).await.unwrap();
+        let first_body = axum::body::to_bytes(first.into_body(), 1 << 20)
+            .await
+            .unwrap();
         let first_text = String::from_utf8(first_body.to_vec()).unwrap();
         assert!(
             first_text.contains("panopticon_events_received_total 10"),
@@ -338,7 +342,7 @@ mod tests {
             .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        let second_body = axum::body::to_bytes(second.into_body(), 8192)
+        let second_body = axum::body::to_bytes(second.into_body(), 1 << 20)
             .await
             .unwrap();
         let second_text = String::from_utf8(second_body.to_vec()).unwrap();
@@ -365,7 +369,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["events_received"], 100);
         assert_eq!(json["events_processed"], 90);

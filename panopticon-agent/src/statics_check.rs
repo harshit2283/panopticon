@@ -53,6 +53,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "per-binary TLS verdicts from ELF files on disk, not from traffic",
     ),
     (
+        "platform/proc_scanner.rs",
+        "TLS_ATTACH_COUNTS",
+        "counters of TLS uprobe attaches kept, released and refused (numbers, never names)",
+    ),
+    (
         "export/otlp.rs",
         "OFFSET",
         "the monotonic-to-wall clock offset",
@@ -61,6 +66,31 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "protocol/mod.rs",
         "MASK_CREDENTIALS",
         "the [privacy] mask_credentials config flag",
+    ),
+    (
+        "protocol/mod.rs",
+        "OVERSIZED_MESSAGES",
+        "a counter of messages skipped by their length (a number)",
+    ),
+    (
+        "protocol/mod.rs",
+        "STATE_DROPS",
+        "a counter of parser-state budget drops (a number)",
+    ),
+    (
+        "protocol/mod.rs",
+        "STATE_HELD",
+        "bytes of parser state held, a number (a thread-local one in tests)",
+    ),
+    (
+        "protocol/mod.rs",
+        "STATE_CHARGED",
+        "a count of connections holding parser state (a number)",
+    ),
+    (
+        "protocol/mod.rs",
+        "STATE_BUDGET_LIMIT",
+        "the test-only parser-state budget limit (a number)",
     ),
     (
         "scope_select.rs",
@@ -107,6 +137,16 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "protocol/http2.rs",
         "SCANNED",
         "test-only count of content-type bytes classified (a number, never a value)",
+    ),
+    (
+        "protocol/http1.rs",
+        "PARSED",
+        "test-only count of bytes handed to httparse (a number, never a value)",
+    ),
+    (
+        "protocol/kafka.rs",
+        "LOOKUPS",
+        "test-only count of topic-ID lookups (a number, never a value)",
     ),
     (
         "graph/aggregator.rs",

@@ -91,6 +91,9 @@ const LOCAL_INFILE_MARKER: u8 = 0xFB;
 const AUTH_MORE_DATA: u8 = 0x01;
 /// A packet this long is continued by the next one.
 const MAX_PACKET_PAYLOAD: usize = 0xFF_FFFF;
+/// Longest statement text kept. A longer one keeps its statement keyword
+/// only (a closed set of SQL verbs), and a prepared one binds no values.
+const MAX_SQL_TEXT: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 enum State {
@@ -135,6 +138,10 @@ enum DefSkip {
 #[derive(Debug, Clone)]
 struct Stmt {
     sql: String,
+    /// `sql` is the keyword only (the text was too long, over the budget,
+    /// or in a packet larger than the buffer): its EXECUTEs export no
+    /// values, which nothing else ties to a column.
+    cut: bool,
     num_params: usize,
     /// Parameter types from the last EXECUTE that bound them; later
     /// executes may omit them.
@@ -175,8 +182,9 @@ pub struct MysqlParser {
     client_caps: Option<u32>,
     pending: Pending,
     prepared: HashMap<u32, Stmt>,
-    /// SQL of the statement being prepared, until PREPARE_OK names its id.
-    preparing: Option<String>,
+    /// SQL of the statement being prepared, until PREPARE_OK names its id
+    /// (and whether only its keyword was kept).
+    preparing: Option<(String, bool)>,
     skip_defs: VecDeque<DefSkip>,
     /// Bound parameter values of the EXECUTE in flight.
     param_text: Option<String>,
@@ -197,6 +205,13 @@ pub struct MysqlParser {
     /// gap itself. The connection manager follows every skip with
     /// [`ProtocolParser::joined_late`], which this flag lets through once.
     skip_accounted: bool,
+    /// Prepared statements' text held of the parser-state budget (audit M5).
+    budget: super::StateBudget,
+    /// Bytes still to drop of a packet larger than the client (0) /
+    /// server (1) buffer, skipped by its length (audit M6).
+    skip_left: [usize; 2],
+    /// The statement being prepared came in such a packet.
+    preparing_cut: bool,
 }
 
 impl MysqlParser {
@@ -222,7 +237,96 @@ impl MysqlParser {
             pipelined: false,
             untrusted: false,
             skip_accounted: false,
+            budget: Default::default(),
+            skip_left: [0; 2],
+            preparing_cut: false,
         }
+    }
+
+    fn forget_statements(&mut self) {
+        let held: usize = self.prepared.values().map(|s| s.sql.len()).sum();
+        self.prepared.clear();
+        self.budget.release(held);
+    }
+
+    fn buf(&mut self, side: usize) -> &mut StreamBuffer {
+        if side == 0 {
+            &mut self.client_buf
+        } else {
+            &mut self.server_buf
+        }
+    }
+
+    /// `side`'s buffer is full and its front packet is longer than the
+    /// buffer (audit M6): replace what is buffered of it with a short
+    /// stand-in of the same sequence id, and drop the rest of its bytes as
+    /// they come (`skip_left`). The framing is kept, so the exchange stays
+    /// paired. A COM_QUERY or COM_STMT_PREPARE keeps its statement keyword
+    /// only (a prepared one then binds no values); a COM_STMT_EXECUTE its
+    /// statement id and no values; any other packet (a row, a LOCAL INFILE
+    /// chunk, long data) its first bytes, which nothing exports. A packet
+    /// of 16 MiB, continued by the next, makes the connection untrusted,
+    /// as it does when buffered. False when the front packet fits.
+    fn start_oversized(&mut self, side: usize) -> bool {
+        let buf = if side == 0 {
+            &self.client_buf
+        } else {
+            &self.server_buf
+        };
+        let max = buf.len() + buf.room();
+        let data = buf.data();
+        let buffered = data.len();
+        if data.len() < 5 || matches!(self.state, State::Opaque) {
+            return false;
+        }
+        let payload_len = data[0] as usize | (data[1] as usize) << 8 | (data[2] as usize) << 16;
+        let total = 4 + payload_len;
+        if total <= max {
+            return false;
+        }
+        let (seq, body) = (data[3], &data[4..]);
+        let verb = |sql: &[u8]| {
+            super::sql_verb(&String::from_utf8_lossy(sql))
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec()
+        };
+        let head = |n: usize| body[..n.min(body.len())].to_vec();
+        let mut prepare_cut = false;
+        let payload = match (side, body[0]) {
+            (0, COM_QUERY) => {
+                let mut p = vec![COM_QUERY];
+                if self
+                    .client_caps
+                    .is_some_and(|c| c & CLIENT_QUERY_ATTRIBUTES != 0)
+                {
+                    p.extend([0x00, 0x01]); // no attributes, one set
+                }
+                p.extend(verb(self.strip_query_attributes(&body[1..])));
+                p
+            }
+            (0, COM_STMT_PREPARE) => {
+                prepare_cut = true;
+                let mut p = vec![COM_STMT_PREPARE];
+                p.extend(verb(&body[1..]));
+                p
+            }
+            (0, COM_STMT_EXECUTE) => head(10),
+            _ => head(64),
+        };
+        if payload_len == MAX_PACKET_PAYLOAD {
+            self.untrusted = true;
+        }
+        self.preparing_cut |= prepare_cut;
+        self.skip_left[side] = total - buffered;
+        let buf = self.buf(side);
+        buf.clear();
+        let mut stand_in = (payload.len() as u32).to_le_bytes()[..3].to_vec();
+        stand_in.push(seq);
+        stand_in.extend_from_slice(&payload);
+        let _ = buf.extend(&stand_in);
+        super::count_oversized();
+        true
     }
 
     /// `Some(true/false)` once the handshake response was seen.
@@ -307,6 +411,7 @@ impl MysqlParser {
                     }
                     self.skip_defs.clear();
                     self.preparing = None;
+                    self.preparing_cut = false;
                     if self.pending == Pending::Query {
                         let mut msg = self.build_msg(ts);
                         // Closed by the next command, not by the response
@@ -503,13 +608,25 @@ impl MysqlParser {
         match payload[0] {
             COM_QUERY => {
                 let sql = self.strip_query_attributes(&payload[1..]);
-                self.query_text = Some(String::from_utf8_lossy(sql).into_owned());
+                let mut sql = String::from_utf8_lossy(sql).into_owned();
+                if sql.len() > MAX_SQL_TEXT {
+                    let verb = super::sql_verb(&sql).unwrap_or_default().to_string();
+                    zeroize::Zeroize::zeroize(&mut sql);
+                    sql = verb;
+                }
+                self.query_text = Some(sql);
                 self.begin(Pending::Query, ts);
             }
             COM_STMT_PREPARE => {
-                let sql = String::from_utf8_lossy(&payload[1..]).into_owned();
+                let mut sql = String::from_utf8_lossy(&payload[1..]).into_owned();
+                let cut = std::mem::take(&mut self.preparing_cut) || sql.len() > MAX_SQL_TEXT;
+                if cut {
+                    let verb = super::sql_verb(&sql).unwrap_or_default().to_string();
+                    zeroize::Zeroize::zeroize(&mut sql);
+                    sql = verb;
+                }
                 self.query_text = Some(sql.clone());
-                self.preparing = Some(sql);
+                self.preparing = Some((sql, cut));
                 self.begin(Pending::Prepare, ts);
             }
             COM_STMT_EXECUTE => {
@@ -523,9 +640,12 @@ impl MysqlParser {
             }
             // No reply.
             COM_STMT_CLOSE => {
-                if let Some(id) = payload.get(1..5) {
-                    self.prepared
-                        .remove(&u32::from_le_bytes([id[0], id[1], id[2], id[3]]));
+                if let Some(id) = payload.get(1..5)
+                    && let Some(old) = self
+                        .prepared
+                        .remove(&u32::from_le_bytes([id[0], id[1], id[2], id[3]]))
+                {
+                    self.budget.release(old.sql.len());
                 }
             }
             COM_STMT_SEND_LONG_DATA | COM_QUIT => {}
@@ -534,7 +654,7 @@ impl MysqlParser {
             | COM_CREATE_DB | COM_DROP_DB | COM_REFRESH | COM_SHUTDOWN | COM_STATISTICS
             | COM_PROCESS_KILL | COM_DEBUG => {
                 if payload[0] == COM_RESET_CONNECTION {
-                    self.prepared.clear();
+                    self.forget_statements();
                 }
                 self.begin(Pending::Simple, ts);
             }
@@ -547,7 +667,7 @@ impl MysqlParser {
                     payload[0],
                     COM_CHANGE_USER | COM_BINLOG_DUMP | COM_STMT_FETCH
                 ) {
-                    self.prepared.clear();
+                    self.forget_statements();
                 }
                 self.untrusted = true;
             }
@@ -618,6 +738,9 @@ impl MysqlParser {
             return;
         };
         self.query_text = Some(stmt.sql.clone());
+        if stmt.cut {
+            return;
+        }
         let rest = r.rest();
         // Which layout applies depends on CLIENT_QUERY_ATTRIBUTES; without
         // the handshake, keep the one that accounts for every byte.
@@ -746,18 +869,25 @@ impl MysqlParser {
                 let id = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
                 let cols = u16::from_le_bytes([payload[5], payload[6]]) as usize;
                 let params = u16::from_le_bytes([payload[7], payload[8]]) as usize;
-                if let Some(sql) = self.preparing.take() {
+                if let Some((sql, cut)) = self.preparing.take() {
                     if self.prepared.len() >= MAX_PREPARED && !self.prepared.contains_key(&id) {
-                        self.prepared.clear();
+                        self.forget_statements();
                     }
-                    self.prepared.insert(
-                        id,
-                        Stmt {
-                            sql,
-                            num_params: params,
-                            types: Vec::new(),
-                        },
-                    );
+                    // Past the budget the statement is not learned: its
+                    // EXECUTEs show `EXECUTE`, without values.
+                    if self.budget.hold(sql.len())
+                        && let Some(old) = self.prepared.insert(
+                            id,
+                            Stmt {
+                                sql,
+                                cut,
+                                num_params: params,
+                                types: Vec::new(),
+                            },
+                        )
+                    {
+                        self.budget.release(old.sql.len());
+                    }
                 }
                 let eof = match self.deprecate_eof() {
                     Some(true) => None,
@@ -1084,27 +1214,61 @@ fn decode_lenenc(data: &[u8]) -> Option<u64> {
 }
 
 impl ProtocolParser for MysqlParser {
+    /// A packet longer than the stream buffer is skipped by its length
+    /// ([`MysqlParser::start_oversized`]); a full buffer of packets the
+    /// parser cannot read yet is still an error.
     fn feed(&mut self, data: &[u8], direction: Direction, ts: u64) -> ParseResult {
         self.skip_accounted = false;
         if self.state == State::Opaque {
             return ParseResult::NeedMoreData;
         }
-        match direction {
-            Direction::Ingress => {
-                if self.server_buf.extend(data).is_err() {
-                    return ParseResult::Error("MySQL server buffer overflow".into());
-                }
+        let side = (direction == Direction::Ingress) as usize;
+        let mut data = data;
+        let mut out = Vec::new();
+        loop {
+            let n = self.skip_left[side].min(data.len());
+            self.skip_left[side] -= n;
+            data = &data[n..];
+            let take = self.buf(side).room().min(data.len());
+            let _ = self.buf(side).extend(&data[..take]);
+            data = &data[take..];
+            if let ParseResult::Messages(m) = self.process(ts) {
+                out.extend(m);
             }
-            Direction::Egress => {
-                if self.client_buf.extend(data).is_err() {
-                    return ParseResult::Error("MySQL client buffer overflow".into());
-                }
+            if data.is_empty() || self.state == State::Opaque {
+                break;
+            }
+            if self.buf(side).room() == 0 && !self.start_oversized(side) {
+                return ParseResult::Error(
+                    if side == 0 {
+                        "MySQL client buffer overflow"
+                    } else {
+                        "MySQL server buffer overflow"
+                    }
+                    .into(),
+                );
             }
         }
-        self.process(ts)
+        if out.is_empty() {
+            ParseResult::NeedMoreData
+        } else {
+            ParseResult::Messages(out)
+        }
     }
 
-    fn skip(&mut self, direction: Direction, _n: usize, _timestamp_ns: u64) -> Option<ParseResult> {
+    fn skip(&mut self, direction: Direction, n: usize, timestamp_ns: u64) -> Option<ParseResult> {
+        // Lost bytes inside a packet longer than the buffer (the capture
+        // cap cuts it): it is skipped by its length anyway.
+        let side = (direction == Direction::Ingress) as usize;
+        if self.skip_left[side] == 0 {
+            self.start_oversized(side);
+        }
+        if n > 0 && self.skip_left[side] >= n {
+            self.skip_left[side] -= n;
+            self.skip_accounted = true;
+            return Some(self.process(timestamp_ns));
+        }
+        self.skip_left[side] = 0;
         match (direction, &self.state) {
             (_, State::Opaque) => {}
             // Lost part of a response (ring drops, or a large result set in
@@ -2377,6 +2541,143 @@ mod tests {
         for m in &msgs {
             assert!(!all_text(m).contains("hunter2"), "{}", all_text(m));
         }
+    }
+
+    // ── Packets larger than the stream buffer (audit M6) ─────────────────
+
+    /// A 300 KB row is skipped by its length: the query is still paired
+    /// with its result, and the connection is not latched.
+    #[test]
+    fn oversized_row_is_skipped_and_the_exchange_stays_paired() {
+        let mut p = MysqlParser::new();
+        p.state = State::Ready;
+        let mut big = vec![0xFD];
+        big.extend_from_slice(&300_000u32.to_le_bytes()[..3]);
+        big.extend(std::iter::repeat_n(b'x', 300_000));
+        let msgs = feed_all(
+            &mut p,
+            &[
+                c(0, b"\x03SELECT doc FROM t"),
+                s(1, &[0x01]),
+                s(2, b"col-doc"),
+                s(3, EOF),
+                s(4, &big),
+                s(5, EOF),
+                c(0, b"\x03UPDATE t SET a = 1"),
+                s(1, OK),
+            ],
+        );
+        let got: Vec<_> = msgs
+            .iter()
+            .map(|m| (m.method.as_deref(), m.payload_text.as_deref(), m.status))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Some("SELECT"), Some("SELECT doc FROM t"), Some(0)),
+                (Some("UPDATE"), Some("UPDATE t SET a = 1"), Some(0)),
+            ]
+        );
+        assert!(!p.untrusted);
+        assert!(!format!("{msgs:?}").contains("xxxx"));
+    }
+
+    /// The brief: a connection joined late stays untrusted through an
+    /// oversized row skipped by its length: no statement text, no row.
+    #[test]
+    fn joined_late_then_oversized_row_stays_untrusted() {
+        let mut p = MysqlParser::new();
+        p.joined_late();
+        let mut big = vec![0xFD];
+        big.extend_from_slice(&300_000u32.to_le_bytes()[..3]);
+        big.extend(b"canary-row ".iter().cycle().take(300_000));
+        let msgs = feed_all(
+            &mut p,
+            &[
+                c(0, b"\x03SELECT doc FROM t"),
+                s(1, &[0x01]),
+                s(2, b"col-doc"),
+                s(3, EOF),
+                s(4, &big),
+                s(5, EOF),
+                c(0, b"\x03SELECT 'S3CRET' FROM dual"),
+                s(1, OK),
+            ],
+        );
+        let all = format!("{msgs:?}");
+        assert!(!all.contains("canary") && !all.contains("S3CRET"), "{all}");
+        assert!(msgs.iter().all(|m| m.payload_text.is_none()), "{all}");
+        assert!(p.untrusted);
+    }
+
+    /// A 300 KB COM_QUERY keeps its keyword only; a 300 KB bound value
+    /// (a BLOB in COM_STMT_EXECUTE) its statement, without values; a
+    /// statement prepared with text past `MAX_SQL_TEXT` binds no values.
+    #[test]
+    fn oversized_commands_keep_the_keyword_or_drop_values() {
+        let mut p = MysqlParser::new();
+        p.state = State::Ready;
+        let mut q = b"\x03INSERT INTO t VALUES ('".to_vec();
+        q.extend(std::iter::repeat_n(b'q', 300_000));
+        q.extend_from_slice(b"')");
+        let mut prepare = vec![COM_STMT_PREPARE];
+        prepare.extend_from_slice(b"INSERT INTO docs (body) VALUES (?)");
+        // EXECUTE stmt 1, one string parameter of 300 KB.
+        let mut exec = vec![COM_STMT_EXECUTE, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0x00, 0x01];
+        exec.extend_from_slice(&[0xfe, 0x00]);
+        exec.push(0xFD);
+        exec.extend_from_slice(&300_000u32.to_le_bytes()[..3]);
+        exec.extend(std::iter::repeat_n(b'v', 300_000));
+        let mut long = vec![COM_STMT_PREPARE];
+        long.extend_from_slice(b"UPDATE t SET a = ? WHERE b = '");
+        long.extend(std::iter::repeat_n(b'w', MAX_SQL_TEXT));
+        long.push(b'\'');
+        let exec2 = hex("170200000000010000000001fe000005763476616c");
+        let msgs = feed_all(
+            &mut p,
+            &[
+                c(0, &q),
+                s(1, OK),
+                c(0, &prepare),
+                s(1, &prepare_ok(1, 0, 1)),
+                s(2, b"param-def-1"),
+                s(3, EOF),
+                c(0, &exec),
+                s(1, OK),
+                c(0, &long),
+                s(1, &prepare_ok(2, 0, 1)),
+                s(2, b"param-def-1"),
+                s(3, EOF),
+                c(0, &exec2),
+                s(1, OK),
+            ],
+        );
+        let got: Vec<_> = msgs
+            .iter()
+            .map(|m| {
+                (
+                    m.method.as_deref(),
+                    m.payload_text.as_deref(),
+                    m.request_text.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Some("INSERT"), Some("INSERT"), None),
+                (
+                    Some("INSERT"),
+                    Some("INSERT INTO docs (body) VALUES (?)"),
+                    None
+                ),
+                (Some("UPDATE"), Some("UPDATE"), None),
+            ]
+        );
+        let all = format!("{msgs:?}");
+        assert!(!all.contains("qqq") && !all.contains("vvv") && !all.contains("www"));
+        assert!(!all.contains("v4val"), "{all}");
+        assert!(!p.untrusted);
     }
 }
 

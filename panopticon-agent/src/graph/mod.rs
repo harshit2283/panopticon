@@ -99,7 +99,8 @@ impl GraphBuilder {
 
     /// Feed the DNS cache from a parsed DNS message: its `dns_answers`,
     /// which the DNS parser adds only
-    /// for answers to a query seen on the same flow, and which the PII scan
+    /// for answers to a query seen on the same flow, sent by its server
+    /// side (dns.rs module docs), and which the PII scan
     /// removes when a name holds PII. The cache refuses names that are not
     /// plain hostnames and caps the TTL.
     pub fn observe_dns(&self, msg: &L7Message) {

@@ -71,8 +71,14 @@ const HIT_WINDOW_NS: u64 = 10_000_000;
 /// is a new hit (a real call repeated with the same stack pointer and
 /// arguments included): it starts the state anew and emits. Every hit
 /// therefore emits at least once: its copies include, at the latest, the
-/// copy whose bit the state was started with (copies are not detached
-/// while the agent runs). Without a cookie (0: a kernel without attach
+/// copy whose bit the state was started with. A copy is detached only
+/// when its filesystem is mounted in no live namespace (a container ended)
+/// or its file was unlinked, and no process maps it, unless an equivalent
+/// copy on the same inode stays, or when the code it is on was rewritten
+/// (proc_scanner.rs `Attached::release_unused`): a process
+/// that runs the file keeps a copy on it. A hit is lost only if every copy
+/// that ran for the previous hit on the same thread and stack pointer was
+/// detached, and a new copy attached, within those 10 ms. Without a cookie (0: a kernel without attach
 /// cookies, or the plain program), with an unreadable or unstorable state,
 /// or with bits shared by two copies, a copy emits: a duplicate, never a
 /// lost record.

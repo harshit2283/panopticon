@@ -736,7 +736,7 @@ One JSON object per completed exchange. A real record (body shortened):
 | `request_body` | HTTP request body (POST/PUT/PATCH, forms) as text, at most `max_body_bytes`, after redaction |
 | `response_size_bytes` | Full body size, even when the body was larger than what was kept |
 | `headers` | Header names and values as sent on the wire (HTTP, HTTP/2 and gRPC metadata including `:path`; DNS `qtype`) |
-| `dns_answers` | DNS responses: the A records (`name`, `ip` as a 32-bit integer, `ttl_secs`) that answer a query seen on the same flow. They name services in the graph |
+| `dns_answers` | DNS responses: the A records (`name`, `ip` as a 32-bit integer, `ttl_secs`) that answer a query seen on the same flow, sent by its server side, owned by the query name or its CNAME chain. They name services in the graph |
 | `src_*`, `dst_*` | Addresses of the packet that completed the exchange (usually the response). Addresses are IPv4 as a 32-bit integer (`2130706433` = `127.0.0.1`). |
 | `pid` | TLS exchanges: the process whose TLS calls were captured |
 | `src_workload`, `dst_workload` | Kubernetes identity of `src_addr` / `dst_addr` (§5.6), e.g. `payments/checkout`. Present only with Kubernetes identity on and the address known to the API. |
@@ -1209,8 +1209,9 @@ What is exported then:
     (`<field withheld>`); any other path goes to the usual rules (keyed
     query values masked);
   - Kafka: a Metadata response names topic IDs on its own connection
-    only, never for the pipeline's other connections (names learned on
-    other connections still resolve on it);
+    only, never for the pipeline's other connections; and a TLS
+    connection, which has no broker endpoint, resolves only the names its
+    own Metadata responses gave;
   - DNS: never parsed over TLS. DNS over TLS (port 853) is not decoded,
     and a TLS connection to port 53 is not read as DNS.
   A parser restarted after lost bytes keeps its connection's TLS rule.
@@ -1593,6 +1594,34 @@ makes the connection unsynced for the rest of its life: records keep
 a known API name (`Unknown` for any other key, without its number) and
 the sizes only (no `api_version`, which is frame bytes too), and its
 Metadata responses name no topic ID for the other connections.
+Topic IDs (Fetch v13+ carries IDs, not names) are named per cluster,
+because Kafka is detected by port and any process can answer a
+Metadata request on 9092 with a real topic's ID under a name of its
+choosing. Each broker endpoint (server address and port) keeps the
+names its own Metadata responses gave. A Fetch from broker B is named
+from B's own names first; else by the name every broker endpoint that
+knows the ID agrees on (clients read Metadata from a bootstrap broker,
+then fetch from the partition leaders it lists, often by a host name).
+When endpoints name an ID differently, none of them names it: the
+topic is exported as its ID in hex, as it is when no endpoint named it.
+
+So a forged Metadata response can neither rename nor evict what
+another endpoint's own Metadata named, and it cannot rename a topic
+another endpoint named for a Fetch to any other broker: the
+disagreement leaves the ID in hex (a forger can turn a name into hex,
+not into another name). It can name an ID on its own only where no
+other endpoint map still held names it (the maps age, so on an idle
+pipeline a flood can evict the genuine maps first), and only an ID it
+knows: topic IDs are 128-bit
+UUIDs, which any client authorised on the cluster reads from Metadata
+(v10+), and anyone who sees the cluster's traffic reads on the wire.
+
+The maps are bounded and age instead of filling for good: 1,024
+broker endpoints (past it the map read least recently is dropped),
+16,384 IDs per endpoint (past it its least recently used eighth),
+65,536 in all (past it whole endpoint maps, least recently read
+first, so a map flooding IDs no Fetch reads goes before the cluster's).
+Each eviction or refusal counts in `panopticon_parser_state_drops_total`.
 
 **DNS** responses are paired by transaction ID and query name, never by
 order. Over UDP every datagram is a whole message, so there is no
@@ -1603,10 +1632,49 @@ byte. Over TCP (length-prefixed messages) a connection the agent joined
 mid-stream exports the method and sizes only for the rest of its life:
 a length prefix found there may lie inside a message (a TXT record can
 hold a whole forged response), so no name, record, status or DNS answer
-is exported from it.
+is exported from it. A response counts only when it comes from the
+address and port the query went to; one from anywhere else is
+exported without names or answers. Known limit: answers are lost where
+the reply legitimately comes from elsewhere (an unconnected UDP socket
+asking several resolvers, a multi-homed resolver answering from
+another address); accepting
+them would let any local sender that guesses the 16-bit transaction ID
+and the question name an address.
 
 **gRPC and HTTP/2** responses are paired by stream ID, so a call answered
 out of order, reset, or never answered moves no other call.
+
+**Large messages and parser memory.** Each direction of a connection is
+reassembled in a 256 KiB buffer. A message larger than that (a large
+PostgreSQL or MySQL row, statement or bound value, a Redis value, an
+HTTP/2 frame after a peer raised its maximum frame size) is skipped by
+the length its framing declares, and the connection goes on as before:
+- PostgreSQL and MySQL: the exchange is still recorded; a statement in
+  such a message keeps its keyword only (`SELECT`), a Bind or
+  COM_STMT_EXECUTE exports no bound value, and a statement prepared from
+  such a message binds none later. The rows are not needed. A MySQL
+  packet of 16 MiB (continued by the next) makes the connection
+  untrusted, as before.
+- Redis: an oversized command keeps its name only (no key, no argument);
+  an oversized reply answers its command as `(oversized)`. A command that
+  changes how replies line up (MULTI, SUBSCRIBE, …) ends matching.
+- HTTP/2: an oversized DATA frame keeps the body's first bytes (the body
+  cap) and counts its size; an oversized header block is not decoded, so
+  that side's headers are withheld from then on.
+Only when the framing itself is lost does a connection stop being read.
+Skipped messages count in `panopticon_parser_oversized_messages_total`.
+Statement text longer than 64 KiB keeps its keyword only (PostgreSQL,
+MySQL). What parsers keep between packets (queued requests, statement
+text, bodies and headers being assembled, bound values) is bounded at
+4 MiB per connection and 256 MiB for the agent, beside the stream
+buffers: past it a body keeps no more bytes (one with bytes dropped in
+its middle is withheld), a statement keeps its keyword, a Redis command
+its name, an AMQP request is exported without waiting for its reply,
+and each drop counts in `panopticon_parser_state_drops_total`. Nothing
+more is exported under pressure, only less. Not yet charged to that
+budget: HTTP/1.1 requests awaiting a response (at most 64 per
+connection, 64 KiB of body each) and Kafka requests awaiting a response
+(at most 256, 64 KiB of record text each).
 
 **After an agent restart**, a TCP connection that was open before the
 agent started (a keep-alive client, a connection pool, a Kafka
@@ -1731,6 +1799,8 @@ leave the node, use `metrics_only`.
 | `panopticon_k8s_metadata_stale` | 1 while pod or service metadata is stale (the Kubernetes API has not answered for twice the re-list interval): their names are dropped; for pods, `pod_filter` keeps the pods last selected (§5.6) |
 | `panopticon_drops_export_full_total` | Parsed exchanges the JSON writer could not keep up with (slow disk) |
 | `panopticon_drops_parser_error_total` | Streams a parser gave up on |
+| `panopticon_parser_oversized_messages_total` | Messages larger than a parser's 256 KiB stream buffer (a large row, value, statement or HTTP/2 frame), skipped by their length; the exchange is still exported, without what was skipped (§5.3) |
+| `panopticon_parser_state_drops_total` | Times a parser dropped state it would have kept because its connection's (4 MiB) or the agent's (256 MiB) parser-state budget was spent: a body not kept, a statement kept as its keyword, a queued command kept by name (§5.3); also a Kafka topic-ID map that evicted or refused an entry. Past half the 256 MiB budget a connection may grow only to an equal share of the second half among the connections then holding state (no floor). Shares are taken as connections grow, so one process opening connections over time can still fill the budget; every connection on the node then keeps what it holds but cannot grow, and each refusal counts here. Steady growth means many connections hold large unanswered state |
 | `panopticon_tcp_segments_ignored_total` | TCP segments not parsed: retransmissions of bytes already parsed (normal on lossy links), or segments and RSTs outside the connection's sequence window (forged, or stale). Only the next expected bytes of each direction reach the parsers, once |
 | `panopticon_tcp_reorder_held_total` | TCP records held briefly because their bytes arrived ahead of the next expected byte: the records of two packets of one socket, captured on two CPUs at once, can reach the agent interleaved. Held with the rest of that connection's records (at most 5 ms, 128 KiB per connection, 1,024 records per worker) until the missing bytes arrive |
 | `panopticon_tcp_reorder_gaps_total` | Records that went on with the hole before them still open (the hold's time or space bound was reached, or the hole was wider than 64 KiB): the missing bytes are taken as lost, a gap for the parser (§5.3) |
@@ -1741,6 +1811,13 @@ leave the node, use `metrics_only`.
 | `panopticon_conn_cap_truncated_before_raise_total` | Records of raised connections cut at `max_packet_bytes` because the kernel sent them before the agent raised the connection (its first packets) |
 | `panopticon_conn_cap_write_failures_total` | Raises not written: the kernel map refused the write, the writer thread's queue was full, or the thread is not running; those connections stay at `max_packet_bytes` |
 | `panopticon_conn_cap_refused_full_total` | Raises refused because the agent already keeps 12,288 raised connections (§4.2); those connections stay at `max_packet_bytes` |
+| `panopticon_tls_attached_files` / `panopticon_tls_uprobes` | TLS uprobe attaches kept (one per `libssl` or Go binary file and container mount) and the uprobes they hold |
+| `panopticon_tls_released_files_total` | TLS attaches released: for two scans in a row, the filesystem their file lives on was mounted in no live mount namespace (their container ended) or the file was unlinked (deleted, replaced by an update), and no process mapped it; or the code at a probe offset was rewritten. Host files still on disk are never released |
+| `panopticon_tls_released_changed_total` | Of those, attaches released because the code at a probe offset was rewritten (checked when the file's size, mtime or ctime moves; a chmod or overlay copy-up keeps the same code and the attach): the next scan attaches the new contents |
+| `panopticon_tls_mount_unknown_total` | TLS attaches whose mount could not be read (`/proc/self/fdinfo`): kept while their file is linked, as their container's end cannot be told |
+| `panopticon_tls_detach_failed_total` | Uprobes of released attaches the agent no longer held a link for (nothing is left attached). Any increase: please report it |
+| `panopticon_tls_attach_refused_full_total` | TLS attaches not made because 4,096 attaches or 65,536 uprobes are already kept: that TLS is not decoded until others are released (tried again at each scan). Rising → report it with the two gauges above |
+| `panopticon_tls_go_retry_evicted_total` | Go binaries in attach backoff forgotten because 4,096 are already tracked (each is tried again at its next scan) |
 | `panopticon_scope_dropped_events_total{reason}` | Packets and TLS calls the kernel did not capture because of the capture scope (§4.2), by `reason`: `not_eligible`, `uninit`, `no_owner`, `out_of_scope`, `sampled_out`, `no_baseline`, `head_cut`, `head_incoherent`, `tls_mode`, `tls_out_of_scope`, `ktls_payload`, `loopback`, and for the pre-accept hold (§4.2) `pending_overflow` (not held: two packets already waiting, the budget spent, the listener's share and the overflow pool spent, or the socket's option memory full, or the accept of a thread blocked in `accept()` before the agent attached never seen; a held packet's bytes past 4 KiB count in `panopticon_capture_truncated_total` instead), `pending_race` (lost racing the hold's release), `pending_discarded` (held, then discarded in the kernel: an unlisted acceptor, a scope change, or closed unaccepted) |
 | `panopticon_drops_stale_scope_gen_total` | Events dropped because a narrowing of the scope came after the kernel captured them |
 | `panopticon_pii_detections_total` | PII values found |
@@ -1864,7 +1941,10 @@ and in the event log's `src_workload` / `dst_workload`:
 | Anything else | DNS name seen in traffic, else `ip:port` (servers) / `ip` (clients) | `10.0.0.9:5432` |
 
 A DNS name is taken only from an answer to a query seen on the same flow
-(same transaction ID and question name), only if it is a plain hostname
+(same transaction ID and question name), sent by the flow's server side
+(an "answer" the querying socket sends itself names nothing), from A
+records of the query name or of a CNAME target reached from it, only if
+it is a plain hostname
 (not an address, nor anything shaped like the names above), for at most an
 hour whatever its TTL, and, unless the mode is `full`, only if it holds no
 PII. Any process can still look up a name of its choosing at a resolver it
@@ -1932,7 +2012,7 @@ watch has its IP (under a second on kind), is exported without its name.
 | Fails to start with `has no BPF ring buffer` | Kernel older than 5.8 without the RHEL-style backport. Not supported in this release. |
 | `Failed to attach tracepoint ... tracefs not found` | Mount tracefs: `mount -t tracefs nodev /sys/kernel/tracing`. Capture still works; process events don't. |
 | `Failed to attach kprobe` | A TLS address hook is unavailable on this kernel/VM; TLS events carry no addresses. Packet capture is not affected. |
-| HTTPS traffic not decoded | TLS is decoded only for processes using a shared OpenSSL `libssl` (`SSL_read`/`SSL_write` and their `_ex` variants) or Go's `crypto/tls` (gc builds of Go 1.18+ for amd64 or arm64 with the register ABI, binaries with a symbol table; others are logged at debug level as `Go binary not probed`). Other statically linked TLS stacks (BoringSSL in Envoy/Chrome, rustls, Java) and Go binaries built with `-ldflags=-s` appear as unknown traffic. Uprobes are per library file, so they cover every process using that `libssl`. Libraries are found at startup, when a process execs, and every `tls_scan_interval_secs` (60 s), so one loaded later, e.g. from a new container image, can take up to a minute to appear; look for `TLS uprobes attached` in the log. |
+| HTTPS traffic not decoded | TLS is decoded only for processes using a shared OpenSSL `libssl` (`SSL_read`/`SSL_write` and their `_ex` variants) or Go's `crypto/tls` (gc builds of Go 1.18+ for amd64 or arm64 with the register ABI, binaries with a symbol table; others are logged at debug level as `Go binary not probed`). Other statically linked TLS stacks (BoringSSL in Envoy/Chrome, the OpenSSL inside official nodejs.org `node` binaries, rustls, Java) and Go binaries built with `-ldflags=-s` appear as unknown traffic. Uprobes are per library file, so they cover every process using that `libssl`. Libraries are found at startup and every `tls_scan_interval_secs` (60 s; there is no scan on exec), so one loaded later, e.g. from a new container image, can take up to a minute to appear; look for `TLS uprobes attached` in the log. Probes are released (`TLS uprobes released` in the log) only once, for two scans, the filesystem a file lives on is mounted in no live mount namespace (its container ended) or the file was unlinked, and no process maps it, or at once when the code the probes are on is rewritten; a host file on disk stays probed between runs of the processes that load it. Past 4,096 files or 65,536 probes no new file is attached (`panopticon_tls_attach_refused_full_total`). |
 | TLS records exported twice, or HTTPS requests left unpaired, for a containerised workload | On a kernel without BPF attach cookies (upstream before 5.15, such as 5.10 on Debian 11 or Amazon Linux 2, and RHEL 8's 4.18) the agent attaches an image's TLS library or Go binary once for every container that maps the same inode, where the kernel shows that inode in the process's maps (RHEL 8 does; measured there, no duplicate). Where it does not (maps that show an overlay's own inode, as the Ubuntu kernels do), or the file changed during the attach, each container adds a copy of every probe and some records are exported once per copy ([§5.3](#53-what-gets-redacted)). No value is exported that a single copy would not give. Kernels with attach cookies (5.15+, RHEL 9) export each record once. A file changed under the probes (an image file copied up by a chmod, touch or write) is attached again, which adds a copy of each probe; without attach cookies its records are then exported twice, on RHEL 8 only after a ctime change without a copy-up (a chmod of a host library already attached). |
 | HTTP/2 or gRPC over TLS shows no path, status or headers | Expected: every TLS connection starts latched, so HTTP/2 and gRPC over TLS export timing, sizes and addresses only (Redis and AMQP over TLS lose their text too, and PostgreSQL and MySQL keep the statement keyword only; [§5.3](#53-what-gets-redacted)). HTTP/1.1 and Kafka over TLS are decoded, with TLS rules (an HTTP/1.1 path with a credential word withheld) and an integrity limit (§5.3). DNS is never parsed over TLS. |
 | Each exchange appears twice | Both ends of the connection run on this node: each end's socket is captured (two views). The two records are alike in the JSON export: without NAT between the ends they carry the same addresses, ports and direction, and differ only in timestamp and latency (by microseconds). Select one side with `pid_filter` or `cgroup_filter`. |
