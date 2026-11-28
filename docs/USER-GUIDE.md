@@ -339,7 +339,8 @@ validated on x86_64 only and refused elsewhere.
   root, and these selectors are refused (use `pid_filter`).
 - `pid_filter = [1234, ...]`: capture only these processes (PIDs as the
   node sees them, i.e. in the host PID namespace; at most 4096, not empty,
-  no 0). A client connection is selected by the process that created its
+  no 0). The agent refuses `pid_filter` unless it runs in the host PID
+  namespace (`hostPID: true`, `docker run --pid=host`). A client connection is selected by the process that created its
   socket; an accepted (server) connection as `pid_filter_listener` says,
   below. `pid_filter` is the secondary, best-effort selector. Its limits:
   - It is restart-only (a reload that changes it is rejected), and it

@@ -623,7 +623,7 @@ fn scope_programs_load_attach_and_hold() {
     let (sel_pid, gone_pid, p_pid) = (sel.id(), gone.id(), p.id());
     let (early_pid, late_pid) = (held_early.id(), held_late.id());
     let pids = [sel_pid, gone_pid, early_pid, late_pid, p_pid];
-    let candidates = snapshot_candidates(&pids);
+    let candidates = snapshot_candidates(&pids).unwrap();
     let pidfd = candidates[0].pidfd.is_some();
     println!("METHOD {}", if pidfd { "pidfd" } else { "start_time" });
     assert!(

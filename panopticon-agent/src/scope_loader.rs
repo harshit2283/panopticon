@@ -1075,10 +1075,16 @@ fn pidfd_alive(fd: &std::os::fd::OwnedFd) -> bool {
 /// result to [`arm`], which closes the pidfds. A PID already reused before
 /// this read cannot be told from the operator's target: that is inherent to
 /// a numeric pid_filter.
+///
+/// Refuses unless the agent is in the host (initial) PID namespace: the
+/// kernel matches `PID_FILTER` against host tgids, while `/proc/<pid>` and
+/// `pidfd_open` read PIDs in the agent's own namespace, so in any other
+/// namespace the list would select unrelated host processes.
 // ponytail: the start-time fallback has clock-tick (USER_HZ) resolution, so
 // on kernels without pidfd_open an exit and reuse within one tick of the
 // original start is missed.
-pub fn snapshot_candidates(pids: &[u32]) -> Vec<Candidate> {
+pub fn snapshot_candidates(pids: &[u32]) -> Result<Vec<Candidate>> {
+    require_host_pid_ns()?;
     let mut pidfd_supported = true;
     let out: Vec<Candidate> = pids
         .iter()
@@ -1115,7 +1121,34 @@ pub fn snapshot_candidates(pids: &[u32]) -> Vec<Candidate> {
         };
         info!(method, "pid_filter process identity");
     }
-    out
+    Ok(out)
+}
+
+/// Inode of the initial PID namespace (`PROC_PID_INIT_INO`,
+/// include/linux/proc_ns.h): what `/proc/self/ns/pid` resolves to on the
+/// host, `pid:[4026531836]`.
+pub const PROC_PID_INIT_INO: u64 = 0xEFFF_FFFC;
+
+/// `pid_filter` names host PIDs: refuse it in any other PID namespace
+/// (a container without `hostPID: true`).
+fn require_host_pid_ns() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let ns = std::fs::metadata("/proc/self/ns/pid")
+        .context("refusing pid_filter: cannot read the agent's PID namespace (/proc/self/ns/pid)")?;
+    check_host_pid_ns(ns.ino())
+}
+
+fn check_host_pid_ns(ino: u64) -> Result<()> {
+    if ino != PROC_PID_INIT_INO {
+        bail!(
+            "refusing pid_filter: the agent is not in the host PID namespace (pid:[{ino}], the \
+             host's is pid:[{PROC_PID_INIT_INO}]). pid_filter lists host PIDs and the kernel \
+             matches host PIDs, so in a container's namespace it would select other \
+             processes: run the agent with the host PID namespace (hostPID: true, or \
+             docker run --pid=host)"
+        );
+    }
+    Ok(())
 }
 
 /// Publish `pid_filter` and arm: the last write of startup. Must follow
@@ -1490,6 +1523,21 @@ pub fn remove_stale_legacy(ebpf: &Ebpf, cgroup: &File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// K-3: pid_filter is refused outside the host PID namespace, naming
+    /// both namespaces and the fix.
+    #[test]
+    fn pid_filter_needs_the_host_pid_namespace() {
+        assert!(check_host_pid_ns(PROC_PID_INIT_INO).is_ok());
+        let e = check_host_pid_ns(4026532301).unwrap_err().to_string();
+        assert!(
+            e.contains("refusing pid_filter")
+                && e.contains("pid:[4026532301]")
+                && e.contains("pid:[4026531836]")
+                && e.contains("hostPID"),
+            "{e}"
+        );
+    }
 
     /// A BTF blob builder: types as (kind, name, kind_flag, size_or_type,
     /// extra words, vlen); names are interned into the string table.

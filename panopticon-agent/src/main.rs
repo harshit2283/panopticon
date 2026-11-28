@@ -277,12 +277,6 @@ async fn main() -> Result<()> {
             sample_rate = agent_config.sample_rate,
             "Capture scope"
         );
-        // pid_filter identities, read before anything is attached: arm leaves
-        // out a PID whose process has changed since (scope_loader::arm).
-        let pid_candidates = agent_config
-            .pid_filter
-            .as_deref()
-            .map(scope_loader::snapshot_candidates);
         if privacy_mode == config::PrivacyMode::Full {
             // Also on stderr: RUST_LOG=error must not hide it.
             eprintln!("panopticon: WARNING: {FULL_MODE_WARNING}");
@@ -291,6 +285,14 @@ async fn main() -> Result<()> {
         if let Some(ref path) = args.replay_bench {
             return replay_bench(&agent_config, path).await;
         }
+        // pid_filter identities, read before anything is attached: arm leaves
+        // out a PID whose process has changed since (scope_loader::arm).
+        // Refused outside the host PID namespace.
+        let pid_candidates = agent_config
+            .pid_filter
+            .as_deref()
+            .map(scope_loader::snapshot_candidates)
+            .transpose()?;
         let caps = loader::detect_kernel_caps()?;
         info!(
             kernel = %format!("{}.{}.{}", caps.version.0, caps.version.1, caps.version.2),
