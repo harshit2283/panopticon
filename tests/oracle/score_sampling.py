@@ -12,7 +12,7 @@ BACKEND=cgroup_skb: scope is decided in the kernel per socket, so a
 connection has two views (one per endpoint socket), each scoped and sampled
 on its own, and drops are counted in panopticon_scope_dropped_events_total.
 Sampling is then scored per socket, and TLS plaintext under head_only must be
-absent (DESIGN §3.5).
+absent (ADR-014).
 """
 import base64
 import collections
@@ -115,7 +115,7 @@ else:
 def acceptor_rule_http():
     """pid_servers ("acceptor", the default): the bytes a server connection
     receives before accept() returns are held in the kernel and released
-    to its listed acceptor (the pre-accept hold, DESIGN §3.1), so every
+    to its listed acceptor (the pre-accept hold, ADR-014), so every
     server connection is captured from offset 0 and every exchange is
     exported with its method and path."""
     first = {}  # connection -> first captured ingress offset
@@ -242,7 +242,7 @@ elif run == "head":
           f"no direction past {head} bytes ({len(per_dir)} directions, largest {worst})")
     payloads = b"".join(base64.b64decode(e["payload_b64"]) for e in raw)
     if cg:
-        # No TLS plaintext at all under head_only (DESIGN §3.5).
+        # No TLS plaintext at all under head_only (ADR-014).
         tls = [e for e in raw if e["event_type"] == "TlsData"]
         check(not tls and scope("tls_mode") > 0,
               f"no TLS plaintext captured ({len(tls)} events), tls_mode counted")

@@ -262,6 +262,36 @@ fn load_any(ebpf: &mut Ebpf, name: &str) -> Result<(), String> {
     }
 }
 
+/// A lab case this kernel or host cannot run: prints `SKIP <case>: <why>`
+/// (never an OK line), and panics instead when the space-separated
+/// `SCOPE_ATTACH_REQUIRE` names the case or `all`. tests/lab/gate.sh sets it
+/// per kernel, so a case the gate requires can never skip and pass. Cases:
+/// `vrf`, `ktls_rewrite`, `relisten`, `dedup`.
+fn skip_case(case: &str, why: &str) {
+    if required_case(case) {
+        panic!("required case {case} skipped: {why} (SCOPE_ATTACH_REQUIRE)");
+    }
+    println!("SKIP {case}: {why}");
+}
+
+fn required_case(case: &str) -> bool {
+    std::env::var("SCOPE_ATTACH_REQUIRE")
+        .unwrap_or_default()
+        .split_whitespace()
+        .any(|c| c == case || c == "all")
+}
+
+/// The Go TLS fixture (`CGO_ENABLED=0 go build tests/oracle/scope_go_tls.go`),
+/// named by `PANOPTICON_GO_TLS`.
+fn go_fixture() -> String {
+    std::env::var("PANOPTICON_GO_TLS").unwrap_or_else(|_| {
+        panic!(
+            "PANOPTICON_GO_TLS is not set: build the Go fixture with \
+             `CGO_ENABLED=0 go build -o scope_go_tls tests/oracle/scope_go_tls.go` and name it"
+        )
+    })
+}
+
 fn ip_cmd(args: &str) -> bool {
     std::process::Command::new("ip")
         .args(args.split(' '))
@@ -553,7 +583,12 @@ fn scope_programs_load_attach_and_hold() {
         }
     }
     // The `_dedup` probe variants need `bpf_get_attach_cookie` (5.15+): the
-    // loader falls back to the plain programs where they do not load.
+    // loader falls back to the plain programs where they do not load. Where
+    // the gate requires `dedup`, every `_dedup` variant must load.
+    let dedup_failed: Vec<_> = failed.iter().filter(|f| f.ends_with("_dedup")).collect();
+    if !dedup_failed.is_empty() {
+        skip_case("dedup", &format!("_dedup programs did not load: {dedup_failed:?}"));
+    }
     assert!(
         failed.contains(&other_accept.to_string())
             && failed
@@ -873,11 +908,11 @@ fn scope_programs_load_attach_and_hold() {
                         println!("KTLS rewrite marking OK");
                     }
                     Err(e) => {
-                        println!("KTLS rewrite: cgroup/setsockopt unavailable ({e}), skipped")
+                        skip_case("ktls_rewrite", &format!("cgroup/setsockopt unavailable ({e})"))
                     }
                 }
             }
-            Err(_) => println!("KTLS rewrite: SOCKOPT_REWRITE_OBJ not set, skipped"),
+            Err(_) => skip_case("ktls_rewrite", "SOCKOPT_REWRITE_OBJ not set"),
         }
     }
 
@@ -1893,7 +1928,10 @@ fn scope_programs_load_attach_and_hold() {
         }
         // SAFETY: valid fd.
         if unsafe { libc::listen(s0.as_raw_fd(), 8) } != 0 {
-            println!("RELISTEN skipped ({})", std::io::Error::last_os_error());
+            skip_case(
+                "relisten",
+                &format!("listen() failed ({})", std::io::Error::last_os_error()),
+            );
         } else {
             // SAFETY: valid fd and out-pointers.
             let port = unsafe {
@@ -2116,7 +2154,7 @@ fn scope_programs_load_attach_and_hold() {
     let e = find(b"tls-again").expect("next call emitted");
     assert_eq!(e.src_port as u64, c4_port, "next call has its own address");
 
-    // ── capture_loopback (DESIGN §3.7). Off: a data packet on the loopback
+    // ── capture_loopback (ADR-014). Off: a data packet on the loopback
     // device (127/8, the host's own address) is dropped before its verdict,
     // so none is cached. Packets only: TLS plaintext stays scoped by process
     // (a loopback socket's calls are emitted, without an address in
@@ -2338,7 +2376,7 @@ fn scope_programs_load_attach_and_hold() {
     // (udp_l3mdev_accept = 1). Off: none exported, counted, every socket
     // marked. On: captured. TCP: no close record once off (UDP has none).
     if !vrf_ok {
-        println!("LOOPBACK VRF SKIP (no vrf device type)");
+        skip_case("vrf", "no vrf device type (the vrf module is not available)");
     } else {
         let vrf_ifx = ifindex_of("pvrf");
         let vaddr = |port: u16| std::net::SocketAddr::from(([10, 212, 0, 1], port));
@@ -3142,10 +3180,10 @@ fn scope_programs_load_attach_and_hold() {
     println!("RUNTIME OK");
 }
 
-/// Go `crypto/tls` reads (DESIGN §3.5 "Go TLS reads") through the real
+/// Go `crypto/tls` reads (ADR-014 "Go TLS reads") through the real
 /// probes on a real Go binary, `tests/oracle/scope_go_tls.go` built with
-/// `CGO_ENABLED=0` at `PANOPTICON_GO_TLS` (default
-/// /home/ubuntu/b2/fix/scope_go_tls): every record captured whole over TLS
+/// `CGO_ENABLED=0` and named by `PANOPTICON_GO_TLS` (required): every
+/// record captured whole over TLS
 /// 1.3 and TLS 1.2 (AEAD and CBC), also when the reader's stack moved
 /// mid-read; no slots left after goroutine churn; slots of a process killed
 /// mid-read removed by the sweep; scoped in, scoped out, narrowed mid-read,
@@ -3156,8 +3194,7 @@ fn go_tls_reads() {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
     let _lab = LAB.lock().unwrap_or_else(|e| e.into_inner());
-    let fixture = std::env::var("PANOPTICON_GO_TLS")
-        .unwrap_or_else(|_| "/home/ubuntu/b2/fix/scope_go_tls".into());
+    let fixture = go_fixture();
     // A private copy: uprobes are per file, so other users of the fixture
     // never reach this test's probes.
     let bin = std::env::temp_dir().join(format!("goreads-{}", std::process::id()));
@@ -3625,7 +3662,7 @@ fn tls_probe_copies_emit_once() {
             true
         }
         Err(e) => {
-            println!("COPIES dedup unsupported: {e}");
+            skip_case("dedup", &format!("COPIES dedup unsupported: {e}"));
             false
         }
     };
@@ -3665,8 +3702,7 @@ fn tls_probe_copies_emit_once() {
     }
 
     // ── Go: the fixture's reads and unguarded writes
-    let fixture = std::env::var("PANOPTICON_GO_TLS")
-        .unwrap_or_else(|_| "/home/ubuntu/b2/fix/scope_go_tls".into());
+    let fixture = go_fixture();
     let bin = std::env::temp_dir().join(format!("gocopies-{me}"));
     std::fs::copy(&fixture, &bin).unwrap_or_else(|e| panic!("Go fixture {fixture}: {e}"));
     let elf = std::fs::read(&bin).unwrap();
@@ -3825,7 +3861,11 @@ fn tls_probe_copies_emit_once() {
     drop(glinks);
     drop(keep);
     std::fs::remove_file(&bin).unwrap();
-    println!("COPIES OK");
+    if supported {
+        println!("COPIES OK");
+    } else {
+        println!("COPIES OK (controls only: SKIP dedup)");
+    }
 }
 
 /// Delta review HIGH: an overlay file copied up after it was attached. A
@@ -3859,8 +3899,7 @@ fn tls_copied_up_file_attached_again() {
     let me = std::process::id();
 
     // ── the overlay: the fixture in the lower layer
-    let fixture = std::env::var("PANOPTICON_GO_TLS")
-        .unwrap_or_else(|_| "/home/ubuntu/b2/fix/scope_go_tls".into());
+    let fixture = go_fixture();
     let dir = std::env::temp_dir().join(format!("copyup-{me}"));
     let _ = Command::new("umount").arg(dir.join("m")).status();
     let _ = std::fs::remove_dir_all(&dir);
