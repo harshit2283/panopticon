@@ -40,7 +40,7 @@ use panopticon_common::{
     PENDING_CTL_OVERFLOW_USED, PENDING_CTL_USED, PENDING_HOLD_BYTES, PENDING_LISTENER_BUCKETS,
     TlsLibrary, pending_listener_bucket,
     scope::{
-        ACCEPTOR_LISTED, DROP_HEAD_CUT, DROP_HEAD_INCOHERENT, DROP_KTLS_PAYLOAD, DROP_LOOPBACK,
+        ACCEPTOR_LISTED, CGROUP_LEVELS, DROP_HEAD_CUT, DROP_HEAD_INCOHERENT, DROP_KTLS_PAYLOAD, DROP_LOOPBACK,
         DROP_NO_BASELINE, DROP_NOT_ELIGIBLE, DROP_OUT_OF_SCOPE, DROP_PENDING_ACCEPT,
         DROP_PENDING_DISCARDED, DROP_PENDING_OVERFLOW, DROP_PENDING_RACE, DROP_UNINIT,
         FLAG_BASELINE, FLAG_KTLS, FLAG_REPAIRED, FLAG_REUSED, FLAG_ROLE_CLIENT, FLAG_ROLE_SERVER,
@@ -642,9 +642,6 @@ fn current_tgid() -> u32 {
 fn pid_listed(tgid: u32) -> bool {
     unsafe { PID_FILTER.get(&tgid) }.is_some()
 }
-
-/// Ancestor levels checked against CGROUP_ALLOW (§3.2).
-const CGROUP_LEVELS: i32 = 16;
 
 /// Whether an ancestor (levels 1..16) of the socket's cgroup is selected.
 #[inline(always)]

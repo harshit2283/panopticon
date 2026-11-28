@@ -295,7 +295,11 @@ validated on x86_64 only and refused elsewhere.
   (paths relative to the cgroup2 root) and `[[pod_filter]]` (`namespace`
   plus `labels = { app = "…" }` or `name = "…"`, matched against this
   node's pods): capture the sockets of these cgroups and every cgroup
-  below them. A socket's cgroup is fixed when it is created, so this has
+  below them. The kernel checks a socket's ancestors 1 to 16 levels below
+  the cgroup2 root, so a `cgroup_filter` path deeper than 16 levels is
+  refused, and a pod whose directory is that deep is not captured (an
+  error, `reason="unusable"`); the root itself is refused (it would
+  select every process). A socket's cgroup is fixed when it is created, so this has
   none of the accept-time gaps of `pid_filter` below and is the primary
   selector. A pod's cgroup is its directory where kubelet makes it, and
   nowhere else: in a kubepods root at the top of the cgroup2 hierarchy
@@ -334,7 +338,8 @@ validated on x86_64 only and refused elsewhere.
   logged as a distinct error and counted as `reason="ambiguous"`, since
   only root can create those and neither can be told to be the real one
   (`reason="unusable"`: the one directory found could not be opened or
-  is not root's, or is group- or other-writable). The selected pods are
+  is not root's, or is group- or other-writable, or is deeper than 16
+  levels). The selected pods are
   resolved again on every pod change, so the error is logged once per pod
   and reason (at debug level after that, until the pod resolves), while
   the counter counts every resolution. Pods
