@@ -1,11 +1,12 @@
 #![allow(dead_code)]
 //! Regex-based PII prefilter.
 //!
-//! One `RegexSet` pass over the text finds which of the 16 patterns can
+//! One `RegexSet` pass over the text finds which of the 18 patterns can
 //! match (clean text stops here). Candidates are then validated: checksums
 //! (Luhn, Verhoeff, GSTIN, IBAN mod-97), number-plan rules (card IIN, NANP),
 //! and, for numbers that are only PII in context (bare 10-digit phones,
-//! passport numbers), a keyword just before the value. Overlapping
+//! passport numbers, IFSC codes, bank account numbers, lower-case PANs), a
+//! keyword just before the value. Overlapping
 //! candidates resolve to the longest, so one value yields one finding.
 //! Accuracy is measured against `tests/pii/corpus.jsonl` (`pii::accuracy`).
 
@@ -41,20 +42,27 @@ fn pattern_defs() -> Vec<(PiiCategory, String)> {
             PiiCategory::Email,
             r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}".into(),
         ),
+        // UPI handles are case-insensitive (`Alice@OKAXIS`).
         (
             PiiCategory::Upi,
-            format!(r"[a-zA-Z0-9][a-zA-Z0-9._-]*@(?:{UPI_HANDLES})\b"),
+            format!(r"[a-zA-Z0-9][a-zA-Z0-9._-]*@(?i:{UPI_HANDLES})\b"),
         ),
+        // Upper or lower case, not mixed (base64 and SKUs mix them).
         (
             PiiCategory::Gstin,
-            r"\b(?:0[1-9]|[12]\d|3[0-8]|97|99)[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b".into(),
+            r"\b(?:0[1-9]|[12]\d|3[0-8]|97|99)(?:[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]|[a-z]{5}\d{4}[a-z][1-9a-z]z[0-9a-z])\b"
+                .into(),
         ),
         (
             PiiCategory::Iban,
             r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b".into(),
         ),
         // 4th character is the holder type (P person, C company, ...).
-        (PiiCategory::Pan, r"\b[A-Z]{3}[ABCFGHJLPT][A-Z]\d{4}[A-Z]\b".into()),
+        // Lower case only after the word "pan" ([`validate`]).
+        (
+            PiiCategory::Pan,
+            r"\b(?:[A-Z]{3}[ABCFGHJLPT][A-Z]\d{4}[A-Z]|[a-z]{3}[abcfghjlpt][a-z]\d{4}[a-z])\b".into(),
+        ),
         (PiiCategory::PassportIn, r"\b[A-PR-WY][1-9]\d{5}[1-9]\b".into()),
         (PiiCategory::CreditCard, r"\b(?:\d[ -]*?){13,19}\b".into()),
         (
@@ -62,9 +70,10 @@ fn pattern_defs() -> Vec<(PiiCategory, String)> {
             r"\b[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}\b".into(),
         ),
         (PiiCategory::Ssn, r"\b\d{3}-\d{2}-\d{4}\b".into()),
+        // `91` without `+` (SMS and WhatsApp APIs) needs a phone word.
         (
             PiiCategory::PhoneIn,
-            r"(?:\+91[\s-]?|\b0|\b)[6-9]\d{4}[\s-]?\d{5}\b".into(),
+            r"(?:\+91[\s-]?|\b91[\s-]?|\b0|\b)[6-9]\d{4}[\s-]?\d{5}\b".into(),
         ),
         (
             PiiCategory::PhoneUs,
@@ -78,6 +87,15 @@ fn pattern_defs() -> Vec<(PiiCategory, String)> {
             PiiCategory::IpV4,
             r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b".into(),
         ),
+        // Bank branch code (4 letters, `0`, 6 letters or digits), after the
+        // word "ifsc".
+        (
+            PiiCategory::Ifsc,
+            r"\b(?:[A-Z]{4}0[A-Z0-9]{6}|[a-z]{4}0[a-z0-9]{6})\b".into(),
+        ),
+        // An Indian bank account number (9 to 18 digits), after an account
+        // word ([`ACCOUNT_WORDS`]).
+        (PiiCategory::BankAccountIn, r"\b\d{9,18}\b".into()),
     ]
 }
 
@@ -112,7 +130,7 @@ thread_local! {
     static LOCAL: Compiled = COMPILED.clone();
 }
 
-/// Fast regex-based PII scanner (16 patterns).
+/// Fast regex-based PII scanner (18 patterns).
 #[derive(Default)]
 pub struct RegexPrefilter;
 
@@ -141,17 +159,39 @@ impl RegexPrefilter {
 
     fn scan_with(compiled: &Compiled, text: &str) -> Vec<PiiEntity> {
         let matches = compiled.set.matches(text);
-        if !matches.matched_any() {
+        if !matches.matched_any() && !(1..text.len()).any(|i| glued_at(text.as_bytes(), i)) {
             return Vec::new();
         }
 
         let mut candidates: Vec<(usize, PiiEntity)> = Vec::new();
         for idx in matches.iter() {
             let (category, regex) = &compiled.patterns[idx];
-            for m in regex.find_iter(text) {
-                if !validate(*category, text, m.start(), m.end()) {
-                    continue;
+            let grouped = matches!(category, PiiCategory::CreditCard | PiiCategory::Iban);
+            let mut at = 0;
+            while let Some(m) = regex.find_at(text, at) {
+                let start = m.start();
+                let mut end = m.end();
+                at = end.max(start + 1);
+                if !validate(*category, text, start, end) {
+                    // A grouped number that fails its checksum may hold a
+                    // valid one: a shorter match, its trailing groups
+                    // dropped (`… 7519 EURO`, a card then `123`), or a later
+                    // one, its leading group dropped (`15 4111…`, a date
+                    // or quantity before the card).
+                    match grouped.then(|| shorter_valid(*category, text, start, end)) {
+                        Some(Some(e)) => {
+                            end = e;
+                            at = e;
+                        }
+                        _ => {
+                            if grouped {
+                                at = start + 1;
+                            }
+                            continue;
+                        }
+                    }
                 }
+                let m = &text[start..end];
                 if candidates.len() == Self::MAX_CANDIDATES {
                     // Not worth examining further: the whole field is one
                     // finding (the patterns not run yet saw none of it).
@@ -169,13 +209,25 @@ impl RegexPrefilter {
                     PiiEntity {
                         category: *category,
                         source: PiiSource::Regex,
-                        start: m.start(),
-                        end: m.end(),
+                        start,
+                        end,
                         confidence: 1.0,
-                        text: m.as_str().to_string(),
+                        text: m.to_string(),
                     },
                 ));
             }
+        }
+
+        Self::glued_candidates(compiled, text, &mut candidates);
+        if candidates.len() > Self::MAX_CANDIDATES {
+            return vec![PiiEntity {
+                category: candidates[0].1.category,
+                source: PiiSource::Regex,
+                start: 0,
+                end: text.len(),
+                confidence: 1.0,
+                text: text.to_string(),
+            }];
         }
 
         // One finding per value: longest candidate first, then pattern
@@ -221,6 +273,88 @@ impl RegexPrefilter {
     }
 }
 
+impl RegexPrefilter {
+    /// Values glued to the word before them, which `\b` does not separate
+    /// from a letter or `_` (`user_4111111111111111`, `tel9876543210`,
+    /// `SSN123-45-6789`: Redis keys, log text). Looked for on a copy with a
+    /// space before every digit that follows a letter or `_`, for the
+    /// categories whose checks still hold there: a card (Luhn and issuer),
+    /// a phone after a phone word (formatted or not: `id5d262792-0668` is
+    /// a UUID), and an SSN after the word "ssn". Only values that start at
+    /// such a digit are added (the others were found in the text itself).
+    fn glued_candidates(compiled: &Compiled, text: &str, candidates: &mut Vec<(usize, PiiEntity)>) {
+        let b = text.as_bytes();
+        if !(1..b.len()).any(|i| glued_at(b, i)) {
+            return;
+        }
+        // The copy, and where each inserted space is in it.
+        let mut copy = String::with_capacity(text.len() + 16);
+        let mut inserted: Vec<usize> = Vec::new();
+        for (i, c) in text.char_indices() {
+            if glued_at(b, i) {
+                inserted.push(copy.len());
+                copy.push(' ');
+            }
+            copy.push(c);
+        }
+        // Bytes before `g` in the copy that are in the text.
+        let back = |g: usize| g - inserted.partition_point(|&x| x < g);
+        for (idx, (category, regex)) in compiled.patterns.iter().enumerate() {
+            if !matches!(
+                category,
+                PiiCategory::CreditCard
+                    | PiiCategory::PhoneIn
+                    | PiiCategory::PhoneUs
+                    | PiiCategory::Ssn
+            ) {
+                continue;
+            }
+            for m in regex.find_iter(&copy) {
+                let starts_glued =
+                    m.start() > 0 && inserted.binary_search(&(m.start() - 1)).is_ok();
+                if !starts_glued
+                    || !validate(*category, &copy, m.start(), m.end())
+                    || !glued_context(*category, &copy, m.start())
+                {
+                    continue;
+                }
+                let (start, end) = (back(m.start()), back(m.end()));
+                if candidates.len() > Self::MAX_CANDIDATES {
+                    break;
+                }
+                candidates.push((
+                    idx,
+                    PiiEntity {
+                        category: *category,
+                        source: PiiSource::Regex,
+                        start,
+                        end,
+                        confidence: 1.0,
+                        text: text[start..end].to_string(),
+                    },
+                ));
+            }
+        }
+        copy.zeroize();
+    }
+}
+
+/// Whether the digit `b[i]` follows a letter or `_`, where `\b` sees no
+/// boundary ([`RegexPrefilter::glued_candidates`]).
+fn glued_at(b: &[u8], i: usize) -> bool {
+    i > 0 && b[i].is_ascii_digit() && (b[i - 1].is_ascii_alphabetic() || b[i - 1] == b'_')
+}
+
+/// The context a value glued to a word needs on top of [`validate`]
+/// ([`RegexPrefilter::glued_candidates`]).
+fn glued_context(category: PiiCategory, text: &str, start: usize) -> bool {
+    match category {
+        PiiCategory::PhoneIn | PiiCategory::PhoneUs => has_context(text, start, PHONE_WORDS),
+        PiiCategory::Ssn => has_context(text, start, &["ssn"]),
+        _ => true,
+    }
+}
+
 /// Checks a regex candidate must pass to count as PII.
 fn validate(category: PiiCategory, text: &str, start: usize, end: usize) -> bool {
     let m = &text[start..end];
@@ -252,6 +386,11 @@ fn validate(category: PiiCategory, text: &str, start: usize, end: usize) -> bool
             verhoeff_valid(&d) && !continues_digit_group(text, start, end)
         }
         PiiCategory::Gstin => gstin_valid(m),
+        PiiCategory::Pan => {
+            m.as_bytes()[0].is_ascii_uppercase() || has_word_context(text, start, "pan")
+        }
+        PiiCategory::Ifsc => has_context(text, start, &["ifsc"]),
+        PiiCategory::BankAccountIn => has_context(text, start, ACCOUNT_WORDS),
         PiiCategory::Iban => {
             let compact: String = m.chars().filter(|c| *c != ' ').collect();
             (15..=34).contains(&compact.len()) && iban_valid(&compact)
@@ -277,9 +416,70 @@ fn validate(category: PiiCategory, text: &str, start: usize, end: usize) -> bool
     }
 }
 
+/// The longest valid value of `category` (a card or an IBAN) that starts at
+/// `start` and ends before a separator inside the candidate `start..end`
+/// that failed validation, or None. Only group boundaries are tried, never
+/// a cut inside a run of digits: each extra try is another chance (one in
+/// ten for Luhn) for a random number to pass.
+fn shorter_valid(category: PiiCategory, text: &str, start: usize, end: usize) -> Option<usize> {
+    let b = &text.as_bytes()[start..end];
+    // The candidate read once: its digits or characters, and after how many
+    // of them each separator falls.
+    let mut chars: Vec<u8> = Vec::with_capacity(b.len());
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    for (i, &c) in b.iter().enumerate() {
+        if c == b' ' || c == b'-' {
+            if i > 0 && b[i - 1] != b' ' && b[i - 1] != b'-' {
+                cuts.push((i, chars.len()));
+            }
+        } else {
+            chars.push(if c.is_ascii_digit() { c - b'0' } else { c });
+        }
+    }
+    let found = cuts.iter().rev().find(|&&(_, n)| match category {
+        PiiCategory::CreditCard => {
+            let d = &chars[..n];
+            d.len() >= 13 && card_iin_valid(d) && luhn_valid(d)
+        }
+        PiiCategory::Iban => {
+            (15..=34).contains(&n) && {
+                let compact: String = text[start..end]
+                    .chars()
+                    .filter(|c| *c != ' ')
+                    .take(n)
+                    .collect();
+                iban_valid(&compact)
+            }
+        }
+        _ => false,
+    });
+    chars.zeroize();
+    found.map(|&(i, _)| start + i)
+}
+
 /// Words that mark a bare number as a phone number.
 const PHONE_WORDS: &[&str] = &[
     "phone", "mobile", "mob", "tel", "msisdn", "contact", "whatsapp", "cell", "sms", "otp",
+];
+
+/// Words that mark a bare number as a bank account number. Not `account`
+/// alone: `account_id` and `account` numbers are most often a service's
+/// own record ids.
+const ACCOUNT_WORDS: &[&str] = &[
+    "acct",
+    "a/c",
+    "acc_no",
+    "accno",
+    "account_no",
+    "accountno",
+    "account no",
+    "account_number",
+    "accountnumber",
+    "account number",
+    "bank_account",
+    "bankaccount",
+    "bank account",
+    "beneficiary",
 ];
 
 /// How far before a value to look for a context keyword.
@@ -297,6 +497,22 @@ fn has_context(text: &str, start: usize, words: &[&str]) -> bool {
     words
         .iter()
         .any(|w| lower.windows(w.len()).any(|x| x == w.as_bytes()))
+}
+
+/// [`has_context`] for one short word that must start a word (no letter
+/// just before it): `pan`, `pan_no`, `PAN number`, not `company`.
+fn has_word_context(text: &str, start: usize, word: &str) -> bool {
+    let window = &text.as_bytes()[start.saturating_sub(CONTEXT_WINDOW)..start];
+    let tail = match window.iter().rposition(u8::is_ascii_digit) {
+        Some(i) => &window[i + 1..],
+        None => window,
+    };
+    let lower = tail.to_ascii_lowercase();
+    let w = word.as_bytes();
+    lower
+        .windows(w.len())
+        .enumerate()
+        .any(|(i, x)| x == w && (i == 0 || !lower[i - 1].is_ascii_alphabetic()))
 }
 
 /// True if the match is one group of a longer grouped number
@@ -693,6 +909,55 @@ mod tests {
         // A GSTIN embeds a PAN; a spaced card contains Aadhaar-shaped groups.
         assert_eq!(pf.scan("27ABCPE1234F1ZB").len(), 1);
         assert_eq!(pf.scan("card 4111 1111 1111 1111").len(), 1);
+    }
+
+    /// A number next to a card or IBAN does not hide it (audit M-2).
+    #[test]
+    fn test_grouped_number_beside_a_value() {
+        let pf = prefilter();
+        let texts = |t: &str| {
+            pf.scan(t)
+                .iter()
+                .map(|e| (e.category, e.text.clone()))
+                .collect::<Vec<_>>()
+        };
+        let card = |s: &str| (PiiCategory::CreditCard, s.to_string());
+        assert_eq!(
+            texts("2024-01-15 4111111111111111"),
+            [card("4111111111111111")]
+        );
+        assert_eq!(
+            texts("qty 12 4111 1111 1111 1111"),
+            [card("4111 1111 1111 1111")]
+        );
+        assert_eq!(
+            texts("4111 1111 1111 1111 123 x"),
+            [card("4111 1111 1111 1111")]
+        );
+        assert_eq!(
+            texts("pay SA03 8000 0000 6080 1016 7519 EURO now"),
+            [(PiiCategory::Iban, "SA03 8000 0000 6080 1016 7519".into())]
+        );
+        // Only group boundaries are tried: no card inside a digit run.
+        assert!(texts("ref 94111111111111111").is_empty());
+        assert!(texts("1234 5678 9012 3456").is_empty());
+    }
+
+    /// Digit-dense fields: retrying after a failed card or IBAN stays
+    /// linear (every retry starts at a later word boundary).
+    #[test]
+    fn test_failed_grouped_numbers_scan_in_bounded_time() {
+        let pf = prefilter();
+        for unit in ["1 ", "4111 ", "12-", "GB82 WEST "] {
+            let text = unit.repeat(200 * 1024 / unit.len());
+            let t = std::time::Instant::now();
+            let _ = pf.scan(&text);
+            let took = t.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(2),
+                "{unit:?}: {took:?}"
+            );
+        }
     }
 
     /// A field packed with PII-shaped values (a crafted 200 KiB header of

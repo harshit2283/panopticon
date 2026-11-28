@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use panopticon_common::Direction;
 
-use super::{PiiEngine, is_credential_header, percent_decode};
+use super::{PiiEngine, decode, is_credential_header};
 use crate::config::PiiConfig;
 use crate::protocol::{L7Message, Protocol};
 
@@ -63,7 +63,8 @@ pub(crate) struct Score {
 
 impl Score {
     fn get(&self, t: &str) -> (f64, f64, f64) {
-        let c = &self.per_type[t];
+        let none = Counts::default();
+        let c = self.per_type.get(t).unwrap_or(&none);
         let p = if c.tp + c.fp == 0 {
             1.0
         } else {
@@ -129,8 +130,15 @@ fn snippet(text: &str, start: usize, end: usize) -> String {
 }
 
 pub(crate) fn score_corpus() -> Score {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/pii/corpus.jsonl");
-    let corpus = std::fs::read_to_string(path).expect("tests/pii/corpus.jsonl");
+    score_file(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tests/pii/corpus.jsonl"
+    ))
+}
+
+/// [`score_corpus`] on the labelled samples in `path` (same format).
+fn score_file(path: &str) -> Score {
+    let corpus = std::fs::read_to_string(path).expect(path);
     let verbose = std::env::var_os("PII_ACCURACY_VERBOSE").is_some();
     let engine = PiiEngine::new(&PiiConfig::default(), &[]);
 
@@ -143,13 +151,20 @@ pub(crate) fn score_corpus() -> Score {
     };
 
     for line in corpus.lines() {
-        let sample: Sample = serde_json::from_str(line).expect("corpus line");
+        let mut sample: Sample = serde_json::from_str(line).expect("corpus line");
         let mut msg = L7Message::new(Protocol::Http1, Direction::Ingress, 1);
-        // The text the agent scans, which label offsets refer to.
+        // The field as captured, which label offsets refer to (and the
+        // agent's findings too).
         let scanned = match sample.field.as_str() {
             "path" => {
+                // Path labels are on the percent-decoded query: placed on
+                // the bytes they were decoded from.
+                let view = decode::percent_view(&sample.text);
+                for l in &mut sample.labels {
+                    (l.start, l.end) = view.source(l.start, l.end);
+                }
                 msg.path = Some(sample.text.clone());
-                percent_decode(&sample.text)
+                sample.text.clone()
             }
             "header" => {
                 let name = sample.header.clone().expect("header name");
@@ -248,10 +263,12 @@ const GATE: &[(&str, f64, f64)] = &[
     ("AADHAAR", 0.98, 0.99),
     ("API_KEY", 0.99, 0.90),
     ("AWS_KEY", 0.99, 0.99),
+    ("BANK_ACCOUNT_IN", 0.99, 0.99),
     ("CREDIT_CARD", 0.99, 0.99),
     ("EMAIL", 0.99, 0.99),
     ("GSTIN", 0.99, 0.99),
     ("IBAN", 0.99, 0.99),
+    ("IFSC", 0.99, 0.99),
     ("IP_V4", 0.99, 0.99),
     ("JWT", 0.99, 0.99),
     ("PAN", 0.67, 0.99),
@@ -300,4 +317,24 @@ fn pii_accuracy() {
         "PII accuracy regressed:\n{}",
         failures.join("\n")
     );
+}
+
+/// The leak cases of the 2026-11-28 privacy audit and their hard
+/// negatives (`tests/pii/audit_cases.jsonl`, written by hand: encoded
+/// values, a number beside a card or IBAN, lower-case and `91`-prefixed
+/// Indian formats, IFSC and account numbers, values glued to a word). Every
+/// labelled value is found with its type and redacted, and no clean sample
+/// has a finding.
+#[test]
+fn pii_accuracy_audit_cases() {
+    let s = score_file(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tests/pii/audit_cases.jsonl"
+    ));
+    s.print();
+    for (t, c) in &s.per_type {
+        assert!(c.fp == 0 && c.fn_ == 0, "{t}: {} FP, {} FN", c.fp, c.fn_);
+    }
+    assert_eq!(s.clean_flagged, 0, "clean samples with a finding");
+    assert_eq!(s.survivors, 0, "labelled values surviving redaction");
 }

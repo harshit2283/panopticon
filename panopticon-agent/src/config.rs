@@ -280,6 +280,7 @@ pub struct AgentConfig {
     /// PII detection pipeline configuration.
     pub pii: PiiConfig,
     /// Allowlist of external PII service URL origins (e.g. "https://trusted-service.internal").
+    /// An `http://` service URL needs its `http://` origin listed here.
     pub pii_external_url_allowlist: Vec<String>,
 
     // ── Service graph ─────────────────────────────
