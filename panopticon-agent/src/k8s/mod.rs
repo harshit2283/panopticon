@@ -53,8 +53,17 @@ pub struct K8sMetadata {
     /// Per resource (pods, services): listed at least once.
     listed: [AtomicBool; 2],
     failing: [AtomicBool; 2],
+    /// Per resource: the API has not answered for the staleness bound
+    /// (`sync::SyncOptions::stale_after`); cleared by the next list.
+    stale: [AtomicBool; 2],
     watch_warned: [AtomicBool; 2],
     cap_warned: AtomicBool,
+    /// Pods of the last list with only IPv6 addresses (not named).
+    ipv6_only_pods: AtomicU64,
+    ipv6_warned: AtomicBool,
+    /// This agent's node (`NODE_NAME`): its pods are kept first past the
+    /// pod cap.
+    node: std::sync::OnceLock<Arc<str>>,
     failures: AtomicU64,
     api_base: String,
     /// The generation of every published index, for the scope publisher
@@ -72,8 +81,12 @@ impl K8sMetadata {
             synced: AtomicBool::new(false),
             listed: [AtomicBool::new(false), AtomicBool::new(false)],
             failing: [AtomicBool::new(false), AtomicBool::new(false)],
+            stale: [AtomicBool::new(false), AtomicBool::new(false)],
             watch_warned: [AtomicBool::new(false), AtomicBool::new(false)],
             cap_warned: AtomicBool::new(false),
+            ipv6_only_pods: AtomicU64::new(0),
+            ipv6_warned: AtomicBool::new(false),
+            node: std::sync::OnceLock::new(),
             failures: AtomicU64::new(0),
             api_base: api_base.to_string(),
             changed: tokio::sync::watch::channel(0).0,
@@ -103,6 +116,9 @@ impl K8sMetadata {
         match ApiClient::in_cluster(env) {
             Ok(client) => {
                 let meta = Self::new(client.base());
+                if let Some(node) = std::env::var("NODE_NAME").ok().filter(|n| !n.is_empty()) {
+                    meta.set_node(&node);
+                }
                 info!(
                     api = %client.base(),
                     relist_interval_secs = config.relist_interval.as_secs(),
@@ -161,7 +177,14 @@ impl K8sMetadata {
         self.synced.load(Ordering::Acquire)
     }
 
-    /// The pods last seen (all nodes).
+    /// Whether pod or service metadata is stale: the API has not answered
+    /// for the staleness bound. Pod names are then out of the index, and
+    /// `pod_filter` keeps the pods last seen.
+    pub fn is_stale(&self) -> bool {
+        self.stale.iter().any(|s| s.load(Ordering::Acquire))
+    }
+
+    /// The pods last seen (all nodes), kept while the metadata is stale.
     pub fn pods(&self) -> Vec<model::PodRecord> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         store.pods.values().cloned().collect()
@@ -170,6 +193,16 @@ impl K8sMetadata {
     /// Notified on every published index (pods or services changed).
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    /// This agent's node, whose pods are kept first past the pod cap.
+    pub fn set_node(&self, node: &str) {
+        let _ = self.node.set(Arc::from(node));
+    }
+
+    /// Pods of the last list that have only IPv6 addresses (not named).
+    pub fn ipv6_only_pods(&self) -> u64 {
+        self.ipv6_only_pods.load(Ordering::Relaxed)
     }
 
     /// API requests that failed so far.

@@ -98,7 +98,7 @@ older than 5.12). If it runs but captures nothing, check
 | `tolerations` | `[{operator: Exists}]` | Runs on every node, including tainted ones. |
 | `nodeSelector` / `affinity` | `{}` | Limit to a subset of nodes. |
 | `resources` | see §1 | |
-| `kubernetes.enabled` | `true` | Kubernetes identity: endpoints named `namespace/workload` (USER-GUIDE §5.6). Mounts the service account token and, with `rbac.create`, grants read-only `get/list/watch` on `pods` and `services` cluster-wide. `false`: no token, no ClusterRole, IP/DNS names only. |
+| `kubernetes.enabled` | `true` | Kubernetes identity: endpoints named `namespace/workload` (USER-GUIDE §5.6). Mounts the service account token and, with `rbac.create`, grants read-only `list/watch` on `pods` and `services` cluster-wide. `false`: no token, no ClusterRole, IP/DNS names only. |
 | `rbac.create` | `true` | Create the ClusterRole/ClusterRoleBinding for `kubernetes.enabled`. Set `false` to manage RBAC yourself. |
 | `serviceAccount.automountToken` | `false` | Mount the token even with `kubernetes.enabled=false`. |
 
@@ -109,15 +109,21 @@ agent's service account:
 rules:
   - apiGroups: [""]
     resources: ["pods", "services"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["list", "watch"]
 ```
 
 Nothing else is read or written. Each agent lists all pods and services
 every `relist_interval_secs` (default 300 s, pages of 500) and keeps one
 watch per resource open; on large clusters raise the interval via
-`agent.config` (`[kubernetes] relist_interval_secs = 900`). If the API is
-unreachable or access is denied, the agent logs a warning once and carries
-on with IP/DNS names.
+`agent.config` (`[kubernetes] relist_interval_secs = 900`; at least 5). If
+the API is unreachable or access is denied, the agent logs a warning once and
+carries on with IP/DNS names. The list is cluster-wide, not limited to the
+node (`spec.nodeName`), because the other end of a flow is usually a pod on
+another node and is named from this list. After an outage of twice the
+re-list interval (at least 60 s) pod names are dropped and, for the whole
+outage, `pod_filter` keeps capturing the pods it last selected (a reload may
+not change it meanwhile); `/readyz` and `panopticon_k8s_metadata_stale` say so
+(USER-GUIDE §5.6).
 
 Example `values-prod.yaml`:
 
@@ -242,6 +248,11 @@ journalctl -u panopticon -f
   release left pins behind, remove them: `rm -rf /sys/fs/bpf/panopticon`.
   The agent no longer needs the bpffs (`/sys/fs/bpf`) mount: the chart and
   the examples here no longer mount it.
+- **Newly refused settings**: `idle_connection_timeout_secs = 0`,
+  `tls_scan_interval_secs = 0` with TLS scanning on, and SIGHUP reloads
+  that change a setting the agent does not apply at runtime
+  (USER-GUIDE §4.2). The ClusterRole no longer grants `get` (unused).
+
 - **0.1.0 changed the kernel↔agent event format** (`DataEvent` gained
   `orig_len`, 4160 bytes) and several map types.
 - **After 0.1.0 the event format changed again**: `DataEvent` gained

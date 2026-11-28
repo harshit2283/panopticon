@@ -236,6 +236,10 @@ pub struct AgentConfig {
     pub max_events_per_sec: u64,
     /// Fixed worker pool size. Each worker drains a bounded channel.
     pub max_worker_count: usize,
+    /// `max_worker_count` as the file set it (None: the default, derived
+    /// from the CPUs available, which can change between a start and a
+    /// reload without the operator changing anything).
+    pub max_worker_count_set: Option<usize>,
     /// Per-worker bounded channel capacity, in events (queued in batches of
     /// up to 64 events / 64 KB). try_send drops if full. 4096 absorbs a
     /// ring shard drained in one burst; 1024 dropped 5% at 4K connections.
@@ -374,6 +378,7 @@ impl Default for AgentConfig {
 
             max_events_per_sec: 500_000,
             max_worker_count: num_cpus(),
+            max_worker_count_set: None,
             worker_channel_capacity: 4096,
             max_connections_tracked: 65_536,
             idle_connection_timeout: Duration::from_secs(30),
@@ -869,6 +874,7 @@ impl AgentConfigFile {
         }
         if let Some(v) = self.max_worker_count {
             base.max_worker_count = v;
+            base.max_worker_count_set = Some(v);
         }
         if let Some(v) = self.worker_channel_capacity {
             base.worker_channel_capacity = v;
@@ -1178,6 +1184,15 @@ fn validate_config(config: &AgentConfig) -> anyhow::Result<()> {
             "kubernetes.relist_interval_secs must be >= 5"
         ));
     }
+    if config.tls_scan_enabled && config.tls_scan_interval.is_zero() {
+        anyhow::bail!("tls_scan_interval_secs must be >= 1 (or tls_scan_enabled = false)");
+    }
+    if config.idle_connection_timeout.is_zero() {
+        anyhow::bail!(
+            "idle_connection_timeout_secs must be >= 1 (0 would evict every connection \
+             at every sweep)"
+        );
+    }
     Ok(())
 }
 
@@ -1226,7 +1241,168 @@ pub fn check_restart_only(running: &AgentConfig, new: &AgentConfig) -> Result<()
             "changing sampling_mode, sample_rate or head_only_bytes needs a restart".into(),
         );
     }
+    let unapplied = unapplied_changes(running, new);
+    if !unapplied.is_empty() {
+        return Err(format!(
+            "changing {} needs a restart (a reload applies only a stricter privacy mode, \
+             the cgroup / pod selection, capture_loopback, pid_filter_listener and \
+             [credentials])",
+            unapplied.join(", ")
+        ));
+    }
     Ok(())
+}
+
+/// A reload may not change `pod_filter` while Kubernetes metadata is stale
+/// (`stale`): it would resolve against labels the API has not confirmed
+/// for the whole outage. The running selection is kept until the API
+/// answers.
+pub fn check_pod_filter_reload(
+    running: &AgentConfig,
+    new: &AgentConfig,
+    stale: bool,
+) -> Result<(), String> {
+    if stale && running.pod_filter != new.pod_filter {
+        return Err(
+            "pod_filter cannot change while Kubernetes metadata is stale (the API \
+                    has not answered); the pods selected last stay captured. Retry once \
+                    the API answers"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// An output a privacy mode may forbid (`apply_privacy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    /// The raw dump (`capture_raw_path`): `full` only.
+    RawDump,
+    /// Per-request export (`json_export_path`, `log_events`, `[otlp]`):
+    /// not in `metrics_only`.
+    PerRequest,
+}
+
+impl Output {
+    pub fn allowed_in(self, mode: PrivacyMode) -> bool {
+        match self {
+            Output::RawDump => mode == PrivacyMode::Full,
+            Output::PerRequest => mode != PrivacyMode::MetricsOnly,
+        }
+    }
+}
+
+/// The settings `new` changes that a running agent does not pick up: the
+/// capture pipelines, outputs and background tasks are built from the
+/// startup config. Every field is listed (no `..`), so a new setting has to
+/// be sorted into applied or restart-only here.
+fn unapplied_changes(running: &AgentConfig, new: &AgentConfig) -> Vec<&'static str> {
+    let AgentConfig {
+        capture_enabled,
+        // Checked one by one in `check_restart_only` (their own messages).
+        pid_filter: _,
+        pod_cgroup_root: _,
+        cgroup2_path: _,
+        preaccept_hold_bytes: _,
+        sampling_mode: _,
+        sample_rate: _,
+        max_packet_bytes: _,
+        raise_packet_cap: _,
+        // Applied by a reload: the scope publisher (selection and scope
+        // options), the privacy gate (a stricter mode), the credential rules.
+        cgroup_filter: _,
+        pod_filter: _,
+        capture_loopback: _,
+        pid_filter_listener: _,
+        privacy_mode: _,
+        credential_patterns: _,
+        credential_builtin: _,
+        // `mask_credentials` is refused by the caller with its own message;
+        // `pii_redact_setting` is folded into `pii.redact` (below).
+        mask_credentials: _,
+        pii_redact_setting: _,
+        pii,
+        max_events_per_sec,
+        // Derived from the CPUs when not set: compared as the file set it.
+        max_worker_count: _,
+        max_worker_count_set,
+        worker_channel_capacity,
+        max_connections_tracked,
+        idle_connection_timeout,
+        tls_scan_enabled,
+        tls_scan_interval,
+        pii_external_url_allowlist,
+        graph,
+        kubernetes,
+        log_events,
+        json_export_path,
+        pii_audit_log_path,
+        otlp,
+        metrics_bind,
+        smoke_test,
+        max_body_bytes,
+        capture_raw_path,
+        capture_raw_max_bytes,
+        map_pin_path,
+    } = new;
+    let mut changed = Vec::new();
+    let mut cmp = |name: &'static str, a: String, b: String| {
+        if a != b {
+            changed.push(name);
+        }
+    };
+    macro_rules! fields {
+        ($($f:ident => $name:literal),* $(,)?) => {
+            $(cmp($name, format!("{:?}", running.$f), format!("{:?}", $f));)*
+        };
+    }
+    // An output the new mode forbids is closed by the privacy gate when the
+    // reload tightens the mode (and `apply_privacy` refuses it in the new
+    // file): what it was set to does not matter.
+    let mode = new.privacy_mode;
+    if Output::RawDump.allowed_in(mode) {
+        fields! {
+            capture_raw_path => "capture_raw_path",
+            capture_raw_max_bytes => "capture_raw_max_bytes",
+        }
+    }
+    if Output::PerRequest.allowed_in(mode) {
+        fields! {
+            log_events => "log_events",
+            json_export_path => "json_export_path",
+            otlp => "[otlp]",
+        }
+    }
+    fields! {
+        capture_enabled => "capture_enabled",
+        max_events_per_sec => "max_events_per_sec",
+        max_worker_count_set => "max_worker_count",
+        worker_channel_capacity => "worker_channel_capacity",
+        max_connections_tracked => "max_connections_tracked",
+        idle_connection_timeout => "idle_connection_timeout_secs",
+        tls_scan_enabled => "tls_scan_enabled",
+        tls_scan_interval => "tls_scan_interval_secs",
+        pii_external_url_allowlist => "pii_external_url_allowlist",
+        graph => "[graph]",
+        kubernetes => "[kubernetes]",
+        pii_audit_log_path => "pii_audit_log_path",
+        metrics_bind => "metrics_bind",
+        smoke_test => "smoke_test",
+        max_body_bytes => "max_body_bytes",
+        map_pin_path => "map_pin_path",
+    }
+    // `pii.redact` and `pii.mask_credentials` are derived from the mode
+    // (`apply_privacy`): a stricter mode is applied by the privacy gate,
+    // whatever they say. Under `full` the event export's redaction is the
+    // `redact` setting itself, which the running PII engine does not reload.
+    let mut pii_new = pii.clone();
+    pii_new.redact = running.pii.redact;
+    pii_new.mask_credentials = running.pii.mask_credentials;
+    let redact_changed = new.privacy_mode == PrivacyMode::Full && pii.redact != running.pii.redact;
+    if redact_changed || format!("{:?}", running.pii) != format!("{pii_new:?}") {
+        changed.push("[pii]");
+    }
+    changed
 }
 
 /// Make the config obey its privacy mode. Call once the config file and the
@@ -2219,5 +2395,104 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("relist_interval_secs"), "{err}");
+    }
+
+    /// L1: values that passed validation but broke the runtime: a
+    /// zero-length TLS rescan interval (the scanner's timer panics), a zero
+    /// idle timeout (every connection evicted every 10 ms), a relist
+    /// interval whose doubling overflows `Duration`.
+    #[test]
+    fn test_runtime_breaking_values_rejected() {
+        for (toml, key) in [
+            ("tls_scan_interval_secs = 0\n", "tls_scan_interval_secs"),
+            (
+                "idle_connection_timeout_secs = 0\n",
+                "idle_connection_timeout_secs",
+            ),
+        ] {
+            let err = load_config_from_str(toml)
+                .err()
+                .unwrap_or_else(|| panic!("{toml:?} accepted"))
+                .to_string();
+            assert!(err.contains(key), "{toml:?}: {err}");
+        }
+    }
+
+    /// R8/R9: values the runtime copes with stay accepted: a relist
+    /// interval past what the clock can add (the staleness bound
+    /// saturates), and a zero TLS rescan interval with the scanner off.
+    #[test]
+    fn test_large_relist_and_unused_scan_interval_accepted() {
+        let c = load_config_from_str("[kubernetes]\nrelist_interval_secs = 9223372036854775807\n")
+            .unwrap();
+        let opts = crate::k8s::SyncOptions::from_config(&c.kubernetes);
+        assert!(opts.stale_after >= c.kubernetes.relist_interval);
+        load_config_from_str("tls_scan_enabled = false\ntls_scan_interval_secs = 0\n").unwrap();
+    }
+
+    /// R1: `max_worker_count` left to its CPU-derived default does not
+    /// read as a change when the CPUs available differ at reload.
+    #[test]
+    fn test_reload_ignores_derived_worker_count() {
+        let mut running = reloadable("");
+        let mut new = reloadable("[privacy]\nmode = \"metrics_only\"\n");
+        running.max_worker_count = 3;
+        new.max_worker_count = 5;
+        assert_eq!(check_restart_only(&running, &new), Ok(()));
+        let set = reloadable("max_worker_count = 5\n");
+        let err = check_restart_only(&running, &set).unwrap_err();
+        assert!(err.contains("max_worker_count"), "{err}");
+    }
+
+    /// R2: a pod_filter change is refused while the metadata is stale.
+    #[test]
+    fn test_pod_filter_reload_refused_while_stale() {
+        let a = reloadable("[[pod_filter]]\nnamespace = \"a\"\nname = \"p\"\n");
+        let b = reloadable("[[pod_filter]]\nnamespace = \"b\"\nname = \"p\"\n");
+        assert!(check_pod_filter_reload(&a, &b, true).is_err());
+        assert_eq!(check_pod_filter_reload(&a, &b, false), Ok(()));
+        assert_eq!(check_pod_filter_reload(&a, &a, true), Ok(()));
+    }
+
+    fn reloadable(toml: &str) -> AgentConfig {
+        let mut c = load_config_from_str(toml).unwrap();
+        apply_privacy(&mut c).unwrap();
+        c
+    }
+
+    /// M4: a reload that changes a setting the running agent never applies
+    /// (pipelines are built from the startup config) is rejected, naming
+    /// it, instead of being reported "reloaded".
+    #[test]
+    fn test_reload_rejects_settings_it_cannot_apply() {
+        let running = reloadable("");
+        for (toml, key) in [
+            ("max_body_bytes = 1024\n", "max_body_bytes"),
+            ("[pii]\nmin_confidence = 0.9\n", "[pii]"),
+            ("log_events = true\n", "log_events"),
+            ("max_events_per_sec = 1000\n", "max_events_per_sec"),
+            ("[graph]\nenabled = false\n", "[graph]"),
+            ("[kubernetes]\nrelist_interval_secs = 60\n", "[kubernetes]"),
+            ("json_export_path = \"/tmp/x.jsonl\"\n", "json_export_path"),
+        ] {
+            let err = check_restart_only(&running, &reloadable(toml))
+                .err()
+                .unwrap_or_else(|| panic!("{toml:?} accepted"));
+            assert!(err.contains(key), "{toml:?}: {err}");
+        }
+    }
+
+    /// What a reload does apply passes: a stricter mode (which also
+    /// rewrites the derived `pii.redact`), the cgroup selection and the
+    /// credential rules.
+    #[test]
+    fn test_reload_accepts_what_it_applies() {
+        let running = reloadable("cgroup_filter = [\"a\"]\n[privacy]\nmode = \"full\"\n");
+        let new = reloadable(
+            "cgroup_filter = [\"b\"]\ncapture_loopback = true\n[privacy]\nmode = \"redacted\"\n\
+             [credentials]\npatterns = [\"tok_[a-z]+\"]\n",
+        );
+        assert_ne!(running.pii.redact, new.pii.redact);
+        check_restart_only(&running, &new).unwrap();
     }
 }

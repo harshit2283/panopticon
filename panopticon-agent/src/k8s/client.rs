@@ -87,7 +87,7 @@ impl ApiError {
                  (Helm: kubernetes.enabled=true) and not expired",
             ),
             ApiError::Status(403, _) => Some(
-                "RBAC denies access; the agent's service account needs get/list/watch on \
+                "RBAC denies access; the agent's service account needs list/watch on \
                  pods and services cluster-wide (Helm: rbac.create=true)",
             ),
             ApiError::Transport(_) => Some("the API server is not reachable from this node"),
@@ -233,12 +233,19 @@ impl ApiClient {
     /// Pages are requested `limit=500` without a resourceVersion (a
     /// consistent read), which keeps each response, and the memory needed
     /// to parse it, bounded regardless of cluster size.
+    ///
+    /// At most `cap` objects are kept, plus any past it that `keep_past_cap`
+    /// selects (this node's pods: few, and what `pod_filter` needs); the
+    /// rest are counted in the returned overflow, not accumulated.
     pub async fn list_all<T: DeserializeOwned>(
         &self,
         path: &str,
         field_selector: Option<&str>,
-    ) -> Result<(Vec<T>, String), ApiError> {
+        cap: usize,
+        keep_past_cap: impl Fn(&T) -> bool,
+    ) -> Result<(Vec<T>, String, u64), ApiError> {
         let mut items = Vec::new();
+        let mut overflow = 0u64;
         let mut cont: Option<String> = None;
         let mut pages = 0usize;
         loop {
@@ -255,14 +262,20 @@ impl ApiClient {
             let bytes = resp.bytes().await.map_err(transport)?;
             let page: ObjectList<T> =
                 serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))?;
-            items.extend(page.items);
+            for item in page.items {
+                if items.len() < cap || keep_past_cap(&item) {
+                    items.push(item);
+                } else {
+                    overflow += 1;
+                }
+            }
             pages += 1;
             match page.metadata.continue_token.filter(|c| !c.is_empty()) {
                 // A server that keeps returning tokens is broken; stop.
                 Some(c) if pages < 10_000 => cont = Some(c),
                 _ => {
                     let rv = page.metadata.resource_version.unwrap_or_default();
-                    return Ok((items, rv));
+                    return Ok((items, rv, overflow));
                 }
             }
         }

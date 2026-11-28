@@ -71,8 +71,9 @@ That exclusion assumes the capture lost nothing: a record lost to the
 capture can look like one past the cut. It is made only when the leg's
 /metrics (`--metrics PATH`, the file run_messaging.sh saves) shows every
 loss counter at zero: kernel ring drops, TCP reorder gaps, truncated
-captures, parser errors, and events dropped at the worker channel, the
-export queue or the rate limit (`LOSS_COUNTERS`, summed over labels). With no
+captures, parser errors, events dropped at the worker channel, the
+export queue or the rate limit, and records or state lost to a worker or
+reader restart (`LOSS_COUNTERS`, summed over labels). With no
 metrics file, an unreadable or absent counter, or any of them non-zero,
 nothing is excluded and every missing record counts as lost.
 
@@ -125,7 +126,8 @@ PARTITION_MAX_BYTES = 1 << 20
 LOSS_COUNTERS = ("kernel_ringbuf_drops_total", "tcp_reorder_gaps_total",
                  "capture_truncated_total", "drops_parser_error_total",
                  "events_dropped_total", "drops_channel_full_total",
-                 "drops_export_full_total", "drops_rate_limit_total")
+                 "drops_export_full_total", "drops_rate_limit_total",
+                 "drops_panic_total", "worker_restarts_total", "reader_restarts_total")
 
 
 def capture_lossless(path):

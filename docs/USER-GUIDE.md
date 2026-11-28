@@ -119,16 +119,16 @@ capture_enabled = true
 sampling_mode = "full"              # "full" | "connection_sample" | "head_only"
 # sample_rate = 0.1                 # connection_sample only, and required there
 # head_only_bytes = 4096            # head_only only (default 4096)
-max_events_per_sec = 500000         # user-space rate limit on records (a TCP packet is up to ceil(max_packet_bytes / 4096) records, 16 on a raised connection); excess is dropped and counted
+max_events_per_sec = 500000         # user-space rate limit on records (0 = unlimited) (a TCP packet is up to ceil(max_packet_bytes / 4096) records, 16 on a raised connection); excess is dropped and counted
 max_worker_count = 4                # default: number of CPUs
 worker_channel_capacity = 4096        # events queued per worker; excess is dropped and counted
 max_connections_tracked = 65536
-idle_connection_timeout_secs = 30
+idle_connection_timeout_secs = 30  # at least 1
 max_body_bytes = 4096               # body text kept per exchange for PII scan + export (max 65536)
 max_packet_bytes = 16384            # bytes captured per packet, in 4 KiB records (4096-65536); restart to change
 raise_packet_cap = true             # whole packets (64 KiB) on AMQP, Kafka, HTTP/2, gRPC, PostgreSQL, MySQL, Redis, DNS connections; restart to change
 tls_scan_enabled = true             # find OpenSSL/Go TLS libraries and attach uprobes
-tls_scan_interval_secs = 60
+tls_scan_interval_secs = 60        # at least 1 while tls_scan_enabled
 log_events = false
 json_export_path = "/var/lib/panopticon/events.jsonl"     # default: unset (off)
 pii_audit_log_path = "/var/lib/panopticon/pii-audit.jsonl" # default: unset (off)
@@ -600,8 +600,28 @@ back) needs a restart. It may also change `capture_loopback` and
 `pid_filter_listener`. A reload that narrows the selection (a cgroup or pod
 removed, `capture_loopback` turned off, `pid_filter_listener` from
 `"creator"` to `"acceptor"`) is reported applied only once nothing captured
-under the old scope can still leave the agent. Restart the agent for
-anything else. Unknown keys are ignored silently (except inside
+under the old scope can still leave the agent. It also applies changed
+`[credentials]` rules (§5.3). A reload that changes any other setting
+(`max_body_bytes`, `[pii]`, `[otlp]`, `[graph]`, `[kubernetes]`, an output
+path, a worker or rate setting, ...) is rejected with an error naming each
+such setting, and nothing in it is applied: restart the agent for those.
+The command-line overrides (`--json-export`, `--privacy-mode`, ...) apply
+to the reloaded file as at startup, except an output the reloaded mode
+forbids: a tightening closes it (§4.3), so `--capture-raw`, or
+`capture_raw_path` removed from the file, does not block `full` →
+`redacted`, nor do the per-request outputs block `metrics_only`. A reload
+that tightens the mode together with a change it does not apply is refused
+whole, the tightening included. `Config reloaded via SIGHUP` is logged only
+for a reload that was applied whole. While Kubernetes metadata is stale, a
+reload that changes `pod_filter` is refused (§5.6).
+
+**Upgrading:** settings newly refused, at startup or by a reload:
+`idle_connection_timeout_secs = 0` (it evicted every connection at every
+sweep), `tls_scan_interval_secs = 0` with `tls_scan_enabled` on (the
+scanner's timer panicked), and a SIGHUP reload that changes any setting it
+does not apply (previously accepted, logged as reloaded, and ignored).
+`max_worker_count` left out of the file is not compared on reload (its
+default follows the CPUs available). Unknown keys are ignored silently (except inside
 `[privacy]` and `[capture]`, where they are an error), so check spelling.
 
 ### 4.3 Privacy modes
@@ -1602,7 +1622,7 @@ leave the node, use `metrics_only`.
 | Endpoint | Purpose |
 |---|---|
 | `/healthz` | 200 while the process is up (liveness) |
-| `/readyz` | 200 once eBPF programs are attached; 503 during shutdown, and for good after capture was stopped by a failed scope publication (the agent stays up, disarmed; restart it). The body also counts caught worker panics, if any |
+| `/readyz` | 200 once eBPF programs are attached; 503 during shutdown, and for good after capture was stopped by a failed scope publication (the agent stays up, disarmed; restart it). The body also counts caught worker panics and worker or ring-reader restarts, if any, and says when Kubernetes metadata is stale (§5.6) |
 | `/metrics` | Prometheus text format |
 | `/debug/state` | JSON counters (no traffic content) |
 
@@ -1615,6 +1635,10 @@ leave the node, use `metrics_only`.
 | `panopticon_kernel_ringbuf_drops_total` | Lost in the kernel: the agent did not drain the ring buffer fast enough. Give it more CPU |
 | `panopticon_drops_channel_full_total` | Parser workers falling behind (bursts or too little CPU) |
 | `panopticon_worker_panics_total` | Parser or PII steps that panicked on captured data. The step is skipped (a parser panic closes that connection) and the worker keeps running. Any increase is a bug: please report it |
+| `panopticon_worker_restarts_total` | Workers that panicked outside those steps (counted here only, not in `panopticon_worker_panics_total`): the rest of that batch and the records the worker's reorder window held are dropped (`panopticon_drops_panic_total`) and the worker restarts with empty connection state, its connections continuing as joined late. Any increase is a bug: please report it |
+| `panopticon_reader_restarts_total` | Ring-buffer drain threads that panicked and were restarted (after a backoff of 100 ms, doubling to 5 s). Any increase is a bug: please report it |
+| `panopticon_drops_panic_total` | Records lost to a worker or ring-reader panic: the rest of the worker's batch (the panicking record included), its reorder window's held records, and a reader's records not yet handed to a worker. Also in `panopticon_events_dropped_total` |
+| `panopticon_k8s_metadata_stale` | 1 while pod or service metadata is stale (the Kubernetes API has not answered for twice the re-list interval): their names are dropped; for pods, `pod_filter` keeps the pods last selected (§5.6) |
 | `panopticon_drops_export_full_total` | Parsed exchanges the JSON writer could not keep up with (slow disk) |
 | `panopticon_drops_parser_error_total` | Streams a parser gave up on |
 | `panopticon_tcp_segments_ignored_total` | TCP segments not parsed: retransmissions of bytes already parsed (normal on lossy links), or segments and RSTs outside the connection's sequence window (forged, or stale). Only the next expected bytes of each direction reach the parsers, once |
@@ -1772,17 +1796,33 @@ Details worth knowing:
 - When a pod IP is reused, the new pod's name applies as soon as the API
   reports it (seconds with `watch = true`; up to `relist_interval_secs`
   without). Kubernetes names are not held by `identity_cache_ttl_secs`.
-- Only IPv4 addresses are mapped (like capture itself).
+- Only IPv4 addresses are mapped (like capture itself); when pods have
+  only IPv6 addresses, one info line says how many are not named.
 - If the API is unreachable or access is denied, the agent logs one warning
   (with an RBAC hint for 401/403), keeps retrying in the background, and
   endpoints keep DNS/IP names; startup is never delayed. Names already
   learned are dropped after twice the re-list interval (at least 60 s)
-  without an answer, since pod IPs get reused.
+  without an answer, since pod IPs get reused. The pods themselves are
+  kept for `pod_filter`: for the whole outage, however long, it goes on
+  capturing the pods it last selected (including one whose labels changed
+  meanwhile, or one deleted meanwhile whose cgroup is gone), a pod that
+  starts during it is not captured until the API answers, and a reload
+  that changes `pod_filter` is refused (the selection stays as it was).
+  That state is logged as an error, shown in the `/readyz` body (the agent
+  stays ready) and in `panopticon_k8s_metadata_stale` (1 while pod or
+  service metadata is stale); the next successful list ends it.
 - Each agent lists every pod and service in the cluster (pages of 500) once
-  per `relist_interval_secs`, and holds one watch per resource. Memory is on
-  the order of 1 KB per pod (estimated, not measured); at most 200,000 pods
-  and 100,000 services are indexed.
-- Needs `get`/`list`/`watch` on `pods` and `services` and a mounted service
+  per `relist_interval_secs`, and holds one watch per resource: the list is
+  not limited to the node, since the other end of a flow is named from it.
+  Memory is on the order of 1 KB per pod (estimated, not measured); at most
+  200,000 pods and 100,000 services are kept. Past the pod cap every pod
+  of the node is kept, and the other nodes' pods first listed (the API
+  server lists in `namespace/name` order); a watch event then admits a
+  new pod of this node in place of another node's, while another node's
+  new pod waits for the next re-list. What is left out is counted and
+  logged once. When two live pods created in the same second
+  claim one IP, the greater `namespace/name` owns it.
+- Needs `list`/`watch` on `pods` and `services` and a mounted service
   account token; the Helm chart sets both up (`kubernetes.enabled`, see
   [`DEPLOYMENT.md`](DEPLOYMENT.md)).
 
@@ -1805,7 +1845,7 @@ real cluster.
 | HTTP/2 or gRPC over TLS shows no path, status or headers | Expected: every TLS connection starts latched, so HTTP/2 and gRPC over TLS export timing, sizes and addresses only (Redis and AMQP over TLS lose their text too, and PostgreSQL and MySQL keep the statement keyword only; [§5.3](#53-what-gets-redacted)). HTTP/1.1 and Kafka over TLS are decoded, with TLS rules (an HTTP/1.1 path with a credential word withheld) and an integrity limit (§5.3). DNS is never parsed over TLS. |
 | Each exchange appears twice | Both ends of the connection run on this node: each end's socket is captured (two views). The two records are alike in the JSON export: without NAT between the ends they carry the same addresses, ports and direction, and differ only in timestamp and latency (by microseconds). Select one side with `pid_filter` or `cgroup_filter`. |
 | Event log empty after restart | `--json-export` truncates the file at startup; copy it before restarting. |
-| `Kubernetes API unavailable` warning, no `src_workload` | `hint` in the log line names the cause: 403 = the ClusterRole lacks `get/list/watch` on pods/services (`rbac.create=true`), 401 = token not mounted or rejected. Endpoints keep IP names meanwhile (§5.6). |
+| `Kubernetes API unavailable` warning, no `src_workload` | `hint` in the log line names the cause: 403 = the ClusterRole lacks `list/watch` on pods/services (`rbac.create=true`), 401 = token not mounted or rejected. Endpoints keep IP names meanwhile (§5.6). |
 
 ## 7. Limits worth knowing
 

@@ -210,7 +210,8 @@ except Exception as e:
 open(out, "w").write(text)
 names = ["capture_truncated_total", "kernel_ringbuf_drops_total", "events_dropped_total",
          "tcp_reorder_gaps_total", "tcp_segments_ignored_total", "drops_parser_error_total",
-         "drops_channel_full_total", "drops_export_full_total", "drops_rate_limit_total"]
+         "drops_channel_full_total", "drops_export_full_total", "drops_rate_limit_total",
+         "drops_panic_total", "worker_restarts_total", "reader_restarts_total"]
 total = dict.fromkeys(names, 0)
 for line in text.splitlines():
     m = re.match(r"panopticon_(\w+?)(?:\{.*\})? (\S+)$", line)

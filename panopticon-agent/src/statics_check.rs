@@ -20,6 +20,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "tests and scope-test-hooks builds only: the test oracle of socket writes, \
          what revoked gates refused, and OTLP exports",
     ),
+    (
+        "test_hooks.rs",
+        "PANICS",
+        "armed test panic points, by point and gate (unit tests and scope-test-hooks builds only)",
+    ),
     ("main.rs", "GLOBAL", "the global allocator"),
     (
         "narrowing_tests.rs",
