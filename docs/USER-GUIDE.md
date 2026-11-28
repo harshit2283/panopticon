@@ -1855,21 +1855,40 @@ opens the converted file directly. Captured events hold application payload
 only, so the converter writes each one as a raw IPv4 packet (no Ethernet
 header) with a TCP or UDP header built from the event's addresses, ports and
 direction, and TCP sequence numbers that run per connection and direction.
-Wireshark's dissectors therefore see ordinary cleartext traffic: HTTP inside
-TLS shows as HTTP, and *Analyze → Follow → TCP Stream* shows each
-connection's requests and responses in order. Details:
+Wireshark's dissectors therefore see ordinary cleartext traffic:
+HTTP inside TLS shows as HTTP, and *Analyze → Follow → TCP Stream* shows
+each connection's requests and responses in order, once. Details:
 
+- When both ends of a TCP connection run on the node (loopback, pod to pod,
+  pod to a host process) and both are in scope, the agent captures every
+  segment twice: leaving one socket and arriving at the other. The pcap
+  writes such a connection once, from one socket's view, both directions:
+  the view with more captured bytes, the client's when they are equal
+  (the two views are recognised by a segment both report with the same
+  addresses and sequence number, so a connection whose two ends see
+  different addresses, through NAT, is written twice).
+  Bytes only the other socket captured (when its view lost fewer records)
+  are not in the pcap; the raw capture and its JSON decode keep both views.
+  A connection with one end off the node, or out of scope, has one view and
+  is written as captured. UDP datagrams are written once per socket that
+  captured them, so node-local UDP appears twice.
 - TLS connections captured through OpenSSL or Go appear as their
   **plaintext**, under the connection's real addresses once the agent learned
   them. Packets of the same connection seen on the wire (the ciphertext) are
-  left out, and when both ends run on the node only the server's view (the
-  end with the lower port) is kept. A TLS connection whose addresses were
-  never seen is shown as `127.0.0.1:<port> → 127.0.0.2:443`.
+  left out, and when both ends run on the node only the server's plaintext
+  view (the end with the lower port) is kept. A TLS connection whose
+  addresses were never seen is shown as `127.0.0.1:<port> → 127.0.0.2:443`.
 - Bytes that were not captured (beyond `max_packet_bytes` of one packet or
   16 KiB of one TLS read or write, see below) show as gaps ("previous segment not
   captured"), not as corrupted streams.
 - Packets carry no handshake (SYN/FIN), so Wireshark marks the first one of
-  each connection "previous segment not captured"; that is expected.
+  each connection "previous segment not captured" or "ACKed unseen
+  segment"; that is expected.
+- tshark 2.x (RHEL 8) reassembles the streams, but its HTTP dissector
+  waits for a body on a request that has a `Content-Type` and no
+  `Content-Length` (a GET with a `Content-Type` header, say), so such
+  requests and the ones after them on the connection are not decoded as
+  HTTP; Follow TCP Stream shows them. tshark 3 and later decode them.
 - Timestamps are the kernel's monotonic clock (time since boot), so dates
   show as January 1970; the intervals between packets are real.
 - The pcap is created owner-only (`0600`), like the capture.

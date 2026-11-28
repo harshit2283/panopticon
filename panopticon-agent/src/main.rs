@@ -160,8 +160,12 @@ async fn main() -> Result<()> {
 
     #[cfg(unix)]
     if let (Some(input), Some(out)) = (&args.decode_capture, &args.pcap) {
-        let (records, skipped) = export::pcap::convert_file(input, out)?;
-        eprintln!("wrote {records} packets to {out} ({skipped} events without payload skipped)");
+        let c = export::pcap::convert_file(input, out)?;
+        eprintln!(
+            "wrote {} packets to {out} ({} records of the second socket of node-local \
+             connections and {} events without payload or with TLS ciphertext left out)",
+            c.packets, c.duplicates, c.skipped
+        );
         return Ok(());
     }
 
