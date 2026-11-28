@@ -129,6 +129,10 @@ production-hardened compliance platform.
   in-scope sockets' large packets (exported subject to the privacy mode
   and body cap); HTTP/1.1 throughput at 200 KB bodies is unchanged
   (BENCHMARKS.md, "Per-connection packet cap").
+  A `pid_filter` process leaves the filter when its main thread exits
+  while other threads go on (`pthread_exit()` from `main`, `execve()`
+  from another thread): its later connections and TLS calls are not
+  captured (fails closed; from kernel semantics, not measured).
   `pid_filter`, under the default `pid_filter_listener = "acceptor"`,
   holds the bytes a connection receives before `accept()` returns in the
   kernel and sends them, from offset 0, once a listed process accepts it

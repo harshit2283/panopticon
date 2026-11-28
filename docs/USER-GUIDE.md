@@ -351,8 +351,8 @@ validated on x86_64 only and refused elsewhere.
 - `pid_filter = [1234, ...]`: capture only these processes (PIDs as the
   node sees them, i.e. in the host PID namespace; at most 4096, not empty,
   no 0). The agent refuses `pid_filter` unless it runs in the host PID
-  namespace (`hostPID: true`, `docker run --pid=host`). A client connection is selected by the process that created its
-  socket; an accepted (server) connection as `pid_filter_listener` says,
+  namespace (`hostPID: true`, `docker run --pid=host`). A client
+  connection is selected by the process that created its socket; an accepted (server) connection as `pid_filter_listener` says,
   below. `pid_filter` is the secondary, best-effort selector. Its limits:
   - It is restart-only (a reload that changes it is rejected), and it
     names PIDs, not programs: processes started after the agent,
@@ -360,6 +360,11 @@ validated on x86_64 only and refused elsewhere.
     helpers) and a listed process that restarts, have new PIDs and are
     **not** captured. The filter does not follow process trees: list them
     and restart the agent, or select by cgroup or pod.
+  - A listed process leaves the filter when its main thread exits, even if
+    other threads go on: after `pthread_exit()` from `main`, or an
+    `execve()` from another thread (the kernel ends the old main thread),
+    its new connections and TLS calls are not captured. This fails closed
+    (less capture, never another process).
   - A connection a process accepted is selected by `pid_filter_listener`:
     - `"acceptor"` (the default): only if a listed process `accept()`ed
       it. A listening socket of a listed process selects nothing that an
