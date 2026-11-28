@@ -16,10 +16,10 @@ echo "Downloading kernel ${VERSION}..."
 
 # Restrict to expected matrix versions.
 case "$VERSION" in
-    5.4|5.14|5.15|6.1|6.8) ;;
+    5.4|5.10|5.14|5.15|6.1|6.8) ;;
     *)
         echo "Unknown kernel version: $VERSION"
-        echo "Supported versions: 5.4, 5.14, 5.15, 6.1, 6.8"
+        echo "Supported versions: 5.4, 5.10, 5.14, 5.15, 6.1, 6.8"
         exit 1
         ;;
 esac
