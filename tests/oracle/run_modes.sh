@@ -177,7 +177,7 @@ for mode in $MODES; do
     "$AGENT" --privacy-mode full --decode-capture "$D/raw.pncap" --pcap "$D/raw.pcap"
     if [[ ${TSHARK:-} != skip ]]; then
       reqs=$(tshark -r "$D/raw.pcap" -Y 'http.request' 2>/dev/null | wc -l)
-      echo "tshark: $reqs HTTP requests decoded from the pcap (TC and TLS plaintext)"
+      echo "tshark: $reqs HTTP requests decoded from the pcap (cgroup_skb packets and TLS plaintext)"
       [[ $reqs -ge $N ]] || { echo "FAIL: tshark decoded fewer than $N requests"; status=1; }
     fi
   fi

@@ -17,6 +17,9 @@ one claim and must fail with its own message:
   otlp_leak              a planted value in the OTLP spans (redacted): fails
   otlp_missing           no OTLP spans file (redacted): fails
   otlp_no_requests       OTLP spans that carry no request: fails
+  otlp_tls_leg_lost      OTLP spans for the http leg only (the legs share
+                         request ids, so a distinct-id count passed): fails
+  log_events_one_view    --log-events lines from one view only: fails
   log_events_missing     no --log-events lines (redacted): fails
   log_events_leak        a planted value in a --log-events line: fails
   export_view_lost       the http leg exported from one socket only: fails
@@ -100,7 +103,7 @@ def build(mode, d):
     w("agent.log", log)
     w("agent.jsonl", [json.dumps(e) for e in export])
     w("otlp.bin", [f"\x0a\x10panopticon.path\x12/x?id={t['id']}&contact=<EMAIL>"
-                   for ts in truth.values() for t in ts])
+                   for ts in truth.values() for t in ts for view in range(2)])
     if mode == "full":
         raw = [v for ts in truth.values() for t in ts
                for k in ("body_pii", "query_pii", "header_pii", "secrets") for v in t[k]]
@@ -188,7 +191,12 @@ CASES = [
      "planted values in OTLP spans"),
     ("otlp_missing", "redacted", edit("otlp.bin", lambda ls: None), "OTLP spans (otlp.bin) missing"),
     ("otlp_no_requests", "redacted", edit("otlp.bin", lambda ls: ["panopticon.method GET"]),
-     "OTLP spans (otlp.bin) carries 0/"),
+     "OTLP spans (otlp.bin) carries 0 request records"),
+    ("otlp_tls_leg_lost", "redacted",
+     edit("otlp.bin", lambda ls: ls[:len(ls) // 2]), "OTLP spans (otlp.bin) carries 40 request records for 80"),
+    ("log_events_one_view", "full",
+     edit("agent.log", lambda ls: [l for i, l in enumerate(ls) if "L7Message" not in l or i % 2 == 0]),
+     "--log-events lines carries 40 request records for 80"),
     ("log_events_missing", "redacted", edit("agent.log", lambda ls: [l for l in ls if "L7Message" not in l]),
      "--log-events lines missing"),
     ("log_events_leak", "redacted",

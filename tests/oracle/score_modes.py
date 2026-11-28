@@ -145,10 +145,15 @@ for name, data in sinks.items():
     # OTLP and --log-events carry each request's path: a sink that is
     # required must carry (nearly) every request, or its cleanliness
     # proves nothing.
+    # The http and tls legs share request ids (q0..), so count occurrences
+    # against requests x views: one leg or one view missing falls short.
     if name in ("OTLP spans (otlp.bin)", "--log-events lines") and name in must_exist:
-        hit = len(ids & truth_ids)
-        if hit < min_recall * len(truth_ids):
-            failures.append(f"{name} carries {hit}/{len(truth_ids)} requests, below {min_recall:.0%}")
+        hit = sum(1 for i in ID_RE.findall(data) if i in truth_ids)
+        want_ids = sum(LEGS[leg] * len(ts) for leg, ts in truth.items())
+        print(f"  {name:22s} request-id occurrences {hit} for {want_ids} requests x views")
+        if hit < min_recall * want_ids:
+            failures.append(f"{name} carries {hit} request records for {want_ids} requests x views, "
+                            f"below {min_recall:.0%}")
 
 # Export recall: truth requests exported in every view.
 export = sinks["export (agent.jsonl)"]
