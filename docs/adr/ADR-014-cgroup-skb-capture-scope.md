@@ -118,9 +118,10 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
   The hold does not cover data carried by the handshake itself (TCP Fast
   Open, data on the final ACK). It is off when its program does not
   load or install (pre-accept bytes dropped, `pre-accept hold
-  unavailable` logged); without the accept hook (loaded in neither
-  variant, or not attached) it is off too, and `"acceptor"` selects no
-  accepted connection at all. A third packet, the
+  unavailable` logged). The accept hook is required by `pid_filter`:
+  when it loads in neither variant or does not attach, the agent refuses
+  to start rather than run with `"acceptor"` selecting no accepted
+  connection. A third packet, the
   budget or option memory spent, and the race at release are counted
   (`pending_overflow`, `pending_race`); a held packet's bytes past 4 KiB
   are a cut (`panopticon_capture_truncated_total`). What leaves the node

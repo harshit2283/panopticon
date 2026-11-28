@@ -206,7 +206,9 @@ pub fn load_check(ebpf: &mut Ebpf, setup: &ScopeSetup) -> Result<LoadReport> {
         Err(e) if restricted => {
             return Err(e.context(format!(
                 "refusing {settings}: every mode except unscoped full needs the kTLS \
-                 key-install marker"
+                 key-install marker, an fentry program that calls bpf_sk_storage_get \
+                 (upstream 5.11+, or a distro kernel with it backported, such as RHEL 8 \
+                 and 9); unscoped full runs on 5.8+"
             )));
         }
         Err(e) => {
@@ -218,13 +220,7 @@ pub fn load_check(ebpf: &mut Ebpf, setup: &ScopeSetup) -> Result<LoadReport> {
     let accept = [ACCEPT4, ACCEPT2]
         .into_iter()
         .find(|p| load_program(ebpf, p, Some("inet_csk_accept")).is_ok());
-    if accept.is_none() && setup.mode & SCOPE_SEL_PID != 0 {
-        warn!(
-            "fexit inet_csk_accept loads in neither variant: pid_filter uses socket creators \
-             only, so it selects no accepted connection under pid_filter_listener = \
-             \"acceptor\" (the default)"
-        );
-    }
+    require_accept_hook(setup.mode, accept)?;
     // The pre-accept hold: pid_filter with a budget and the accept hook
     // that releases it. Optional: without it, bytes a server receives
     // before accept() are dropped (DESIGN §3.1).
@@ -289,6 +285,26 @@ pub fn load_check(ebpf: &mut Ebpf, setup: &ScopeSetup) -> Result<LoadReport> {
         hold,
         hold_backstop,
     })
+}
+
+/// `pid_filter` needs fexit `inet_csk_accept` in one of its variants: it
+/// records an accepted socket's acceptor, and without it no accepted
+/// connection is ever selected under `pid_filter_listener = "acceptor"`
+/// (the default, and a reload may switch to it). Refused rather than
+/// started blind. The hook calls bpf_sk_storage_get and
+/// bpf_get_socket_cookie from a tracing program: upstream 5.12+, or a
+/// distro kernel with both backported.
+fn require_accept_hook(mode: u64, accept: Option<&str>) -> Result<()> {
+    if accept.is_none() && mode & SCOPE_SEL_PID != 0 {
+        bail!(
+            "refusing pid_filter: fexit inet_csk_accept loads in neither variant ({ACCEPT4}, \
+             {ACCEPT2}), so no accepted connection could be selected under \
+             pid_filter_listener = \"acceptor\" (the default, and a reload may switch to it). \
+             The hook needs bpf_sk_storage_get and bpf_get_socket_cookie in tracing programs: \
+             upstream 5.12+, or a distro kernel with them backported (RHEL 8, RHEL 9)"
+        );
+    }
+    Ok(())
 }
 
 /// Load the kTLS key-install markers ([`SOL_TLS_MARKERS`]): the programs to
@@ -874,7 +890,8 @@ pub fn attach_disarmed(
         order.extend(report.markers.iter().map(|&p| (p, restricted)));
     }
     order.extend([(SKB_INGRESS, true), (SKB_EGRESS, true)]);
-    order.extend(report.accept.map(|p| (p, false)));
+    // Required by pid_filter (require_accept_hook): never started blind.
+    order.extend(report.accept.map(|p| (p, setup.mode & SCOPE_SEL_PID != 0)));
     if report.hold_backstop {
         order.push((TCP_DESTROY, false));
     }
@@ -1522,6 +1539,23 @@ pub fn remove_stale_legacy(ebpf: &Ebpf, cgroup: &File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// pid_filter without the accept hook is refused, naming the hook and
+    /// the kernel it needs; other modes, or the hook present, pass.
+    #[test]
+    fn pid_filter_needs_the_accept_hook() {
+        let e = require_accept_hook(SCOPE_SEL_PID, None).unwrap_err().to_string();
+        assert!(
+            e.contains("refusing pid_filter") && e.contains("inet_csk_accept") && e.contains("5.12"),
+            "{e}"
+        );
+        let e = require_accept_hook(SCOPE_SEL_PID | SCOPE_SAMPLE, None).unwrap_err();
+        assert!(e.to_string().contains("refusing pid_filter"));
+        assert!(require_accept_hook(SCOPE_SEL_PID, Some(ACCEPT4)).is_ok());
+        for mode in [0, SCOPE_SEL_CGROUP, SCOPE_SAMPLE, SCOPE_HEAD] {
+            assert!(require_accept_hook(mode, None).is_ok(), "{mode}");
+        }
+    }
 
     /// K-3: pid_filter is refused outside the host PID namespace, naming
     /// both namespaces and the fix.

@@ -149,9 +149,9 @@ production-hardened compliance platform.
   closed.
   It does not hold data carried by the handshake (TCP Fast Open). It is
   off when its program does not load or install (pre-accept bytes
-  dropped, `pre-accept hold unavailable` logged); without the accept
-  hook (loaded in neither variant, or not attached) it is off and
-  `"acceptor"` selects no accepted connection at all. Bytes past
+  dropped, `pre-accept hold unavailable` logged). The accept hook it
+  depends on is required: `pid_filter` refuses to start when it loads in
+  neither variant or does not attach. Bytes past
   those limits are dropped and counted (`pending_overflow`,
   `pending_race`; a held packet's bytes past 4 KiB in
   `panopticon_capture_truncated_total`). When a connection's first bytes
@@ -196,7 +196,14 @@ production-hardened compliance platform.
 ## Partial
 
 - Linux kernel support:
-  - 5.8+ is the supported floor. The messaging, protocol and TLS oracles
+  - 5.8+ is the supported floor for unscoped capture. The restricted
+    modes need more: every one needs the kTLS key-install marker (an
+    fentry program calling `bpf_sk_storage_get`, upstream 5.11+), and
+    `pid_filter` also the accept hook (fexit `inet_csk_accept`, which
+    also calls `bpf_get_socket_cookie`, upstream 5.12+). The agent
+    refuses the mode at start when they do not load. Those versions come
+    from upstream history: no kernel between 5.8 and 5.14 is in the lab
+    gate, whose lowest upstream kernel is 5.15. The messaging, protocol and TLS oracles
     (`run_messaging.sh`, `run_protocols.sh`, `run_tls.sh`) pass on 5.15,
     6.8 and 7.0, and on RHEL 8.10 (2026-11-26, at the default config); the
     program matrix (`scope_attach`) loads on those and RHEL 9.8 (also

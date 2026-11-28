@@ -40,7 +40,13 @@ Depth varies — see the support matrix in the [README](../README.md).
 
 - Linux **kernel 5.8 or newer**, or RHEL 8 / 9 (their 4.18 and 5.14 kernels carry
   the BPF ring buffer backport; validated on Rocky Linux 8.10 and 9.8). x86_64;
-  arm64 is untested.
+  arm64 is untested. 5.8 is enough for unscoped capture only. The restricted
+  modes (`pid_filter`, `cgroup_filter` / `pod_filter`, `connection_sample`,
+  `head_only`) need upstream **5.11+**, and `pid_filter` **5.12+**: their
+  tracing programs call `bpf_sk_storage_get` and `bpf_get_socket_cookie`
+  (versions from upstream history; the lab's lowest upstream kernel is
+  5.15). RHEL 8 and 9 have them. Below that the agent refuses the mode at
+  start, naming the program.
 - Root, or the capabilities `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN` (plus
   `CAP_SYS_PTRACE` for TLS library discovery in other processes).
 - The host's cgroup v2 hierarchy (the agent mounts a private one on a cgroup
@@ -422,10 +428,10 @@ validated on x86_64 only and refused elsewhere.
         be installed: pre-accept bytes are then dropped (`out_of_scope`
         or `no_owner`) and the agent logs `pre-accept hold unavailable`.
         The hold also needs the accept hook (fexit `inet_csk_accept`),
-        which records each acceptor: when it loads in neither variant
-        (a warning that `pid_filter` selects no accepted connection) or
-        does not attach (`did not attach`), the hold stays off and
-        `"acceptor"` selects no accepted connection at all.
+        which records each acceptor. `pid_filter` itself requires it:
+        when it loads in neither variant or does not attach, the agent
+        refuses to start (`refusing pid_filter`), rather than starting
+        with `"acceptor"` selecting no accepted connection.
 
       What a connection with dropped bytes then exports depends on where
       they fall, as for any lost bytes (§5.3):
