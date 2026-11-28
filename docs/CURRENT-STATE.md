@@ -376,16 +376,27 @@ production-hardened compliance platform.
     ctime change while processes still map the file, whose cookies repeat
     past 63 on one uprobe; and a process still running a deleted
     (replaced) library, skipped until it restarts.
-  - An attach no process has used in two scans is released: its probes
-    are detached and its key forgotten, so container churn no longer grows
-    the agent's uprobes and descriptors (unit-tested with 10,000
-    containers in sequence: two attaches kept, against 10,000 and 70,000
-    probes before). A process attached before its file was copied up
-    keeps its probes while it runs. Bounded at 4,096 attaches and 65,536
+  - An attach is released (probes detached, key forgotten) only when its
+    container (the mount namespace of the process it was attached for)
+    has ended or its file was unlinked, and no process maps it in any
+    executable mapping, deleted ones included, for two scans in a row
+    (ADR-014 gives the exact rule). Host files on disk stay attached for
+    the agent's life, as before (a `libssl` only cron jobs load included);
+    a container's while it runs; a replaced library while old processes
+    still run it. Container churn no longer grows the agent's uprobes and
+    descriptors: unit-tested with 10,000 containers in sequence (two
+    attaches kept, against 10,000 and 70,000 probes before), and measured
+    on 6.8 with 40 short-lived processes each on its own libssl copy,
+    deleted after use (all 40 released, at most 9 attaches at once,
+    descriptors 107 to 116 after; before, 163 to 642 and nothing
+    released), while a copy that stays on disk, loaded by one short run,
+    stayed attached and covered the next run. Each attach keeps
+    its file open (one descriptor). Bounded at 4,096 attaches and 65,536
     probes; past either, new TLS files are not attached
     (`panopticon_tls_attach_refused_full_total`) until others are
-    released. A process that maps a file in the scan interval after its
-    attach was released waits for the next scan, as a new file does.
+    released. Detach on a real kernel (no emission after, descriptors
+    closed, a re-attach emits once) is the lab test
+    `tls_release_detaches`, run on 6.8.
   - TLS exchanges carry their socket addresses and join the service graph:
     validated via the `sock_send/recv_length` tracepoints (kernel 6.3+) and
     via the fentry fallback (RHEL 8 and 9); the kprobe fallback for kernels

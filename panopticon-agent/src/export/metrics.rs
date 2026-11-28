@@ -56,6 +56,7 @@ pub struct AgentMetrics {
     pub tls_released: Counter<u64>,
     pub tls_refused_full: Counter<u64>,
     pub tls_retry_evicted: Counter<u64>,
+    pub tls_detach_failed: Counter<u64>,
     /// `panopticon_credential_matches_total{source="user"|"builtin"}`.
     pub credential_matches_user: Counter<u64>,
     pub credential_matches_builtin: Counter<u64>,
@@ -233,8 +234,7 @@ impl AgentMetrics {
         let tls_attaches: Gauge<u64, AtomicU64> = Gauge::default();
         registry.register(
             "panopticon_tls_attached_files",
-            "TLS uprobe attaches kept: one per library or Go binary file and container mount \
-             some process maps",
+            "TLS uprobe attaches kept: one per library or Go binary file and container mount",
             tls_attaches.clone(),
         );
         let tls_probes: Gauge<u64, AtomicU64> = Gauge::default();
@@ -246,7 +246,8 @@ impl AgentMetrics {
         let tls_released = conn_cap(
             &mut registry,
             "panopticon_tls_released_files",
-            "TLS uprobe attaches detached because no process mapped the file in two scans",
+            "TLS uprobe attaches detached: their container (mount namespace) ended or their \
+             file was unlinked, and no process mapped it, for two scans",
         );
         let tls_refused_full = conn_cap(
             &mut registry,
@@ -258,6 +259,12 @@ impl AgentMetrics {
             &mut registry,
             "panopticon_tls_go_retry_evicted",
             "Go binaries in attach backoff forgotten because 4,096 are already tracked",
+        );
+        let tls_detach_failed = conn_cap(
+            &mut registry,
+            "panopticon_tls_detach_failed",
+            "TLS uprobes of released attaches whose detach failed (still counted in \
+             panopticon_tls_uprobes)",
         );
 
         let raw_capture_dropped = Counter::<u64>::default();
@@ -340,6 +347,7 @@ impl AgentMetrics {
             tls_released,
             tls_refused_full,
             tls_retry_evicted,
+            tls_detach_failed,
             credential_matches_user,
             credential_matches_builtin,
             pod_unresolved,
@@ -472,6 +480,7 @@ impl AgentMetrics {
             (&self.tls_released, tls.released),
             (&self.tls_refused_full, tls.refused_full),
             (&self.tls_retry_evicted, tls.retry_evicted),
+            (&self.tls_detach_failed, tls.detach_failed),
         ] {
             counter.inner().store(value, Ordering::Relaxed);
         }

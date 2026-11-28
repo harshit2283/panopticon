@@ -7,3 +7,5 @@ pub mod go_read;
 // Used only by the Linux scanner; its parser is tested everywhere.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod proc_scanner;
+#[cfg(target_os = "linux")]
+pub mod tls_links;

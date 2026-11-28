@@ -368,11 +368,15 @@ async fn main() -> Result<()> {
 
         // 4. Background TLS scanner (periodic; it takes no input from the
         //    capture path).
+        // Set at shutdown: the scanner's blocking attach batch stops at its
+        // next attach (it cannot be aborted).
+        let tls_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let scanner_handle = agent_config.tls_scan_enabled.then(|| {
             tokio::spawn(platform::proc_scanner::tls_scanner_task(
                 Arc::clone(&shared_ebpf),
                 agent_config.tls_scan_interval,
                 tls_attach,
+                Arc::clone(&tls_stop),
             ))
         });
 
@@ -671,6 +675,7 @@ async fn main() -> Result<()> {
         if let Some(h) = http_handle {
             h.abort();
         }
+        tls_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(h) = scanner_handle {
             h.abort();
         }
