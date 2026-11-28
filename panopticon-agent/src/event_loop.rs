@@ -1710,30 +1710,49 @@ fn scan_with_body_cap(
 const SPLIT_GROUPS_BACK: usize = 64;
 
 /// Cut `text` to at most `max` bytes; when the cut falls inside a token
-/// (letters, digits and `-._@+%`), drop that token's head too, and the
-/// groups before it of a spaced number it ends (`4111 1111 111` of a card,
-/// `+91 98765 4` of a phone): each one with a digit, joined by a space,
-/// back to [`SPLIT_GROUPS_BACK`] bytes before the token.
+/// (letters, digits and `-._@+%`, and `\&#;` so that a JSON escape or an
+/// HTML reference inside a value does not end it), drop that token's head
+/// too. When the cut falls inside a spaced number (inside a group, or at
+/// the space before the next group: `4111 1111 111`, `4111 1111 1111|`,
+/// `+91 98765|`), also drop the groups before it: each one with a digit,
+/// joined by a space, back to [`SPLIT_GROUPS_BACK`] bytes before the cut.
 fn cut_partial_token(text: &mut String, max: usize) {
     if text.len() <= max {
         return;
     }
-    let is_token = |c: char| c.is_alphanumeric() || "-._@+%".contains(c);
-    let mut keep = crate::protocol::truncate_utf8(text, max).len();
-    if text[keep..].chars().next().is_some_and(is_token) {
-        keep = text[..keep]
-            .char_indices()
+    let is_token = |c: char| c.is_alphanumeric() || "-._@+%\\&#;".contains(c);
+    let token_start = |head: &str| {
+        head.char_indices()
             .rev()
             .find(|&(_, c)| !is_token(c))
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        let floor = keep.saturating_sub(SPLIT_GROUPS_BACK);
-        while keep > 0 && text.as_bytes()[keep - 1] == b' ' {
-            let group = text[..keep - 1]
-                .char_indices()
-                .rev()
-                .find(|&(_, c)| !is_token(c))
-                .map_or(0, |(i, c)| i + c.len_utf8());
-            if group < floor || !text[group..keep - 1].bytes().any(|b| b.is_ascii_digit()) {
+            .map_or(0, |(i, c)| i + c.len_utf8())
+    };
+    let cut = crate::protocol::truncate_utf8(text, max).len();
+    let rest = &text[cut..];
+    let inside = rest.chars().next().is_some_and(is_token);
+    // The next group of a spaced number starts just after the cut.
+    let before_group = rest
+        .strip_prefix(' ')
+        .and_then(|r| r.chars().next())
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let mut keep = if inside {
+        token_start(&text[..cut])
+    } else {
+        cut
+    };
+    if inside || before_group {
+        let floor = cut.saturating_sub(SPLIT_GROUPS_BACK);
+        loop {
+            let end = if text[..keep].ends_with(' ') {
+                keep - 1
+            } else {
+                keep
+            };
+            let group = token_start(&text[..end]);
+            if group == end
+                || group < floor
+                || !text[group..end].bytes().any(|b| b.is_ascii_digit())
+            {
                 break;
             }
             keep = group;
@@ -4051,6 +4070,38 @@ mod privacy_leak_tests {
         let mut m = msg();
         m.payload_text = Some(body);
         assert_absent(&redacted(m), &["4111 1111", "4111 111"]);
+    }
+
+    /// Every cut of the pre-scan cap across a value, inside a group or at
+    /// a separator, after a redaction that shrinks the text: no part of
+    /// the value that identifies it is exported.
+    #[test]
+    fn leak_m3_every_cut_across_a_value() {
+        let head = format!("t {JWT}{} ", "Q".repeat(1200));
+        for (value, parts) in [
+            ("4111 1111 1111 1111", &["4111", "1111"][..]),
+            ("+91 98765 43210", &["98765", "43210"]),
+            ("GB82 WEST 1234 5698 7654 32", &["1234", "5698", "7654"]),
+            ("123-45-6789", &["123-", "45-6"]),
+            ("alice%40example.com", &["alice"]),
+            ("carol\\u0040example.com", &["carol"]),
+            ("erin&#64;example.com", &["erin"]),
+        ] {
+            for k in 1..=value.len() {
+                // The cut at 4352 leaves `k` bytes of the value before it.
+                let at = 4352 - k;
+                let mut body = head.clone();
+                while body.len() < at {
+                    body.push_str(if at - body.len() >= 2 { "y " } else { " " });
+                }
+                body.push_str(value);
+                body.push_str(" tail");
+                let mut m = msg();
+                m.payload_text = Some(body);
+                let out = redacted(m);
+                assert_absent(&out, parts);
+            }
+        }
     }
 
     // M-4: Indian identifiers.

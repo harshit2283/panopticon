@@ -1038,8 +1038,9 @@ What is exported then:
   value becomes `<REDACTED>` and the rest stays readable: a query or form
   parameter (`name=value` at the start or after `?` or `&`, the value
   running to `&` or the end without a space), a JSON member whose value is
-  a string, number, `true`, `false` or `null`, or the password of a `//`
-  authority (`scheme://user:<REDACTED>@host`). So `/login?password=x&q=1`
+  a string, number, `true`, `false` or `null`, the password of a `//`
+  authority (`scheme://user:<REDACTED>@host`), or a secret recognised by
+  its shape (above: a PEM private key's body, a vendor-prefixed token). So `/login?password=x&q=1`
   exports `/login?password=<REDACTED>&q=1`, while a JSON array or object
   under a credential name, a password in prose or `Authorization: Bearer …`
   inside a body withholds the field. A parameter or JSON member of these
@@ -1591,7 +1592,7 @@ scanned at that moment finishes with the previous rules.
 
 `builtin = "names_only"` keeps the cheap built-in rules: credential-named
 headers, the certain structures above (credential-named form parameters
-and JSON members, URI userinfo), SQL statement withholding and Redis
+and JSON members, URI userinfo, secrets recognised by shape), SQL statement withholding and Redis
 whole-command withholding (both decided by the parsers). It skips
 looking for credential context in the free text of other fields, so a
 body mentioning a token in prose, or a JSON array under a credential name,

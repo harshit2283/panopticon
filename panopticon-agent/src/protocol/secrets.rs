@@ -614,9 +614,17 @@ fn context_in_views(
 fn context_in(text: &str, v: &View, sql: bool, slot: Slot, strict: bool) -> bool {
     let n = &v.text;
     let b = n.as_bytes();
-    // Userinfo also on the field as captured: the view blanks `#` as a SQL
-    // comment marker, which splits `admin:p#ss@db`.
-    let userinfo = || has_userinfo(b) || has_userinfo(text.as_bytes());
+    // Userinfo also on the decoded field with its `#` kept: the view blanks
+    // `#` as a SQL comment marker, which splits `admin:p#ss@db`. Decoded,
+    // so a `+` or `%20` still ends a clause (`10:30+bob@example.com`).
+    let userinfo = || {
+        has_userinfo(b)
+            || ((text.contains('#') || may_decode(text)) && {
+                let d = decode(text);
+                let t = d.as_deref().unwrap_or(text);
+                t.contains('#') && has_userinfo(t.as_bytes())
+            })
+    };
     if !v.hint {
         return userinfo();
     }
@@ -1997,9 +2005,11 @@ macro_rules! pem_space {
 
 /// Secrets recognisable by their shape alone, wherever they are and under
 /// any name: the body of a PEM private key (`-----BEGIN … PRIVATE
-/// KEY-----` to its `END` line; when cut off before it, to the end of the
-/// field or the first character no PEM body holds, such as the quote that
-/// ends a JSON string; the armor lines are kept), and tokens with a
+/// KEY-----` to the next `END` line, whatever is between: headers such as
+/// `Version: GnuPG v1 (GNU/Linux)`, `&#xD;` line ends; with no `END` line
+/// in the field, cut off, to the end of the field or the first character
+/// no PEM body holds, such as the quote that ends a JSON string; the armor
+/// lines are kept), and tokens with a
 /// vendor's fixed,
 /// public prefix: GitHub (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`,
 /// `github_pat_`), GitLab (`glpat-`), Slack (`xoxb-`, `xoxp-`, …), Stripe
@@ -2020,9 +2030,9 @@ static SHAPED_SECRETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::
         pem_space!(),
         r"KEY(?:",
         pem_space!(),
-        r"BLOCK)?-----(?P<pem>[A-Za-z0-9+/=\s\\:,%.-]*?)(?:-----END(?:[A-Z0-9]|",
+        r"BLOCK)?-----(?:(?P<pem>(?s:.*?))-----END(?:[A-Z0-9]|",
         pem_space!(),
-        r"){0,60}-----|[^A-Za-z0-9+/=\s\\:,%.-]|\z)",
+        r"){0,60}-----|(?P<cut>[A-Za-z0-9+/=\s\\:,%.-]*))",
         r"|(?P<tok>gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255}",
         r"|glpat-[A-Za-z0-9_-]{20,}|xox[abeposr]-[A-Za-z0-9-]{10,}",
         r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9]{24,}",
@@ -2044,16 +2054,10 @@ fn shaped_secrets(text: &str, mask: &mut Spans, delete: &mut Spans) {
     while let Some(c) = SHAPED_SECRETS.captures_at(text, at) {
         let whole = c.get(0).expect("group 0");
         at = whole.end().max(whole.start() + 1);
-        if let Some(pem) = c.name("pem") {
+        if let Some(pem) = c.name("pem").or_else(|| c.name("cut")) {
             if !pem.is_empty() {
-                // With its END line, not the byte that ended a cut-off body.
-                let end = if text[pem.end()..].starts_with("-----END") {
-                    whole.end()
-                } else {
-                    pem.end()
-                };
                 mask.push((pem.start(), pem.end()));
-                delete.push((whole.start(), end));
+                delete.push((whole.start(), whole.end()));
             }
         } else if let Some(tok) = c.name("tok") {
             let alone = (tok.start() == 0 || !word(b[tok.start() - 1]))
@@ -4323,6 +4327,21 @@ mod tests {
                     .into(),
                 format!("cert=-----BEGIN+RSA+PRIVATE+KEY-----{R}-----END+RSA+PRIVATE+KEY-----&x=1"),
             ),
+            // Anything up to the END line: a PGP header, HTML line ends.
+            (
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v1 (GNU/Linux)\n\nlQO\n\
+                 -----END PGP PRIVATE KEY BLOCK-----"
+                    .into(),
+                format!(
+                    "-----BEGIN PGP PRIVATE KEY BLOCK-----{R}-----END PGP PRIVATE KEY BLOCK-----"
+                ),
+            ),
+            (
+                "<x>-----BEGIN RSA PRIVATE KEY-----&#xD;&#xA;MIIE&#xD;&#xA;-----END RSA PRIVATE \
+                 KEY-----</x>"
+                    .into(),
+                format!("<x>-----BEGIN RSA PRIVATE KEY-----{R}-----END RSA PRIVATE KEY-----</x>"),
+            ),
             // Cut off before its END line: to the end of the JSON string.
             (
                 r#"{"k":"-----BEGIN EC PRIVATE KEY-----MIIE","n":1}"#.into(),
@@ -4397,6 +4416,16 @@ mod tests {
         assert_eq!(p("admin:p#ss@db.internal"), FIELD_WITHHELD);
         // A fragment with no userinfo is no password.
         assert_eq!(p("https://example.com/a#b@c"), "https://example.com/a#b@c");
+        // A time then an address, with no password: as before.
+        for t in [
+            "note=Meeting+at+10:30+with+bob@example.com",
+            "/search?q=10:30+bob@example.com",
+            "/search?q=10:30+%23standup+bob@example.com",
+            r#"{"log":"10:42\tbob@example.com"}"#,
+            "at 10:30 #standup bob@example.com",
+        ] {
+            assert_eq!(p(t), t);
+        }
     }
 
     /// Audit L-5: credential names in other characters are read folded.

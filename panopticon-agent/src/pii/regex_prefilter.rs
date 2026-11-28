@@ -103,9 +103,14 @@ fn pattern_defs() -> Vec<(PiiCategory, String)> {
 /// clone its own match-cache pool.
 #[derive(Clone)]
 struct Compiled {
+    /// The patterns, then [`GLUED`].
     set: RegexSet,
     patterns: Vec<(PiiCategory, Regex)>,
 }
+
+/// A digit run after a letter or `_` that [`glued_at`] would accept: in the
+/// set, so clean text is still told apart in one pass.
+const GLUED: &str = r"(?-u)[A-Za-z_][0-9][0-9 -]{8}";
 
 static COMPILED: std::sync::LazyLock<Compiled> = std::sync::LazyLock::new(|| {
     // ASCII-only matching: Unicode `\d`/`\s`/`\b` would accept multi-byte
@@ -114,7 +119,8 @@ static COMPILED: std::sync::LazyLock<Compiled> = std::sync::LazyLock::new(|| {
         .into_iter()
         .map(|(cat, p)| (cat, format!("(?-u){p}")))
         .collect();
-    let set = RegexSet::new(defs.iter().map(|(_, p)| p)).expect("invalid regex in PII pattern set");
+    let set = RegexSet::new(defs.iter().map(|(_, p)| p.as_str()).chain([GLUED]))
+        .expect("invalid regex in PII pattern set");
     let patterns = defs
         .into_iter()
         .map(|(cat, p)| (cat, Regex::new(&p).expect("invalid regex in PII pattern")))
@@ -159,12 +165,13 @@ impl RegexPrefilter {
 
     fn scan_with(compiled: &Compiled, text: &str) -> Vec<PiiEntity> {
         let matches = compiled.set.matches(text);
-        if !matches.matched_any() && !(1..text.len()).any(|i| glued_at(text.as_bytes(), i)) {
+        if !matches.matched_any() {
             return Vec::new();
         }
+        let glued = matches.matched(compiled.patterns.len());
 
         let mut candidates: Vec<(usize, PiiEntity)> = Vec::new();
-        for idx in matches.iter() {
+        for idx in matches.iter().filter(|&i| i < compiled.patterns.len()) {
             let (category, regex) = &compiled.patterns[idx];
             let grouped = matches!(category, PiiCategory::CreditCard | PiiCategory::Iban);
             let mut at = 0;
@@ -218,7 +225,9 @@ impl RegexPrefilter {
             }
         }
 
-        Self::glued_candidates(compiled, text, &mut candidates);
+        if glued {
+            Self::glued_candidates(compiled, text, &mut candidates);
+        }
         if candidates.len() > Self::MAX_CANDIDATES {
             return vec![PiiEntity {
                 category: candidates[0].1.category,
@@ -284,9 +293,6 @@ impl RegexPrefilter {
     /// such a digit are added (the others were found in the text itself).
     fn glued_candidates(compiled: &Compiled, text: &str, candidates: &mut Vec<(usize, PiiEntity)>) {
         let b = text.as_bytes();
-        if !(1..b.len()).any(|i| glued_at(b, i)) {
-            return;
-        }
         // The copy, and where each inserted space is in it.
         let mut copy = String::with_capacity(text.len() + 16);
         let mut inserted: Vec<usize> = Vec::new();
@@ -340,9 +346,17 @@ impl RegexPrefilter {
 }
 
 /// Whether the digit `b[i]` follows a letter or `_`, where `\b` sees no
-/// boundary ([`RegexPrefilter::glued_candidates`]).
+/// boundary ([`RegexPrefilter::glued_candidates`]), and starts a run of at
+/// least 9 digits, spaces and `-` (the shortest value looked for there, an
+/// SSN, has 9 digits): `v2`, `x86_64` and `sha256` start none.
 fn glued_at(b: &[u8], i: usize) -> bool {
-    i > 0 && b[i].is_ascii_digit() && (b[i - 1].is_ascii_alphabetic() || b[i - 1] == b'_')
+    i > 0
+        && b[i].is_ascii_digit()
+        && (b[i - 1].is_ascii_alphabetic() || b[i - 1] == b'_')
+        && b.len() - i >= 9
+        && b[i..i + 9]
+            .iter()
+            .all(|&c| c.is_ascii_digit() || c == b' ' || c == b'-')
 }
 
 /// The context a value glued to a word needs on top of [`validate`]

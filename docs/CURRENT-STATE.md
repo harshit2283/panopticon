@@ -539,7 +539,9 @@ production-hardened compliance platform.
     with credential context is exported as its verb and `<statement
     withheld>`, without bound values; any other field with credential
     context is exported as `<field withheld>` unless each credential is a
-    form parameter, a scalar JSON member or URI userinfo, whose value is
+    form parameter, a scalar JSON member, URI userinfo or a secret
+    recognised by its shape (a PEM private key's body, a vendor-prefixed
+    token such as `ghp_` or `sk_live_`), whose value is
     then masked; credential-named headers are masked, and Redis
     credential commands are masked before the same rule (so `AUTH` stays
     readable, while `CONFIG GET requirepass` is withheld). A credential word that is a bare name is not credential

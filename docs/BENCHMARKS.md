@@ -613,6 +613,12 @@ labelled values survive redaction (`GATE` in `pii/accuracy.rs`).
 Cost (`cargo bench --bench pii_regex`, Apple M-series laptop, medians,
 before → after): 4 KB with no PII 6.01 → 5.87 µs, 4 KB with PII 9.25 →
 9.33 µs (no significant change), full HTTP exchange 850 → 918 ns (+7%).
+Decoded views, grouped-number retries, glued values and shaped secrets
+(build VM, 24 vCPUs, criterion medians, `287cb12` → this change): 4 KB
+with no PII 5.38 → 5.35 µs, 4 KB with PII 8.05 → 7.91 µs (no significant
+change), full HTTP exchange (`scan_message`, a `%40` query, credential
+rules included) 4.22 → 5.56 µs (+32%): the decoded view of the query is
+scanned too, and the credential rules look for shaped secrets.
 
 ### What it still misses or over-reports
 
