@@ -98,8 +98,10 @@
 //!
 //! The certain structures, on the raw text: a query or form parameter
 //! (`name=value` at the start of the text or after `?` or `&`), a JSON
-//! member whose value is a string, number, `true`, `false` or `null`, and
-//! the userinfo of a `//` authority. Their names must be plain names (no
+//! member whose value is a string, number, `true`, `false` or `null`, the
+//! userinfo of a `//` authority, and a secret recognisable by its shape
+//! under any name ([`SHAPED_SECRETS`]: a PEM private key's body, a
+//! vendor-prefixed token). Their names must be plain names (no
 //! `=`, quotes or spaces once decoded). The text with those clauses
 //! removed is checked again, strictly: any context left, a credential
 //! name left in a name position (its value an array, an object or cut
@@ -108,6 +110,11 @@
 //! field. Full masks all `names_only` masks by construction: with no
 //! context, it still masks the certain clauses `names_only` masks
 //! ([`builtin_full`]).
+//!
+//! A field with characters outside ASCII is also decided on its folded
+//! text ([`fold`]: fullwidth forms, Latin diacritics, "password" in other
+//! scripts), and withheld when that shows more than the field does
+//! ([`decide_as`]).
 
 use super::REDACTED_CREDENTIAL;
 use super::credential_rules::{Builtin, CredentialRules, count_builtin, count_user};
@@ -155,6 +162,23 @@ const PARTS: &[&str] = &[
     "bearer",
     "clientassertion",
     "client_assertion",
+    // A card's security code (CVV, CVC, CSC): PCI sensitive data.
+    "securitycode",
+    "security_code",
+    // "Password" in other languages, long enough to be no part of another
+    // word: German, Dutch, Spanish (`contraseña` folded, [`fold`]),
+    // Catalan, French, Norwegian, Swedish (`lösenord`), Finnish, Danish.
+    "passwort",
+    "kennwort",
+    "wachtwoord",
+    "contrasena",
+    "contrasenya",
+    "motdepasse",
+    "mot_de_passe",
+    "passord",
+    "losenord",
+    "salasana",
+    "adgangskode",
 ];
 
 /// Short names that are credential context only when used as a name,
@@ -176,6 +200,29 @@ const NAMES: &[&str] = &[
     "masteruser",
     "otp",
     "pin",
+    // Short forms of "password".
+    "pw",
+    "psw",
+    "pswd",
+    // A card's security code.
+    "cvv",
+    "cvv2",
+    "cvc",
+    "cvc2",
+    "csc",
+    // "Password" in other languages, too short or too common inside other
+    // words to be a part: Portuguese (`senha`, inside `desenhar`),
+    // Spanish `clave`, Italian and Turkish `parola` / `sifre` (`şifre`
+    // folded), Czech and Polish (`hasło` folded), Hungarian (`jelszó`
+    // folded), Croatian and Serbian.
+    "senha",
+    "clave",
+    "parola",
+    "sifre",
+    "heslo",
+    "haslo",
+    "jelszo",
+    "lozinka",
 ];
 
 /// Whether a string read as segments (a Redis argument: no free text
@@ -410,7 +457,9 @@ fn strong_word(w: &str) -> bool {
 /// none of them (lowercase) has no word-based context.
 const HINTS: &[&str] = &[
     "pass", "pwd", "secret", "token", "key", "auth", "cred", "sig", "sess", "sid", "cookie", "jwt",
-    "csrf", "xsrf", "bearer", "assert", "master", "otp", "pin", "identif",
+    "csrf", "xsrf", "bearer", "assert", "master", "otp", "pin", "identif", "pw", "psw", "cvv",
+    "cvc", "csc", "securit", "kennw", "wachtw", "contrase", "losen", "salasana", "adgang", "senha",
+    "clave", "parola", "sifre", "heslo", "haslo", "jelszo", "lozinka",
 ];
 
 /// [`HINTS`] as one alternation: a single literal-prefilter pass over the
@@ -436,6 +485,12 @@ fn may_decode(raw: &str) -> bool {
 /// `card_pin`, `x-cardpin`, `x-dbpass`, `x-reqsig`, `x-userjwt`,
 /// `jsessionid`; `x-newpwd` by the part `pwd`; not `spinner`, `x-usersid`).
 pub fn is_credential_name(name: &str) -> bool {
+    ascii_name_is_credential(name)
+        || !name.is_ascii() && fold(name).is_some_and(|f| ascii_name_is_credential(&f))
+}
+
+/// [`is_credential_name`] of the name as given (no [`fold`]).
+fn ascii_name_is_credential(name: &str) -> bool {
     let (d, _, letter) = decode_nul(name, Reading::Json);
     let json = match d {
         Some(d) => decoded_name_is_credential(d.as_bytes()),
@@ -559,8 +614,11 @@ fn context_in_views(
 fn context_in(text: &str, v: &View, sql: bool, slot: Slot, strict: bool) -> bool {
     let n = &v.text;
     let b = n.as_bytes();
+    // Userinfo also on the field as captured: the view blanks `#` as a SQL
+    // comment marker, which splits `admin:p#ss@db`.
+    let userinfo = || has_userinfo(b) || has_userinfo(text.as_bytes());
     if !v.hint {
-        return has_userinfo(b);
+        return userinfo();
     }
     // The view as decoded, case kept (same offsets): where a token's
     // case boundaries are read.
@@ -625,7 +683,7 @@ fn context_in(text: &str, v: &View, sql: bool, slot: Slot, strict: bool) -> bool
             return true;
         }
     }
-    has_userinfo(b)
+    userinfo()
 }
 
 /// Last segments that only qualify the short name before them: what a
@@ -1143,6 +1201,99 @@ pub fn decide(rules: &CredentialRules, text: &str, builtin: bool) -> Decision {
 /// with no credential word leaves the whole field to the usual rules
 /// (keyed parameters masked).
 pub fn decide_as(rules: &CredentialRules, text: &str, builtin: bool, kind: FieldKind) -> Decision {
+    let decision = decide_folded(rules, text, builtin, kind);
+    // A credential name written in other characters (fullwidth
+    // `ｐａｓｓｗｏｒｄ`, `contraseña`, `пароль`, [`fold`]): when the folded
+    // field shows more than the field does, its spans cannot be placed in
+    // the field, so it is withheld.
+    if builtin
+        && !text.is_ascii()
+        && decision != Decision::Withhold
+        && let Some(folded) = fold(text)
+    {
+        let spans = |d: &Decision| match d {
+            Decision::Keep => Some(0),
+            Decision::Mask(s) | Decision::Cut(_, s) => Some(s.len()),
+            Decision::Withhold => None,
+        };
+        let more = spans(&decide_folded(rules, &folded, builtin, kind))
+            .is_none_or(|n| Some(n) > spans(&decision));
+        if more {
+            count_builtin();
+            return Decision::Withhold;
+        }
+    }
+    decision
+}
+
+/// Non-ASCII characters read as the ASCII of a credential name, case
+/// folded: fullwidth forms (`ｐａｓｓ`), Latin letters with diacritics
+/// (`contraseña`, `lösenord`, `hasło`, `şifre`, `jelszó`), and "password"
+/// in Cyrillic, Chinese, Japanese and Korean (`пароль`, `密码`, `密碼`,
+/// `パスワード`, `비밀번호`). None when no character changes. ASCII is
+/// kept as it is (its case boundaries are read). For detection only:
+/// offsets differ from the field's.
+fn fold(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    for c in text.chars() {
+        if c.is_ascii() {
+            out.push(c);
+            continue;
+        }
+        let lower = c.to_lowercase().next().unwrap_or(c);
+        let base = match lower as u32 {
+            // Fullwidth ASCII, then ideographic space.
+            0xFF01..=0xFF5E => {
+                char::from_u32(lower as u32 - 0xFEE0).map(|c| c.to_ascii_lowercase())
+            }
+            0x3000 => Some(' '),
+            _ => match lower {
+                'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ą' | 'ă' => Some('a'),
+                'ç' | 'ć' | 'č' => Some('c'),
+                'ď' | 'đ' => Some('d'),
+                'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ę' | 'ě' => Some('e'),
+                'ğ' => Some('g'),
+                'ì' | 'í' | 'î' | 'ï' | 'ī' | 'ı' => Some('i'),
+                'ł' | 'ľ' => Some('l'),
+                'ñ' | 'ń' | 'ň' => Some('n'),
+                'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => Some('o'),
+                'ř' => Some('r'),
+                'ś' | 'ş' | 'š' | 'ș' => Some('s'),
+                'ť' | 'ţ' | 'ț' => Some('t'),
+                'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' => Some('u'),
+                'ý' | 'ÿ' => Some('y'),
+                'ź' | 'ż' | 'ž' => Some('z'),
+                _ => None,
+            },
+        };
+        match base {
+            Some(b) => {
+                out.push(b);
+                changed = true;
+            }
+            None => {
+                changed |= lower != c;
+                out.push(lower);
+            }
+        }
+    }
+    for word in ["пароль", "密码", "密碼", "パスワード", "비밀번호"] {
+        if out.contains(word) {
+            out = out.replace(word, "password");
+            changed = true;
+        }
+    }
+    if changed {
+        Some(out)
+    } else {
+        zeroize::Zeroize::zeroize(&mut out);
+        None
+    }
+}
+
+/// [`decide_as`] on the field as given (no [`fold`]).
+fn decide_folded(rules: &CredentialRules, text: &str, builtin: bool, kind: FieldKind) -> Decision {
     if kind == FieldKind::HttpPath
         && builtin
         && rules.builtin == Builtin::Full
@@ -1268,7 +1419,10 @@ fn builtin_full(text: &str, kind: FieldKind) -> Option<Vec<(usize, usize)>> {
         return Some(if names {
             certain_clauses(text).0
         } else {
-            Vec::new()
+            // No name can pass, but a secret's shape needs none.
+            let mut mask = Vec::new();
+            shaped_secrets(text, &mut mask, &mut Vec::new());
+            mask
         });
     }
     let (mask, delete) = certain_clauses(text);
@@ -1761,8 +1915,10 @@ fn has_userinfo(b: &[u8]) -> bool {
 
 /// A `//` authority (RFC 3986) whose userinfo, before its last `@`, holds a
 /// `:`, whatever follows the `@` (the host may be empty): the authority
-/// runs to `/`, `?`, `#`, whitespace, a quote or `<>\`, so `,` and `;` in
-/// the password are kept.
+/// runs to `/`, `?`, whitespace, a quote or `<>\`, so `,` and `;` in the
+/// password are kept, and so is `#` (invalid there, but pasted passwords
+/// hold it and drivers accept it: `redis://:p#ss@cache`; a fragment after
+/// a host and port only reads as a password here, `host:80#a@b`).
 fn authority_userinfo(b: &[u8]) -> bool {
     let mut from = 0;
     while let Some(o) = b[from..].windows(2).position(|w| w == b"//") {
@@ -1772,10 +1928,7 @@ fn authority_userinfo(b: &[u8]) -> bool {
             .iter()
             .position(|&c| {
                 c.is_ascii_whitespace()
-                    || matches!(
-                        c,
-                        b'/' | b'?' | b'#' | b'"' | b'\'' | b'`' | b'<' | b'>' | b'\\'
-                    )
+                    || matches!(c, b'/' | b'?' | b'"' | b'\'' | b'`' | b'<' | b'>' | b'\\')
             })
             .map_or(b.len(), |p| a + p);
         // No host needed: `postgres://u:pw@/db` (a Unix socket) has a
@@ -1831,7 +1984,88 @@ fn certain_clauses(text: &str) -> (Spans, Spans) {
     form_params(b, text, &mut mask, &mut delete);
     json_members(b, text, &mut mask, &mut delete);
     authorities(b, &mut mask, &mut delete);
+    shaped_secrets(text, &mut mask, &mut delete);
     (mask, delete)
+}
+
+/// A space in PEM armor as captured: itself, or form-encoded.
+macro_rules! pem_space {
+    () => {
+        r"(?: |\+|%20)"
+    };
+}
+
+/// Secrets recognisable by their shape alone, wherever they are and under
+/// any name: the body of a PEM private key (`-----BEGIN … PRIVATE
+/// KEY-----` to its `END` line; when cut off before it, to the end of the
+/// field or the first character no PEM body holds, such as the quote that
+/// ends a JSON string; the armor lines are kept), and tokens with a
+/// vendor's fixed,
+/// public prefix: GitHub (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`,
+/// `github_pat_`), GitLab (`glpat-`), Slack (`xoxb-`, `xoxp-`, …), Stripe
+/// secret and restricted keys and webhook secrets (`sk_live_`, `rk_live_`,
+/// `sk_test_`, `rk_test_`, `whsec_`), Google API keys (`AIza`), Anthropic
+/// (`sk-ant-`) and OpenAI keys (`sk-proj-`, `sk-svcacct-`, `sk-admin-`,
+/// and `sk-` with 48 letters and digits), npm (`npm_`), Hugging Face
+/// (`hf_`), SendGrid (`SG.`), Shopify (`shpat_`, …) and PyPI upload
+/// tokens. A token must stand alone: no letter, digit, `_` or `-` just
+/// before or after it.
+static SHAPED_SECRETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"-----BEGIN",
+        pem_space!(),
+        r"(?:[A-Z0-9]|",
+        pem_space!(),
+        r"){0,40}PRIVATE",
+        pem_space!(),
+        r"KEY(?:",
+        pem_space!(),
+        r"BLOCK)?-----(?P<pem>[A-Za-z0-9+/=\s\\:,%.-]*?)(?:-----END(?:[A-Z0-9]|",
+        pem_space!(),
+        r"){0,60}-----|[^A-Za-z0-9+/=\s\\:,%.-]|\z)",
+        r"|(?P<tok>gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255}",
+        r"|glpat-[A-Za-z0-9_-]{20,}|xox[abeposr]-[A-Za-z0-9-]{10,}",
+        r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9]{24,}",
+        r"|AIza[A-Za-z0-9_-]{35}|sk-ant-[A-Za-z0-9_-]{20,}",
+        r"|sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{48}",
+        r"|npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{34}",
+        r"|SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}|shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}",
+        r"|pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,})",
+    ))
+    .expect("SHAPED_SECRETS is a constant pattern")
+});
+
+/// [`SHAPED_SECRETS`] in `text`: each value masked (a private key's body,
+/// a token whole) and removed for the residual check.
+fn shaped_secrets(text: &str, mask: &mut Spans, delete: &mut Spans) {
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+    let mut at = 0;
+    while let Some(c) = SHAPED_SECRETS.captures_at(text, at) {
+        let whole = c.get(0).expect("group 0");
+        at = whole.end().max(whole.start() + 1);
+        if let Some(pem) = c.name("pem") {
+            if !pem.is_empty() {
+                // With its END line, not the byte that ended a cut-off body.
+                let end = if text[pem.end()..].starts_with("-----END") {
+                    whole.end()
+                } else {
+                    pem.end()
+                };
+                mask.push((pem.start(), pem.end()));
+                delete.push((whole.start(), end));
+            }
+        } else if let Some(tok) = c.name("tok") {
+            let alone = (tok.start() == 0 || !word(b[tok.start() - 1]))
+                && b.get(tok.end()).is_none_or(|&c| !word(c));
+            if alone {
+                mask.push((tok.start(), tok.end()));
+                delete.push((tok.start(), tok.end()));
+            } else {
+                at = tok.start() + 1;
+            }
+        }
+    }
 }
 
 /// A name that, decoded, is a plain identifier.
@@ -1984,8 +2218,8 @@ fn skip_ws(b: &[u8], mut k: usize) -> usize {
 }
 
 /// The userinfo of a `//` authority (scheme optional): the password, after
-/// the first `:` and up to the last `@` before `/`, `?`, `#`, whitespace or
-/// a quote.
+/// the first `:` and up to the last `@` before `/`, `?`, whitespace or a
+/// quote (a `#` is kept: [`authority_userinfo`]).
 fn authorities(b: &[u8], mask: &mut Spans, delete: &mut Spans) {
     let mut from = 0;
     while let Some(o) = b[from..].windows(2).position(|w| w == b"//") {
@@ -1995,7 +2229,7 @@ fn authorities(b: &[u8], mask: &mut Spans, delete: &mut Spans) {
             .iter()
             .position(|&c| {
                 c.is_ascii_whitespace()
-                    || matches!(c, b'/' | b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b'\\')
+                    || matches!(c, b'/' | b'?' | b'"' | b'\'' | b'<' | b'>' | b'\\')
             })
             .map_or(b.len(), |p| a + p);
         if let Some(at) = b[a..e].iter().rposition(|&c| c == b'@').map(|p| a + p)
@@ -3883,10 +4117,7 @@ mod tests {
 
     #[test]
     fn non_ascii_text_is_cut_on_char_boundaries() {
-        assert_eq!(
-            p("pässword=é&password=ü€x&ß"),
-            "pässword=é&password=<REDACTED>&ß"
-        );
+        assert_eq!(p("naïve=é&password=ü€x&ß"), "naïve=é&password=<REDACTED>&ß");
         assert_eq!(p("€ db://ü:é@h"), "€ db://ü:<REDACTED>@h");
         assert_eq!(p("\\ud83d\\ude00 token"), FIELD_WITHHELD);
     }
@@ -4061,5 +4292,135 @@ mod tests {
                 t.elapsed()
             );
         }
+    }
+
+    /// Audit M-1: secrets recognisable by shape are masked under any name,
+    /// with no other credential context in the field.
+    #[test]
+    fn shaped_secrets_are_masked() {
+        const R: &str = REDACTED_CREDENTIAL;
+        let ghp = "ghp_16C7e42F292c6912E7710c838347Ae178B4a";
+        for (input, want) in [
+            (format!("x {ghp} y"), format!("x {R} y")),
+            (
+                format!(r#"{{"value":"{ghp}"}}"#),
+                format!(r#"{{"value":"{R}"}}"#),
+            ),
+            (
+                "deploy sk_live_4eC39HqLyjWDarjtT1zdp7dc ok".into(),
+                format!("deploy {R} ok"),
+            ),
+            (
+                "k AIzaSyA-1234567890abcdefghijklmnopqrstu".into(),
+                format!("k {R}"),
+            ),
+            (
+                "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\nok".into(),
+                format!("-----BEGIN PRIVATE KEY-----{R}-----END PRIVATE KEY-----\nok"),
+            ),
+            (
+                "cert=-----BEGIN+RSA+PRIVATE+KEY-----%0AMIIE%0A-----END+RSA+PRIVATE+KEY-----&x=1"
+                    .into(),
+                format!("cert=-----BEGIN+RSA+PRIVATE+KEY-----{R}-----END+RSA+PRIVATE+KEY-----&x=1"),
+            ),
+            // Cut off before its END line: to the end of the JSON string.
+            (
+                r#"{"k":"-----BEGIN EC PRIVATE KEY-----MIIE","n":1}"#.into(),
+                format!(r#"{{"k":"-----BEGIN EC PRIVATE KEY-----{R}","n":1}}"#),
+            ),
+        ] {
+            assert_eq!(p(&input), want, "{input}");
+        }
+        // Not alone: part of a longer word.
+        for input in [
+            format!("x{ghp}"),
+            format!("{ghp}_x"),
+            "sk-short".into(),
+            "-----BEGIN CERTIFICATE-----\nMIIE\n-----END CERTIFICATE-----".into(),
+        ] {
+            assert_eq!(p(&input), input);
+        }
+    }
+
+    /// Audit M-5: card security codes and other names for a password.
+    #[test]
+    fn security_codes_and_password_names_are_credential_names() {
+        const R: &str = REDACTED_CREDENTIAL;
+        for name in [
+            "cvv",
+            "cvc",
+            "cvv2",
+            "csc",
+            "security_code",
+            "securityCode",
+            "pw",
+            "psw",
+            "pswd",
+            "passwort",
+            "kennwort",
+            "senha",
+            "contrasena",
+            "mot_de_passe",
+            "wachtwoord",
+            "clave",
+        ] {
+            assert!(is_credential_name(name), "{name}");
+            assert_eq!(
+                p(&format!(r#"{{"{name}":"731","x":1}}"#)),
+                format!(r#"{{"{name}":"{R}","x":1}}"#)
+            );
+            assert_eq!(p(&format!("{name}=731&q=1")), format!("{name}={R}&q=1"));
+        }
+        // Inside other words, or not used as a name.
+        for t in [
+            "desenhar o mapa",
+            "the CVV is on the back",
+            "pwa install",
+            "newsweek",
+        ] {
+            assert_eq!(p(t), t);
+        }
+    }
+
+    /// Audit M-8: a `#` in a URL password.
+    #[test]
+    fn url_password_with_hash_is_masked() {
+        const R: &str = REDACTED_CREDENTIAL;
+        assert_eq!(
+            p("redis://:p#ss@cache:6379/0"),
+            format!("redis://:{R}@cache:6379/0")
+        );
+        assert_eq!(
+            p("https://admin:hunter#2@api.example.com/v1"),
+            format!("https://admin:{R}@api.example.com/v1")
+        );
+        assert_eq!(p("admin:p#ss@db.internal"), FIELD_WITHHELD);
+        // A fragment with no userinfo is no password.
+        assert_eq!(p("https://example.com/a#b@c"), "https://example.com/a#b@c");
+    }
+
+    /// Audit L-5: credential names in other characters are read folded.
+    #[test]
+    fn folded_credential_names() {
+        for name in [
+            "ｐａｓｓｗｏｒｄ",
+            "ＴＯＫＥＮ",
+            "contraseña",
+            "Пароль",
+            "lösenord",
+            "hasło",
+            "密码",
+        ] {
+            assert!(is_credential_name(name), "{name}");
+            assert_eq!(p(&format!("{name}=hunter2")), FIELD_WITHHELD, "{name}");
+            assert_eq!(
+                p(&format!(r#"{{"{name}":"hunter2"}}"#)),
+                FIELD_WITHHELD,
+                "{name}"
+            );
+        }
+        // Folding that shows nothing more keeps the field's own decision.
+        assert_eq!(p("naïve=é&q=ü"), "naïve=é&q=ü");
+        assert!(!is_credential_name("café"));
     }
 }
