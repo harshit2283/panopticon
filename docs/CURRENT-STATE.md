@@ -500,12 +500,14 @@ production-hardened compliance platform.
     agent's loss counters and `raise_packet_cap` counters). Compressed Kafka record batches are
     not decoded, and Kafka is recognised on port 9092 only. Topic IDs
     are named within a cluster scope (USER-GUIDE §5.3): a Fetch v13+ is
-    named from the broker's own Metadata, or from Metadata of an endpoint
-    that listed that broker (by address, or by a host name the captured
-    DNS gave that address); otherwise, or when listings disagree, the
-    topic ID is exported in hex. A broker listed by a host name whose DNS
-    answer the agent did not capture (a cached resolution, a resolver out
-    of scope, DNS over TLS) is not matched. Not yet rescored by
+    named from the broker's own Metadata, else from Metadata of an
+    endpoint that listed that broker (by address, or by a host name the
+    captured DNS gave that address), else by the name all broker
+    endpoints that know the ID agree on (a broker listed by a host name
+    whose DNS answer was not captured, as is usual in Kubernetes). Any
+    disagreement exports the topic ID in hex: a forged Metadata response
+    can turn a name into hex, not into another name, and names an ID
+    alone only if no genuine source named it. Not yet rescored by
     `run_messaging.sh` since that change.
   - Pairing and late joins (USER-GUIDE §5.3). MySQL error text is never
     exported: an error adds only its code and SQLSTATE. MySQL replies

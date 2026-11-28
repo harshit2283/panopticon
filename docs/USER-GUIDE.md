@@ -1476,19 +1476,22 @@ named from B's own names first; else from the names of the endpoints
 whose Metadata responses listed B among the cluster's brokers (clients
 read Metadata from a bootstrap broker, then fetch from the partition
 leaders it lists). B matches a listed broker by its address, or by a
-host name a captured DNS answer gave that address. When listing
-endpoints name an ID differently, none of them names it. Otherwise the
-topic is exported as its ID in hex: a broker no seen Metadata listed,
-or one listed by a host name whose DNS answer was not captured (cached
-by the client, a resolver out of scope, DNS over TLS).
+host name a captured DNS answer gave that address. When no listing
+matches (a broker listed by a host name whose DNS answer was not
+captured: cached by the client, a resolver out of scope, DNS over TLS;
+the usual case in Kubernetes), the Fetch is named by the name every
+broker endpoint's names agree on, among those that know the ID. At each
+step, sources that name an ID differently name it in none: the topic is
+exported as its ID in hex, as it is when no source named it.
 
 So a forged Metadata response can neither rename nor evict what another
-endpoint's own Metadata named, and listing a real broker does not let it
-rename that broker's topics when the real cluster's Metadata was seen:
-the disagreement leaves the ID in hex. It can name an ID for Fetches to
-a broker it lists only when no genuine listing named that ID; topic IDs
-are 128-bit UUIDs visible only on the wire, so it must have seen the
-cluster's traffic.
+endpoint's own Metadata named, and it cannot rename a topic the real
+cluster's Metadata named anywhere in the pipeline: the disagreement
+leaves the ID in hex (a forger can turn a name into hex, not into
+another name). It can name an ID only when no genuine source named
+that ID, and then only through the last step; topic IDs are 128-bit
+UUIDs visible only on the wire, so it must have seen the cluster's
+traffic.
 
 The tables are bounded (1,024 broker endpoints, 16,384 IDs per
 endpoint, 65,536 in all; 4,096 listed brokers with 8 listing endpoints

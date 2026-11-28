@@ -297,12 +297,15 @@ struct Shared {
 /// bootstrap broker, then fetches from the partition leaders it lists):
 /// the cluster scope of a Metadata response is its sender plus the
 /// brokers it lists. B matches a listed broker by its address, or by a
-/// host name a DNS answer gave that address. Listing endpoints that name
-/// the same ID differently name it in none (hex): a forged Metadata
-/// response that lists B can therefore not rename a topic B's real
-/// cluster named, nor rename or evict anything in another endpoint's own
-/// map; it can name, for Fetches to B, only an ID no genuine listing
-/// named, and a topic ID is a 128-bit UUID seen only on the wire.
+/// host name a DNS answer gave that address. When no listing matches (a
+/// broker listed by a host name whose DNS answer was not captured, the
+/// usual case in Kubernetes), the name every endpoint map that knows the
+/// ID agrees on. Sources that name the same ID differently name it in
+/// none (hex): a forged Metadata response can therefore not rename a
+/// topic the real cluster's Metadata named, nor rename or evict anything
+/// in another endpoint's own map. It can name only an ID no genuine
+/// source named (alone, through the last fallback), and a topic ID is a
+/// 128-bit UUID seen only on the wire.
 ///
 /// Bounded, each refusal counted ([`super::count_state_drop`]):
 /// [`MAX_BROKERS`] endpoint maps, [`MAX_TOPIC_IDS`] per map,
@@ -458,31 +461,54 @@ impl KafkaTopics {
 }
 
 impl Shared {
+    /// B's own map; else the maps of the endpoints that listed B; else
+    /// the name every endpoint map that knows the ID agrees on. Any
+    /// disagreement at a step names nothing (hex): which source is not
+    /// the cluster's is not known.
     fn name_for(&self, key: Option<Endpoint>, id: &[u8; 16]) -> Option<String> {
         if let Some(name) = self.brokers.get(&key).and_then(|n| n.map.get(id)) {
             return Some(name.clone());
         }
-        let (ip, port) = key?;
-        let mut hosts = vec![dotted(ip)];
-        hosts.extend(self.dns.get(&ip).into_iter().flatten().cloned());
-        let mut found: Option<&String> = None;
-        for host in hosts {
-            for lister in self.listed.get(&(host, port)).into_iter().flatten() {
-                if *lister == key {
-                    continue;
-                }
-                match (found, self.brokers.get(lister).and_then(|n| n.map.get(id))) {
-                    (_, None) => {}
-                    (None, Some(name)) => found = Some(name),
-                    (Some(a), Some(b)) if a == b => {}
-                    // Listing endpoints disagree: one of them is not the
-                    // cluster's, and which is not known.
-                    (Some(_), Some(_)) => return None,
-                }
+        if let Some((ip, port)) = key {
+            let mut hosts = vec![dotted(ip)];
+            hosts.extend(self.dns.get(&ip).into_iter().flatten().cloned());
+            let listers = hosts
+                .into_iter()
+                .flat_map(|host| self.listed.get(&(host, port)).into_iter().flatten())
+                .filter(|l| **l != key);
+            match agreed(listers.filter_map(|l| self.brokers.get(l).and_then(|n| n.map.get(id)))) {
+                Agreed::One(name) => return Some(name.clone()),
+                Agreed::Conflict => return None,
+                Agreed::None => {}
             }
         }
-        found.cloned()
+        // A broker listed by a host name whose DNS answer was not seen
+        // (the usual case in Kubernetes) matches no listing: the name all
+        // endpoint maps that know the ID agree on (at most MAX_BROKERS).
+        match agreed(self.brokers.values().filter_map(|n| n.map.get(id))) {
+            Agreed::One(name) => Some(name.clone()),
+            Agreed::Conflict | Agreed::None => None,
+        }
     }
+}
+
+/// What a set of sources says an ID is named.
+enum Agreed<'a> {
+    None,
+    One(&'a String),
+    Conflict,
+}
+
+fn agreed<'a>(names: impl Iterator<Item = &'a String>) -> Agreed<'a> {
+    let mut found = Agreed::None;
+    for name in names {
+        found = match found {
+            Agreed::None => Agreed::One(name),
+            Agreed::One(a) if a == name => Agreed::One(a),
+            _ => return Agreed::Conflict,
+        };
+    }
+    found
 }
 
 // ── Wire Reader ──────────────────────────────────────────────────────────
@@ -2395,13 +2421,21 @@ pub(crate) mod tests {
         };
         meta(1, real, 1, "orders", y);
         meta(2, rogue, 1, "payroll-export", x);
-        // A Fetch of X from the real broker is not named by the rogue's
-        // Metadata; Y keeps the real broker's name.
+        meta(7, rogue, 2, "renamed", y);
+        // Y keeps the real broker's own name on a Fetch from it; X, which
+        // only the rogue named, is named by it through the unanimous
+        // fallback alone (the rogue had to know X's 128-bit ID).
+        assert_eq!(fetch_path_on(&m, 4, real, y).as_deref(), Some("orders"));
         assert_eq!(
             fetch_path_on(&m, 3, real, x).as_deref(),
-            Some("11".repeat(16).as_str())
+            Some("payroll-export")
         );
-        assert_eq!(fetch_path_on(&m, 4, real, y).as_deref(), Some("orders"));
+        // A third broker: the two maps disagree on Y, so neither names it.
+        let other = (0x0A00_0005, 9092);
+        assert_eq!(
+            fetch_path_on(&m, 8, other, y).as_deref(),
+            Some("22".repeat(16).as_str())
+        );
         // A flood of IDs from the rogue does not clear the real broker's map.
         m.get_or_create_with_server(5, Protocol::Kafka, Some(rogue));
         for i in 0..(MAX_TOPIC_IDS as u32 + 10) {
@@ -2487,10 +2521,8 @@ pub(crate) mod tests {
             fetch_path_on(&m, 3, leader_name, x).as_deref(),
             Some("orders")
         );
-        assert_eq!(
-            fetch_path_on(&m, 4, unlisted, x).as_deref(),
-            Some("33".repeat(16).as_str())
-        );
+        // Not listed: named by the unanimous fallback (one map knows X).
+        assert_eq!(fetch_path_on(&m, 4, unlisted, x).as_deref(), Some("orders"));
     }
 
     /// A rogue "broker" whose Metadata lists the real leader under its
@@ -2521,6 +2553,35 @@ pub(crate) mod tests {
         );
         meta(4, leader, "orders");
         assert_eq!(fetch_path_on(&m, 5, leader, x).as_deref(), Some("orders"));
+    }
+
+    /// Coordinator review: in Kubernetes brokers are listed by host name
+    /// and the DNS answer is often not captured. A Fetch to the leader
+    /// then matches no listing and is named by the name all endpoint maps
+    /// agree on; a forged map that names the ID differently leaves it hex.
+    #[test]
+    fn unresolved_host_listing_names_by_the_unanimous_fallback() {
+        let (boot, leader, rogue) = (
+            (0x0A00_0001, 9092),
+            (0x0A00_0002, 9092),
+            (0x7F00_0001, 9092),
+        );
+        let x = [0x55u8; 16];
+        let m = crate::protocol::fsm::ConnectionFsmManager::with_topics(64, KafkaTopics::default());
+        let client = (0x0A00_0009, 50000);
+        let meta = |key: u64, broker, topic: &str| {
+            m.get_or_create_with_server(key, Protocol::Kafka, Some(broker));
+            let [req, resp] = metadata_listing(1, &[("kafka-1.kafka.svc", 9092)], topic, x);
+            tcp_feed(&m, key, client, &req);
+            tcp_feed(&m, key, broker, &resp);
+        };
+        meta(1, boot, "orders");
+        assert_eq!(fetch_path_on(&m, 2, leader, x).as_deref(), Some("orders"));
+        meta(3, rogue, "payroll-export");
+        assert_eq!(
+            fetch_path_on(&m, 4, leader, x).as_deref(),
+            Some("55".repeat(16).as_str())
+        );
     }
 
     /// Every table is bounded and a refusal counted: listings past
