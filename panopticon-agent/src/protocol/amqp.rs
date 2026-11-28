@@ -266,12 +266,16 @@ struct Content {
     /// exported (sizes are), as for HTTP/1 and HTTP/2 (security scan F3).
     /// A gap that only cuts the body's end keeps the captured prefix.
     gapped: bool,
+    /// The body kept, held of the parser-state budget (audit M5).
+    held: super::Held,
 }
 
 /// A synchronous request waiting for its reply.
 struct Pending {
     msg: L7Message,
     timestamp_ns: u64,
+    /// Held of the parser-state budget while it waits (audit M5).
+    held: super::Held,
 }
 
 #[derive(Default)]
@@ -316,6 +320,9 @@ pub struct AmqpParser {
     /// [`ProtocolParser::joined_late`], which this flag lets through once
     /// without latching both directions.
     skip_accounted: bool,
+    /// What this connection's bodies and queued requests hold of the
+    /// parser-state budget.
+    account: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl AmqpParser {
@@ -326,6 +333,7 @@ impl AmqpParser {
             server: Side::default(),
             channels: HashMap::new(),
             skip_accounted: false,
+            account: Default::default(),
         }
     }
 
@@ -487,8 +495,14 @@ impl AmqpParser {
                     // Body bytes after a gap inside this body.
                     c.gapped |= c.gap_pending && !payload.is_empty();
                     let room = MAX_BODY_TEXT.saturating_sub(c.body.len());
-                    c.body
-                        .extend_from_slice(&payload[..payload.len().min(room)]);
+                    let take = payload.len().min(room);
+                    // Past the parser-state budget the body keeps no more
+                    // bytes: any kept later would follow a hole.
+                    if take == 0 || c.held.grow(take) {
+                        c.body.extend_from_slice(&payload[..take]);
+                    } else {
+                        c.gap_pending = true;
+                    }
                     c.received += size as u64;
                     // A frame cut by a capture gap ([`ProtocolParser::skip`]):
                     // the rest of it was lost.
@@ -665,10 +679,21 @@ impl AmqpParser {
                 let code = r.u16().unwrap_or(0);
                 let text = r.shortstr().unwrap_or_default();
                 let status = if code == 200 { 0 } else { u32::from(code) };
-                let pending = self
-                    .channels
-                    .remove(&channel)
-                    .and_then(|mut ch| ch.pending.pop_front());
+                // On an unsynced side this "close" may be bytes of a body
+                // (audit L6): it answers the pending request it finds, as
+                // a reply would (scrubbed, as every message of that side
+                // is), but tears down nothing the other side is
+                // assembling: no channel is dropped.
+                let unsynced = self.side(direction).unsynced;
+                let pending = if unsynced {
+                    self.channels
+                        .get_mut(&channel)
+                        .and_then(|ch| ch.pending.pop_front())
+                } else {
+                    self.channels
+                        .remove(&channel)
+                        .and_then(|mut ch| ch.pending.pop_front())
+                };
                 let mut m = match pending {
                     Some(p) => {
                         let mut m = p.msg;
@@ -682,7 +707,7 @@ impl AmqpParser {
                 m.status = Some(status);
                 m.headers.push(("reply_text".into(), text));
                 out.push(m);
-                if class_id == 10 {
+                if class_id == 10 && !unsynced {
                     self.channels.clear();
                 }
             }
@@ -702,8 +727,9 @@ impl AmqpParser {
                     // Server-named queue.
                     m_out.path = r.shortstr();
                 }
-                if (c, m) == (20, 41) || (c, m) == (10, 51) {
-                    // Client-initiated close: the channel is gone.
+                if ((c, m) == (20, 41) || (c, m) == (10, 51)) && !self.side(direction).unsynced {
+                    // Client-initiated close: the channel is gone (not on
+                    // an unsynced side's word: audit L6).
                     if c == 10 {
                         self.channels.clear();
                     } else {
@@ -727,6 +753,20 @@ impl AmqpParser {
                 if self.side(direction).unsynced {
                     scrub(&mut msg);
                 }
+                // Past the parser-state budget the request waits for no
+                // reply: it is exported now, as a no-wait one is.
+                let mut held = super::Held::new(&self.account);
+                let cost = std::mem::size_of::<Pending>()
+                    + msg.path.as_ref().map_or(0, String::len)
+                    + msg
+                        .headers
+                        .iter()
+                        .map(|(n, v)| n.len() + v.len())
+                        .sum::<usize>();
+                if !held.grow(cost) {
+                    out.push(msg);
+                    return;
+                }
                 let ch = self.channel(channel);
                 if ch.pending.len() >= MAX_PENDING_PER_CHANNEL {
                     ch.pending.pop_front();
@@ -734,6 +774,7 @@ impl AmqpParser {
                 ch.pending.push_back(Pending {
                     msg,
                     timestamp_ns: ts,
+                    held,
                 });
             }
             _ => {} // handshake (Start, Tune), unmatched
@@ -750,6 +791,7 @@ impl AmqpParser {
             get_ok,
             gap_pending: false,
             gapped: false,
+            held: super::Held::new(&self.account),
         };
         let ch = self.channel(channel);
         match direction {
@@ -1083,6 +1125,54 @@ mod tests {
         );
         assert_eq!(m[0].content_type.as_deref(), Some("application/json"));
         assert_eq!(m[0].request_size_bytes, body.len() as u64);
+    }
+
+    /// Audit L6: once the server side lost sync, a "Channel.Close" or
+    /// "Connection.Close" read there may be bytes of a delivered body. It
+    /// does not drop the client's publish being assembled on that channel.
+    #[test]
+    fn close_on_an_unsynced_side_drops_no_client_state() {
+        for (class, closing) in [(20u16, 40u16), (10, 50)] {
+            let mut p = connected();
+            let mut args = 0u16.to_be_bytes().to_vec();
+            args.extend(s("x"));
+            args.extend(s("rk"));
+            args.push(0);
+            let mut start = method(1, 60, 40, &args);
+            start.extend(header(1, 10, Some("text/plain")));
+            start.extend(frame(FRAME_BODY, 1, b"abcd"));
+            assert!(msgs(p.feed(&start, Direction::Egress, 1)).is_empty());
+            p.server.unsynced = true;
+            let mut close = 200u16.to_be_bytes().to_vec();
+            close.extend(s("bye"));
+            close.extend([0, 0, 0, 0]);
+            p.feed(&method(1, class, closing, &close), Direction::Ingress, 2);
+            let m = msgs(p.feed(&frame(FRAME_BODY, 1, b"efghij"), Direction::Egress, 3));
+            assert_eq!(m.len(), 1, "{class}.{closing}");
+            assert_eq!(m[0].request_text.as_deref(), Some("abcdefghij"));
+        }
+    }
+
+    /// Audit M5: past the process's parser-state budget a body keeps no
+    /// bytes (sizes still count), the drop is counted, and what was held
+    /// is released with the parser.
+    #[test]
+    fn publish_body_past_the_budget_is_not_kept() {
+        let before = crate::protocol::state_held();
+        let drops = crate::protocol::parser_state_drops();
+        crate::protocol::STATE_BUDGET_LIMIT.with(|l| l.set(before + 100));
+        let mut p = connected();
+        let body = vec![b'b'; 4000];
+        let m = msgs(p.feed(&publish(1, "x", "rk", &body), Direction::Egress, 10));
+        crate::protocol::STATE_BUDGET_LIMIT.with(|l| l.set(crate::protocol::PARSER_STATE_BUDGET));
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].request_text, None);
+        assert_eq!(m[0].request_size_bytes, 4000);
+        assert!(crate::protocol::parser_state_drops() > drops);
+        let m = msgs(p.feed(&publish(1, "x", "rk", b"small"), Direction::Egress, 11));
+        assert_eq!(m[0].request_text.as_deref(), Some("small"));
+        drop(p);
+        assert_eq!(crate::protocol::state_held(), before);
     }
 
     #[test]

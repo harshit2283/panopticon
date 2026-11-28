@@ -225,7 +225,7 @@ sequenceDiagram
 
 1. **Correct Multi-Packet Handling**: Large queries spanning dozens of packets are correctly reassembled before parsing. No truncated queries in logs.
 
-2. **Memory Bounded**: `StreamBuffer` enforces a 256KB limit per direction. Oversized messages return an error rather than causing OOM.
+2. **Memory Bounded**: `StreamBuffer` enforces a 256KB limit per direction. A message larger than the buffer is skipped by its declared length and replaced by a short stand-in of the same type (2026-11 audit M6: it used to return an error and latch the connection for its life); only lost framing still ends parsing. Statement text, prepared statements and bound values are charged to a parser-state budget (4 MiB per connection, 256 MiB per agent).
 
 3. **State Visibility**: The `current_state()` method provides instant visibility into parser state for debugging production issues.
 

@@ -17,8 +17,11 @@
 //! `L7Message.dns_answers` (name, IPv4, TTL), kept apart from `headers`.
 //! The event loop extracts these and feeds `DnsCache::insert_observed()`.
 //! Only an answer to a query seen on the same flow (same transaction ID and
-//! question name) carries them: an unsolicited or spoofed response is
-//! exported as a message but names nothing (F8, F12).
+//! question name), sent by the flow's server side to the side that asked,
+//! carries them: an unsolicited or spoofed response, or one the querying
+//! side sent itself, is exported as a message but names nothing (F8, F12,
+//! audit M2). Of its A records, only those whose owner is the query name
+//! or a CNAME target reached from it name the query (audit L5).
 //!
 //! Responses pair with queries by transaction ID and name, never by order.
 //! A parser that did not see its flow from the start
@@ -156,17 +159,25 @@ impl DnsParser {
         ParseResult::Messages(msgs)
     }
 
-    /// One complete DNS message. The QR bit says whether it is a query or
-    /// a response, whichever hook captured it.
-    fn message(&mut self, data: &[u8], timestamp_ns: u64) -> ParseResult {
+    /// One complete DNS message, sent client→server (`Egress`) or
+    /// server→client (`Ingress`): the connection manager maps capture
+    /// direction to these from the flow's server endpoint, whichever hook
+    /// captured it. The QR bit says whether it is a query or a response.
+    /// Only a query from the client side opens an exchange, and only a
+    /// response from the server side can answer one (audit M2): a process
+    /// that sends a query and then its own "answer" on the same socket
+    /// names nothing.
+    fn message(&mut self, data: &[u8], direction: Direction, timestamp_ns: u64) -> ParseResult {
         if data.len() < 12 {
             return ParseResult::Error("DNS packet too short".into());
         }
         let flags = u16::from_be_bytes([data[2], data[3]]);
-        if (flags >> 15) & 1 == 1 {
-            self.parse_response(data, timestamp_ns)
-        } else {
-            self.parse_query(data, timestamp_ns)
+        match ((flags >> 15) & 1 == 1, direction) {
+            (true, _) => self.parse_response(data, direction == Direction::Ingress, timestamp_ns),
+            (false, Direction::Egress) => self.parse_query(data, timestamp_ns),
+            // A query from the server side asks the client nothing it
+            // answers on this flow.
+            (false, Direction::Ingress) => ParseResult::NeedMoreData,
         }
     }
 
@@ -214,8 +225,9 @@ impl DnsParser {
         ParseResult::NeedMoreData
     }
 
-    /// Parse a DNS response and export it with its query.
-    fn parse_response(&mut self, data: &[u8], timestamp_ns: u64) -> ParseResult {
+    /// Parse a DNS response and export it with its query. `from_server`:
+    /// it came from the flow's server side, so it may answer a query.
+    fn parse_response(&mut self, data: &[u8], from_server: bool, timestamp_ns: u64) -> ParseResult {
         let id = u16::from_be_bytes([data[0], data[1]]);
         let flags = u16::from_be_bytes([data[2], data[3]]);
         let rcode = flags & 0x000F;
@@ -242,15 +254,17 @@ impl DnsParser {
             }
             offset = new_offset + 4; // skip QTYPE + QCLASS
         }
-        // The response must answer the query this flow sent: same ID and
-        // same question. Anything else (an unsolicited or spoofed answer,
-        // or one the agent joined too late to see asked) is still exported,
-        // but must not name addresses in the DNS cache.
-        let matched = question.as_ref().is_some_and(|(name, _)| {
-            self.pending_queries
-                .get(&id)
-                .is_some_and(|p| p.qname.eq_ignore_ascii_case(name))
-        });
+        // The response must answer the query this flow sent: from the
+        // server side, same ID and same question. Anything else (an
+        // unsolicited or spoofed answer, one the querying side sent
+        // itself, or one the agent joined too late to see asked) is still
+        // exported, but must not name addresses in the DNS cache.
+        let matched = from_server
+            && question.as_ref().is_some_and(|(name, _)| {
+                self.pending_queries
+                    .get(&id)
+                    .is_some_and(|p| p.qname.eq_ignore_ascii_case(name))
+            });
         let pending = if matched {
             self.pending_queries.remove(&id)
         } else {
@@ -272,12 +286,19 @@ impl DnsParser {
             headers.push(("qtype".into(), qtype_to_string(qtype).to_string()));
         }
 
+        // Names that stand for the query name: itself, and each CNAME
+        // target reached from it (audit L5). An A record names the query
+        // only when its owner is one of them; any other owner in the
+        // answer section is not what was asked.
+        let mut chain: Vec<String> = qname.iter().cloned().collect();
+        let in_chain =
+            |chain: &[String], owner: &str| chain.iter().any(|n| n.eq_ignore_ascii_case(owner));
         for _ in 0..ancount.min(MAX_ANSWERS) {
             if offset >= data.len() {
                 break;
             }
 
-            let (_, name_end) = match parse_dns_name(data, offset) {
+            let (owner, name_end) = match parse_dns_name(data, offset) {
                 Some(r) => r,
                 None => break,
             };
@@ -308,7 +329,10 @@ impl DnsParser {
                 TYPE_A if rdlength == 4 => {
                     let ip = u32::from_be_bytes([rdata[0], rdata[1], rdata[2], rdata[3]]);
                     resolved_ips.push(std::net::Ipv4Addr::from(ip).to_string());
-                    if let Some(domain) = qname.as_deref().filter(|d| matched && !d.is_empty()) {
+                    if let Some(domain) = qname
+                        .as_deref()
+                        .filter(|d| matched && !d.is_empty() && in_chain(&chain, &owner))
+                    {
                         answers.push(super::DnsAnswer {
                             name: domain.to_string(),
                             ip,
@@ -322,6 +346,9 @@ impl DnsParser {
                 }
                 TYPE_CNAME => {
                     if let Some((cname, _)) = parse_dns_name(data, offset) {
+                        if in_chain(&chain, &owner) && !in_chain(&chain, &cname) {
+                            chain.push(cname.clone());
+                        }
                         cname_targets.push(cname);
                     }
                 }
@@ -386,7 +413,7 @@ impl DnsParser {
             if d.len() < 2 + len {
                 break;
             }
-            match self.message(&d[2..2 + len], timestamp_ns) {
+            match self.message(&d[2..2 + len], direction, timestamp_ns) {
                 ParseResult::Messages(m) => out.extend(m),
                 ParseResult::NeedMoreData => {}
                 err @ ParseResult::Error(_) => result = Some(err),
@@ -419,7 +446,7 @@ impl ProtocolParser for DnsParser {
             // A late parser's "datagram" may be a TCP segment from inside a
             // message: only one that is exactly a DNS message is read.
             Transport::Udp if self.late && !is_whole_message(data) => ParseResult::NeedMoreData,
-            Transport::Udp => self.message(data, timestamp_ns),
+            Transport::Udp => self.message(data, direction, timestamp_ns),
             Transport::Tcp => self.feed_tcp(data, direction, timestamp_ns),
         };
         self.scrub(result)
@@ -1058,17 +1085,27 @@ mod tests {
         assert_eq!(msg.latency_ns, Some(500));
     }
 
+    /// Server-side capture: the query arrives on ingress and the answer
+    /// leaves on egress. The connection manager maps both to the flow's
+    /// client→server / server→client directions (from its server
+    /// endpoint), so the exchange still pairs.
     #[test]
     fn query_captured_on_ingress_is_still_a_query() {
-        // Server-side capture: the query arrives on ingress.
-        let mut parser = DnsParser::new();
+        use crate::protocol::fsm::{ConnectionFsmManager, FsmResult};
+        let m = ConnectionFsmManager::new(4);
+        let (cl, sv) = ((1, 40000), (2, 53));
+        m.get_or_create_with_server(9, Protocol::Dns, Some(sv));
         let query = build_dns_query(0x0202, "svc.local", TYPE_A);
         assert!(matches!(
-            parser.feed(&query, Direction::Ingress, 1000),
-            ParseResult::NeedMoreData
+            m.process_packet_from(9, cl, Direction::Ingress, &query, 1000),
+            Some(FsmResult::WaitingForMore)
         ));
         let resp = build_dns_response(0x0202, 0, "svc.local", TYPE_A, &[]);
-        let msg = one(parser.feed(&resp, Direction::Egress, 2000));
+        let Some(FsmResult::MessageComplete(msg)) =
+            m.process_packet_from(9, sv, Direction::Egress, &resp, 2000)
+        else {
+            panic!("expected the exchange");
+        };
         assert_eq!(msg.latency_ns, Some(1000));
     }
 
@@ -1294,5 +1331,104 @@ mod tests {
             m.process_packet_from(9, sv, Direction::Ingress, &bad, 3),
             Some(FsmResult::WaitingForMore) | None
         ));
+    }
+
+    /// Audit M2: a process that sends a query and then, on the same
+    /// socket, a "response" to it names nothing: an answer counts only
+    /// when it comes from the server side of the flow (the parser's
+    /// `Ingress`, as the connection manager maps it from the socket's
+    /// server endpoint). The forged datagram leaves the query pending, so
+    /// the real answer still names its address.
+    #[test]
+    fn answer_sent_by_the_querying_side_names_nothing() {
+        use crate::protocol::fsm::{ConnectionFsmManager, FsmResult};
+        let m = ConnectionFsmManager::new(16);
+        let (cl, sv) = ((1, 40000), (2, 53));
+        m.get_or_create_with_server(9, Protocol::Dns, Some(sv));
+        m.mark_joined_late(9);
+        let send =
+            |src, data: &[u8], ts| match m.process_packet_from(9, src, Direction::Egress, data, ts)
+            {
+                Some(FsmResult::Messages(v)) => v,
+                Some(FsmResult::MessageComplete(v)) => vec![v],
+                _ => vec![],
+            };
+        let answer = |ip: [u8; 4]| {
+            let name = encode_dns_name("payments-db.internal");
+            build_dns_response(
+                0x1234,
+                0,
+                "payments-db.internal",
+                TYPE_A,
+                &[(&name, TYPE_A, 60, &ip)],
+            )
+        };
+        send(
+            cl,
+            &build_dns_query(0x1234, "payments-db.internal", TYPE_A),
+            1,
+        );
+        let forged = send(cl, &answer([10, 0, 0, 66]), 2);
+        assert!(
+            forged.iter().all(|m| m.dns_answers.is_empty()),
+            "{forged:?}"
+        );
+        let real = send(sv, &answer([10, 0, 0, 5]), 3);
+        assert_eq!(real.len(), 1, "{real:?}");
+        assert_eq!(
+            real[0].dns_answers.iter().map(|a| a.ip).collect::<Vec<_>>(),
+            vec![u32::from_be_bytes([10, 0, 0, 5])]
+        );
+        // A query arriving from the server side opens no exchange either.
+        let mut p = DnsParser::new();
+        p.feed(
+            &build_dns_query(0x4321, "svc.local", TYPE_A),
+            Direction::Ingress,
+            1,
+        );
+        let name = encode_dns_name("svc.local");
+        let resp = build_dns_response(
+            0x4321,
+            0,
+            "svc.local",
+            TYPE_A,
+            &[(&name, TYPE_A, 60, &[10, 0, 0, 7])],
+        );
+        assert!(a_records(p.feed(&resp, Direction::Ingress, 2)).is_empty());
+    }
+
+    /// Audit L5: an A record is attributed to the query name only when its
+    /// owner is that name or a CNAME target reached from it; an unrelated
+    /// owner in the answer section names nothing.
+    #[test]
+    fn a_records_of_another_owner_are_not_attributed_to_the_query() {
+        let mut p = DnsParser::new();
+        p.feed(
+            &build_dns_query(0x0505, "api.example.com", TYPE_A),
+            Direction::Egress,
+            1,
+        );
+        let q = encode_dns_name("api.example.com");
+        let edge = encode_dns_name("edge.cdn.test");
+        let other = encode_dns_name("unrelated.test");
+        let resp = build_dns_response(
+            0x0505,
+            0,
+            "api.example.com",
+            TYPE_A,
+            &[
+                (&q, TYPE_CNAME, 60, &edge),
+                (&edge, TYPE_A, 60, &[10, 0, 0, 1]),
+                (&other, TYPE_A, 60, &[10, 0, 0, 9]),
+                (&q, TYPE_A, 60, &[10, 0, 0, 2]),
+            ],
+        );
+        assert_eq!(
+            a_records(p.feed(&resp, Direction::Ingress, 2)),
+            vec![
+                format!("api.example.com|{}|60", u32::from_be_bytes([10, 0, 0, 1])),
+                format!("api.example.com|{}|60", u32::from_be_bytes([10, 0, 0, 2])),
+            ]
+        );
     }
 }

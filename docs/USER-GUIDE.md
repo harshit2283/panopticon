@@ -736,7 +736,7 @@ One JSON object per completed exchange. A real record (body shortened):
 | `request_body` | HTTP request body (POST/PUT/PATCH, forms) as text, at most `max_body_bytes`, after redaction |
 | `response_size_bytes` | Full body size, even when the body was larger than what was kept |
 | `headers` | Header names and values as sent on the wire (HTTP, HTTP/2 and gRPC metadata including `:path`; DNS `qtype`) |
-| `dns_answers` | DNS responses: the A records (`name`, `ip` as a 32-bit integer, `ttl_secs`) that answer a query seen on the same flow. They name services in the graph |
+| `dns_answers` | DNS responses: the A records (`name`, `ip` as a 32-bit integer, `ttl_secs`) that answer a query seen on the same flow, sent by its server side, owned by the query name or its CNAME chain. They name services in the graph |
 | `src_*`, `dst_*` | Addresses of the packet that completed the exchange (usually the response). Addresses are IPv4 as a 32-bit integer (`2130706433` = `127.0.0.1`). |
 | `pid` | TLS exchanges: the process whose TLS calls were captured |
 | `src_workload`, `dst_workload` | Kubernetes identity of `src_addr` / `dst_addr` (§5.6), e.g. `payments/checkout`. Present only with Kubernetes identity on and the address known to the API. |
@@ -1209,8 +1209,9 @@ What is exported then:
     (`<field withheld>`); any other path goes to the usual rules (keyed
     query values masked);
   - Kafka: a Metadata response names topic IDs on its own connection
-    only, never for the pipeline's other connections (names learned on
-    other connections still resolve on it);
+    only, never for the pipeline's other connections; and a TLS
+    connection, which has no broker endpoint, resolves only the names its
+    own Metadata responses gave;
   - DNS: never parsed over TLS. DNS over TLS (port 853) is not decoded,
     and a TLS connection to port 53 is not read as DNS.
   A parser restarted after lost bytes keeps its connection's TLS rule.
@@ -1593,6 +1594,34 @@ makes the connection unsynced for the rest of its life: records keep
 a known API name (`Unknown` for any other key, without its number) and
 the sizes only (no `api_version`, which is frame bytes too), and its
 Metadata responses name no topic ID for the other connections.
+Topic IDs (Fetch v13+ carries IDs, not names) are named per cluster,
+because Kafka is detected by port and any process can answer a
+Metadata request on 9092 with a real topic's ID under a name of its
+choosing. Each broker endpoint (server address and port) keeps the
+names its own Metadata responses gave. A Fetch from broker B is named
+from B's own names first; else by the name every broker endpoint that
+knows the ID agrees on (clients read Metadata from a bootstrap broker,
+then fetch from the partition leaders it lists, often by a host name).
+When endpoints name an ID differently, none of them names it: the
+topic is exported as its ID in hex, as it is when no endpoint named it.
+
+So a forged Metadata response can neither rename nor evict what
+another endpoint's own Metadata named, and it cannot rename a topic
+another endpoint named for a Fetch to any other broker: the
+disagreement leaves the ID in hex (a forger can turn a name into hex,
+not into another name). It can name an ID on its own only where no
+other endpoint map still held names it (the maps age, so on an idle
+pipeline a flood can evict the genuine maps first), and only an ID it
+knows: topic IDs are 128-bit
+UUIDs, which any client authorised on the cluster reads from Metadata
+(v10+), and anyone who sees the cluster's traffic reads on the wire.
+
+The maps are bounded and age instead of filling for good: 1,024
+broker endpoints (past it the map read least recently is dropped),
+16,384 IDs per endpoint (past it its least recently used eighth),
+65,536 in all (past it whole endpoint maps, least recently read
+first, so a map flooding IDs no Fetch reads goes before the cluster's).
+Each eviction or refusal counts in `panopticon_parser_state_drops_total`.
 
 **DNS** responses are paired by transaction ID and query name, never by
 order. Over UDP every datagram is a whole message, so there is no
@@ -1603,10 +1632,49 @@ byte. Over TCP (length-prefixed messages) a connection the agent joined
 mid-stream exports the method and sizes only for the rest of its life:
 a length prefix found there may lie inside a message (a TXT record can
 hold a whole forged response), so no name, record, status or DNS answer
-is exported from it.
+is exported from it. A response counts only when it comes from the
+address and port the query went to; one from anywhere else is
+exported without names or answers. Known limit: answers are lost where
+the reply legitimately comes from elsewhere (an unconnected UDP socket
+asking several resolvers, a multi-homed resolver answering from
+another address); accepting
+them would let any local sender that guesses the 16-bit transaction ID
+and the question name an address.
 
 **gRPC and HTTP/2** responses are paired by stream ID, so a call answered
 out of order, reset, or never answered moves no other call.
+
+**Large messages and parser memory.** Each direction of a connection is
+reassembled in a 256 KiB buffer. A message larger than that (a large
+PostgreSQL or MySQL row, statement or bound value, a Redis value, an
+HTTP/2 frame after a peer raised its maximum frame size) is skipped by
+the length its framing declares, and the connection goes on as before:
+- PostgreSQL and MySQL: the exchange is still recorded; a statement in
+  such a message keeps its keyword only (`SELECT`), a Bind or
+  COM_STMT_EXECUTE exports no bound value, and a statement prepared from
+  such a message binds none later. The rows are not needed. A MySQL
+  packet of 16 MiB (continued by the next) makes the connection
+  untrusted, as before.
+- Redis: an oversized command keeps its name only (no key, no argument);
+  an oversized reply answers its command as `(oversized)`. A command that
+  changes how replies line up (MULTI, SUBSCRIBE, …) ends matching.
+- HTTP/2: an oversized DATA frame keeps the body's first bytes (the body
+  cap) and counts its size; an oversized header block is not decoded, so
+  that side's headers are withheld from then on.
+Only when the framing itself is lost does a connection stop being read.
+Skipped messages count in `panopticon_parser_oversized_messages_total`.
+Statement text longer than 64 KiB keeps its keyword only (PostgreSQL,
+MySQL). What parsers keep between packets (queued requests, statement
+text, bodies and headers being assembled, bound values) is bounded at
+4 MiB per connection and 256 MiB for the agent, beside the stream
+buffers: past it a body keeps no more bytes (one with bytes dropped in
+its middle is withheld), a statement keeps its keyword, a Redis command
+its name, an AMQP request is exported without waiting for its reply,
+and each drop counts in `panopticon_parser_state_drops_total`. Nothing
+more is exported under pressure, only less. Not yet charged to that
+budget: HTTP/1.1 requests awaiting a response (at most 64 per
+connection, 64 KiB of body each) and Kafka requests awaiting a response
+(at most 256, 64 KiB of record text each).
 
 **After an agent restart**, a TCP connection that was open before the
 agent started (a keep-alive client, a connection pool, a Kafka
@@ -1731,6 +1799,8 @@ leave the node, use `metrics_only`.
 | `panopticon_k8s_metadata_stale` | 1 while pod or service metadata is stale (the Kubernetes API has not answered for twice the re-list interval): their names are dropped; for pods, `pod_filter` keeps the pods last selected (§5.6) |
 | `panopticon_drops_export_full_total` | Parsed exchanges the JSON writer could not keep up with (slow disk) |
 | `panopticon_drops_parser_error_total` | Streams a parser gave up on |
+| `panopticon_parser_oversized_messages_total` | Messages larger than a parser's 256 KiB stream buffer (a large row, value, statement or HTTP/2 frame), skipped by their length; the exchange is still exported, without what was skipped (§5.3) |
+| `panopticon_parser_state_drops_total` | Times a parser dropped state it would have kept because its connection's (4 MiB) or the agent's (256 MiB) parser-state budget was spent: a body not kept, a statement kept as its keyword, a queued command kept by name (§5.3); also a Kafka topic-ID map that evicted or refused an entry. Past half the 256 MiB budget a connection may grow only to an equal share of the second half among the connections then holding state (no floor). Shares are taken as connections grow, so one process opening connections over time can still fill the budget; every connection on the node then keeps what it holds but cannot grow, and each refusal counts here. Steady growth means many connections hold large unanswered state |
 | `panopticon_tcp_segments_ignored_total` | TCP segments not parsed: retransmissions of bytes already parsed (normal on lossy links), or segments and RSTs outside the connection's sequence window (forged, or stale). Only the next expected bytes of each direction reach the parsers, once |
 | `panopticon_tcp_reorder_held_total` | TCP records held briefly because their bytes arrived ahead of the next expected byte: the records of two packets of one socket, captured on two CPUs at once, can reach the agent interleaved. Held with the rest of that connection's records (at most 5 ms, 128 KiB per connection, 1,024 records per worker) until the missing bytes arrive |
 | `panopticon_tcp_reorder_gaps_total` | Records that went on with the hole before them still open (the hold's time or space bound was reached, or the hole was wider than 64 KiB): the missing bytes are taken as lost, a gap for the parser (§5.3) |
@@ -1864,7 +1934,10 @@ and in the event log's `src_workload` / `dst_workload`:
 | Anything else | DNS name seen in traffic, else `ip:port` (servers) / `ip` (clients) | `10.0.0.9:5432` |
 
 A DNS name is taken only from an answer to a query seen on the same flow
-(same transaction ID and question name), only if it is a plain hostname
+(same transaction ID and question name), sent by the flow's server side
+(an "answer" the querying socket sends itself names nothing), from A
+records of the query name or of a CNAME target reached from it, only if
+it is a plain hostname
 (not an address, nor anything shaped like the names above), for at most an
 hour whatever its TTL, and, unless the mode is `full`, only if it holds no
 PII. Any process can still look up a name of its choosing at a resolver it

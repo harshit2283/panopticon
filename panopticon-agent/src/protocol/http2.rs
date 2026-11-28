@@ -93,6 +93,9 @@ struct StreamState {
     response_protobuf: bool,
     /// Insertion order, for evicting the oldest stream at capacity.
     seq: u64,
+    /// The bodies and headers kept, held of the parser-state budget
+    /// (audit M5) until the stream is emitted or evicted.
+    held: super::Held,
 }
 
 /// Per-direction framing and HPACK state.
@@ -160,6 +163,8 @@ pub struct Http2Parser {
     /// a TLS key): a DATA frame found may lie inside another's payload, so
     /// no body is exported, whatever credential masking says. For good.
     framing_unproven: bool,
+    /// What this connection's streams hold of the parser-state budget.
+    account: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Http2Parser {
@@ -181,6 +186,7 @@ impl Http2Parser {
                 Protocol::Http2
             },
             framing_unproven: false,
+            account: Default::default(),
         }
     }
 
@@ -220,8 +226,10 @@ impl Http2Parser {
         }
         let seq = self.next_seq;
         self.next_seq += 1;
+        let account = &self.account;
         self.streams.entry(id).or_insert_with(|| StreamState {
             seq,
+            held: super::Held::new(account),
             ..Default::default()
         })
     }
@@ -400,14 +408,34 @@ impl Http2Parser {
                 stream.response_gap = true;
             }
         }
-        let (buf, size) = if from_client {
-            (&mut stream.request_body, &mut stream.request_size)
+        let room = MAX_BODY.saturating_sub(if from_client {
+            stream.request_body.len()
         } else {
-            (&mut stream.response_body, &mut stream.response_size)
+            stream.response_body.len()
+        });
+        let take = body.len().min(room);
+        // Past the parser-state budget the body keeps no more bytes: any
+        // kept later would follow a hole, so it is withheld then.
+        let kept = take == 0 || stream.held.grow(take);
+        let (buf, size, gap) = if from_client {
+            (
+                &mut stream.request_body,
+                &mut stream.request_size,
+                &mut stream.request_gap_pending,
+            )
+        } else {
+            (
+                &mut stream.response_body,
+                &mut stream.response_size,
+                &mut stream.response_gap_pending,
+            )
         };
         *size += body.len() as u64;
-        let room = MAX_BODY.saturating_sub(buf.len());
-        buf.extend_from_slice(&body[..body.len().min(room)]);
+        if kept {
+            buf.extend_from_slice(&body[..take]);
+        } else {
+            *gap = true;
+        }
         if !from_client && flags & FLAG_END_STREAM != 0 {
             return FrameEvent::Complete(stream_id);
         }
@@ -492,6 +520,11 @@ impl Http2Parser {
             stream.response_headers_seen = true;
         }
         stream.header_bytes = stream.header_bytes.saturating_add(used.min(budget));
+        // Kept twice at most (the header list and a field of its own).
+        let cost: usize = decoded.iter().map(|(n, v)| 2 * (n.len() + v.len())).sum();
+        if cost > 0 && !stream.held.grow(cost) {
+            decoded.clear(); // over the budget: this block's headers are not kept
+        }
         for (name, value) in decoded {
             let name = String::from_utf8_lossy(&name).to_lowercase();
             let value = String::from_utf8_lossy(&value).into_owned();
@@ -567,6 +600,72 @@ impl Http2Parser {
         msg.payload_text = text(&stream.response_body, response_protobuf)
             .filter(|_| shown && !stream.response_gap);
         Some(msg)
+    }
+
+    /// `from_client`'s buffer is full and its front frame is longer than
+    /// the buffer (a peer raised SETTINGS_MAX_FRAME_SIZE; audit M6): drop
+    /// it by its length instead of ending the connection's parsing. A DATA
+    /// frame keeps its buffered bytes as the body's prefix (more than the
+    /// body cap) and counts the rest in the size; END_STREAM still applies
+    /// once the frame is dropped. A HEADERS, CONTINUATION or PUSH_PROMISE
+    /// frame loses its block, so that side's HPACK table is unknown from
+    /// there: `headers_lost`, as for any block not decoded. False when the
+    /// front frame fits. Counted.
+    fn start_oversized(&mut self, from_client: bool) -> bool {
+        let side = if from_client {
+            &mut self.client
+        } else {
+            &mut self.server
+        };
+        let max = side.buf.len() + side.buf.room();
+        let data = side.buf.data();
+        if data.len() < FRAME_HEADER_SIZE || side.discard > 0 {
+            return false;
+        }
+        let len = (data[0] as usize) << 16 | (data[1] as usize) << 8 | data[2] as usize;
+        let total = FRAME_HEADER_SIZE + len;
+        if total <= max {
+            return false;
+        }
+        let (frame_type, flags) = (data[3], data[4]);
+        let stream_id = u32::from_be_bytes([data[5] & 0x7F, data[6], data[7], data[8]]);
+        let missing = total - data.len();
+        super::count_oversized();
+        if frame_type != FRAME_DATA {
+            if matches!(
+                frame_type,
+                FRAME_HEADERS | FRAME_CONTINUATION | FRAME_PUSH_PROMISE
+            ) {
+                side.pending_block = None;
+                side.headers_lost = true;
+            }
+            side.buf.clear();
+            side.discard = missing;
+            side.discard_frame = (frame_type == FRAME_HEADERS && flags & FLAG_END_STREAM != 0)
+                .then_some((stream_id, FLAG_END_STREAM));
+            return true;
+        }
+        let payload = &data[FRAME_HEADER_SIZE..];
+        let prefix = if flags & FLAG_PADDED != 0 {
+            let end = len.saturating_sub(payload.first().map_or(len, |&p| p as usize));
+            payload.get(1..end.min(payload.len())).unwrap_or_default()
+        } else {
+            payload
+        }
+        .to_vec();
+        let other = (payload.len() - prefix.len()) as u64;
+        side.buf.clear();
+        side.discard = missing;
+        side.discard_frame = Some((stream_id, flags));
+        self.on_data(from_client, stream_id, 0, &prefix, 0);
+        let stream = self.stream(stream_id);
+        let size = if from_client {
+            &mut stream.request_size
+        } else {
+            &mut stream.response_size
+        };
+        *size += other + missing as u64;
+        true
     }
 
     /// Bytes `n` of the stream from `direction` were never captured. Only a
@@ -783,25 +882,42 @@ impl ProtocolParser for Http2Parser {
             // precede the client's preface).
             self.server_fed = true;
         }
-        let side = if from_client {
-            &mut self.client
-        } else {
-            &mut self.server
-        };
-        if side.buf.extend(data).is_err() {
-            return ParseResult::Error("HTTP/2 buffer overflow".into());
-        }
-        if !self.client_fed {
-            // The server's bytes are held unread until the client's side
-            // starts: its preface proves the connection is HTTP/2 seen from
-            // its start, its absence latches this parser.
-            return ParseResult::NeedMoreData;
-        }
         let mut messages = Vec::new();
-        self.process_side(from_client, ts, &mut messages);
-        if started && self.server_fed {
-            // The server's bytes held before the client's side started.
-            self.process_side(false, ts, &mut messages);
+        loop {
+            let side = if from_client {
+                &mut self.client
+            } else {
+                &mut self.server
+            };
+            let take = side.buf.room().min(data.len());
+            let _ = side.buf.extend(&data[..take]);
+            data = &data[take..];
+            if !self.client_fed {
+                // The server's bytes are held unread until the client's
+                // side starts: its preface proves the connection is HTTP/2
+                // seen from its start, its absence latches this parser.
+                if !data.is_empty() {
+                    return ParseResult::Error("HTTP/2 buffer overflow".into());
+                }
+                return ParseResult::NeedMoreData;
+            }
+            self.process_side(from_client, ts, &mut messages);
+            if std::mem::take(&mut started) && self.server_fed {
+                // The server's bytes held before the client's side started.
+                self.process_side(false, ts, &mut messages);
+            }
+            if data.is_empty() {
+                break;
+            }
+            let full = if from_client {
+                self.client.buf.room() == 0
+            } else {
+                self.server.buf.room() == 0
+            };
+            // A frame longer than the buffer is dropped by its length.
+            if full && !self.start_oversized(from_client) {
+                return ParseResult::Error("HTTP/2 buffer overflow".into());
+            }
         }
         if messages.is_empty() {
             ParseResult::NeedMoreData
@@ -1366,6 +1482,148 @@ mod tests {
         assert_eq!(msgs[0].status, Some(200));
         assert_eq!(msgs[0].payload_text.as_deref(), Some("<html>hi</html>"));
         assert_eq!(msgs[0].latency_ns, Some(600));
+    }
+
+    /// Audit M6: a DATA frame longer than the stream buffer (a peer that
+    /// raised SETTINGS_MAX_FRAME_SIZE) is dropped by its length: its
+    /// stream completes with its size counted, and the next stream on the
+    /// connection exports its headers. Fed in 16 KiB segments.
+    #[test]
+    fn oversized_data_frame_is_skipped_and_the_connection_goes_on() {
+        let (mut ce, mut se) = (hpack::Encoder::new(), hpack::Encoder::new());
+        let mut p = Http2Parser::new(false);
+        let get = |ce: &mut hpack::Encoder<'static>, sid, path: &str| {
+            let h = encode(
+                ce,
+                &[(":method", "GET"), (":path", path), (":scheme", "https")],
+            );
+            make_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, sid, &h)
+        };
+        let mut req = preface();
+        req.extend(get(&mut ce, 1, "/big"));
+        assert!(messages(p.feed(&req, Direction::Egress, 1000)).is_empty());
+        let mut resp = make_frame(
+            FRAME_HEADERS,
+            FLAG_END_HEADERS,
+            1,
+            &encode(
+                &mut se,
+                &[(":status", "200"), ("content-type", "text/plain")],
+            ),
+        );
+        resp.extend(make_frame(
+            FRAME_DATA,
+            FLAG_END_STREAM,
+            1,
+            &vec![b'x'; 300_000],
+        ));
+        let mut out = vec![];
+        for c in resp.chunks(16 * 1024) {
+            match p.feed(c, Direction::Ingress, 2000) {
+                ParseResult::Messages(m) => out.extend(m),
+                ParseResult::NeedMoreData => {}
+                ParseResult::Error(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].path.as_deref(), Some("/big"));
+        assert_eq!(out[0].status, Some(200));
+        assert_eq!(out[0].response_size_bytes, 300_000);
+        assert!(
+            out[0]
+                .payload_text
+                .as_ref()
+                .is_some_and(|t| t.len() <= MAX_BODY)
+        );
+        p.feed(&get(&mut ce, 3, "/next"), Direction::Egress, 3000);
+        let resp = make_frame(
+            FRAME_HEADERS,
+            FLAG_END_HEADERS | FLAG_END_STREAM,
+            3,
+            &encode(&mut se, &[(":status", "204")]),
+        );
+        let out = messages(p.feed(&resp, Direction::Ingress, 3500));
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].path.as_deref(), Some("/next"));
+        assert_eq!(out[0].status, Some(204));
+        assert!(!p.framing_unproven && !p.server.headers_lost);
+    }
+
+    /// The brief: a connection joined late (no preface seen) keeps its
+    /// framing unproven through an oversized DATA frame skipped by its
+    /// length: no body text leaves.
+    #[test]
+    fn joined_late_then_oversized_data_frame_stays_unproven() {
+        let (mut ce, mut se) = (hpack::Encoder::new(), hpack::Encoder::new());
+        let mut p = Http2Parser::new(false);
+        p.joined_late();
+        let h = encode(
+            &mut ce,
+            &[(":method", "GET"), (":path", "/big"), (":scheme", "https")],
+        );
+        let req = make_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &h);
+        let mut out = messages(p.feed(&req, Direction::Egress, 1000));
+        let mut resp = make_frame(
+            FRAME_HEADERS,
+            FLAG_END_HEADERS,
+            1,
+            &encode(
+                &mut se,
+                &[(":status", "200"), ("content-type", "text/plain")],
+            ),
+        );
+        let body: Vec<u8> = b"canary-body "
+            .iter()
+            .cycle()
+            .take(300_000)
+            .copied()
+            .collect();
+        resp.extend(make_frame(FRAME_DATA, FLAG_END_STREAM, 1, &body));
+        for c in resp.chunks(16 * 1024) {
+            match p.feed(c, Direction::Ingress, 2000) {
+                ParseResult::Messages(m) => out.extend(m),
+                ParseResult::NeedMoreData => {}
+                ParseResult::Error(e) => panic!("{e}"),
+            }
+        }
+        let all = format!("{out:?}");
+        assert!(!all.contains("canary"), "{all}");
+        assert!(p.framing_unproven);
+    }
+
+    /// Audit M5: a stream's bodies and headers are held of the
+    /// parser-state budget; past it a body keeps no bytes (later ones
+    /// would follow a hole: withheld), its size still counts, and the
+    /// stream's hold is released when it is emitted.
+    #[test]
+    fn stream_state_past_the_budget_is_not_kept() {
+        let before = crate::protocol::state_held();
+        let (mut ce, mut se) = (hpack::Encoder::new(), hpack::Encoder::new());
+        let mut p = Http2Parser::new(false);
+        let mut req = preface();
+        let h = encode(
+            &mut ce,
+            &[(":method", "POST"), (":path", "/up"), (":scheme", "https")],
+        );
+        req.extend(make_frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, &h));
+        p.feed(&req, Direction::Egress, 1);
+        crate::protocol::STATE_BUDGET_LIMIT.with(|l| l.set(crate::protocol::state_held() + 10));
+        let mut body = make_frame(FRAME_DATA, 0, 1, &[b'a'; 1000]);
+        body.extend(make_frame(FRAME_DATA, FLAG_END_STREAM, 1, b"tail"));
+        p.feed(&body, Direction::Egress, 2);
+        crate::protocol::STATE_BUDGET_LIMIT.with(|l| l.set(crate::protocol::PARSER_STATE_BUDGET));
+        let resp = make_frame(
+            FRAME_HEADERS,
+            FLAG_END_HEADERS | FLAG_END_STREAM,
+            1,
+            &encode(&mut se, &[(":status", "201")]),
+        );
+        let out = messages(p.feed(&resp, Direction::Ingress, 3));
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].path.as_deref(), Some("/up"));
+        assert_eq!(out[0].request_text, None);
+        assert_eq!(out[0].request_size_bytes, 1004);
+        assert_eq!(crate::protocol::state_held(), before);
     }
 
     #[test]

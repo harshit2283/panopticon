@@ -42,6 +42,10 @@ pub struct AgentMetrics {
     /// 1 while Kubernetes metadata is stale (the API has not answered).
     pub k8s_metadata_stale: Gauge<u64, AtomicU64>,
     pub tcp_segments_ignored: Counter<u64>,
+    /// Parser-state budget drops and messages larger than a stream buffer
+    /// skipped by their framing (protocol/mod.rs).
+    pub parser_state_drops: Counter<u64>,
+    pub parser_oversized_messages: Counter<u64>,
     pub tcp_reorder_held: Counter<u64>,
     pub tcp_reorder_gaps: Counter<u64>,
     /// `raise_packet_cap` (conn_cap.rs): connections raised, packets that
@@ -175,6 +179,23 @@ impl AgentMetrics {
             "TCP segments not parsed: retransmissions of bytes already parsed, or \
              outside the connection's sequence window (forged segments, stale RST / FIN)",
             tcp_segments_ignored.clone(),
+        );
+
+        let parser_state_drops = Counter::<u64>::default();
+        registry.register(
+            "panopticon_parser_state_drops",
+            "Times a parser dropped state it would have kept (a body, statement text, \
+             a queued request's arguments) because its connection's or the agent's \
+             parser-state budget was spent, or a bounded Kafka table (topic IDs, \
+             brokers) evicted or refused an entry",
+            parser_state_drops.clone(),
+        );
+        let parser_oversized_messages = Counter::<u64>::default();
+        registry.register(
+            "panopticon_parser_oversized_messages",
+            "Messages larger than a parser's 256 KiB stream buffer, skipped by their \
+             framing (the exchange is exported without what was skipped)",
+            parser_oversized_messages.clone(),
         );
 
         let tcp_reorder_held = Counter::<u64>::default();
@@ -329,6 +350,8 @@ impl AgentMetrics {
             drops_panic,
             k8s_metadata_stale,
             tcp_segments_ignored,
+            parser_state_drops,
+            parser_oversized_messages,
             tcp_reorder_held,
             tcp_reorder_gaps,
             conn_cap_raised,
@@ -475,6 +498,12 @@ impl AgentMetrics {
                 .inner()
                 .store(value.load(Ordering::Relaxed), Ordering::Relaxed);
         }
+        self.parser_state_drops
+            .inner()
+            .store(crate::protocol::parser_state_drops(), Ordering::Relaxed);
+        self.parser_oversized_messages
+            .inner()
+            .store(crate::protocol::oversized_messages(), Ordering::Relaxed);
         let (user, builtin) = crate::protocol::credential_matches();
         self.credential_matches_user
             .inner()

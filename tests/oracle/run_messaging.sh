@@ -33,7 +33,7 @@
 # record after the cut response's last one only when the leg's saved
 # /metrics shows no loss (ring drops, reorder gaps, truncated captures,
 # parser errors, channel / export / rate-limit / panic drops, worker and
-# reader restarts all zero: score_mq.py
+# reader restarts, parser state drops all zero: score_mq.py
 # --metrics; node-wide counters, which other traffic on the node moves
 # too); otherwise, or where the place past the cap is not proven, a missing
 # record counts as lost. mq_oracle.py keeps every Fetch response below the
@@ -220,7 +220,8 @@ open(out, "w").write(text)
 names = ["capture_truncated_total", "kernel_ringbuf_drops_total", "events_dropped_total",
          "tcp_reorder_gaps_total", "tcp_segments_ignored_total", "drops_parser_error_total",
          "drops_channel_full_total", "drops_export_full_total", "drops_rate_limit_total",
-         "drops_panic_total", "worker_restarts_total", "reader_restarts_total"]
+         "drops_panic_total", "worker_restarts_total", "reader_restarts_total",
+         "parser_state_drops_total", "parser_oversized_messages_total"]
 total = dict.fromkeys(names, 0)
 for line in text.splitlines():
     m = re.match(r"panopticon_(\w+?)(?:\{.*\})? (\S+)$", line)
