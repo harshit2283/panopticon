@@ -168,6 +168,11 @@ status=0
 ((REL == MADE)) || { echo "FAIL: $MADE attaches made during the churn, $REL released"; status=1; }
 ((FDS == BASE_FDS)) || { echo "FAIL: $FDS uprobe descriptors after the churn, baseline $BASE_FDS"; status=1; }
 ((LONG_ATTACHES == 1)) || { echo "FAIL: the long-running container was attached $LONG_ATTACHES times"; status=1; }
+if ((MADE > 0)); then
+  ((KILLED > 0)) || { echo "FAIL: no container's process was killed during its attach ($N_GONE tried)"; status=1; }
+else
+  echo "CHURN note: nothing attached during the churn, so the killed-during-attach check is skipped"
+fi
 ((MADE == 0)) && echo "CHURN note: no attach during the churn (covered by the long-running container's landed inode: a kernel without attach cookies)"
 if ((status != 0)); then
   echo "TLS attach and release lines:"

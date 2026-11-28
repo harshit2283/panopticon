@@ -400,7 +400,9 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
   Whatever holds, an attach whose probed code changed is released in
   that scan (`panopticon_tls_released_changed_total`): before the attach
   the bytes at every probe offset are read through the kept descriptor,
-  and the examined file's (size, mtime, ctime) kept; at each scan a fstat
+  and the examined file's (size, mtime, ctime) kept (if the descriptor's
+  already differ, the file was rewritten since it was examined, and the
+  attach counts as changed at its first scan); at each scan a fstat
   that differs from those (a rewrite, `cp -p` and `touch -r` included,
   which put size and mtime back but not ctime) reads the bytes again; any
   difference releases the attach (its probes sit on other instructions;

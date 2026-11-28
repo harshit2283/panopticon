@@ -426,6 +426,8 @@ pub fn attach_tls_uprobes(
         .file_key
         .map(|(_, _, mtime, size, ctime)| (size, mtime, ctime));
     let offsets = crate::platform::proc_scanner::probe_offsets(&target.tls_type);
+    // Kept with the links (proc_scanner.rs `Attached::release_unused`).
+    let kept = crate::platform::tls_links::KeptFile::new(file, baseline, &offsets);
     let mut links = LinkIds::new();
     let probes = attach_tls_uprobes_to(ebpf, &pinned, &mut links, go_reads);
     if probes == 0 {
@@ -434,12 +436,10 @@ pub fn attach_tls_uprobes(
     }
     let landed = match target.file_key {
         Some(key) if probes > 0 && probe_copies_all_emit() => {
-            crate::platform::proc_scanner::landed_inode(&file, key)
+            crate::platform::proc_scanner::landed_inode(&kept.file, key)
         }
         _ => None,
     };
-    // Kept with the links (proc_scanner.rs `Attached::release_unused`).
-    let kept = crate::platform::tls_links::KeptFile::new(file, baseline, &offsets);
     if probes > 0 {
         info!(
             pid = target.pid,

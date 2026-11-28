@@ -45,6 +45,9 @@ pub struct KeptFile {
     pub file: std::fs::File,
     baseline: std::cell::Cell<(u64, i64, i64)>,
     probes: Vec<(u64, Vec<u8>)>,
+    /// The file's times already differed from the examined baseline when
+    /// its bytes were read: they may not be the examined code.
+    changed_at_open: bool,
 }
 
 /// A file's (size, mtime, ctime), times in ns, as proc_scanner.rs
@@ -61,11 +64,14 @@ pub fn times_of(m: &std::fs::Metadata) -> (u64, i64, i64) {
 
 impl KeptFile {
     /// Keep `file`, with `baseline` (size, mtime, ctime of the examined
-    /// file; fstat now if None) and the bytes at each of `offsets` now.
+    /// file; fstat now if None) and the bytes at each of `offsets` now
+    /// (before the attach). If the file's times no longer equal the
+    /// examined baseline (rewritten since it was examined), the attach is
+    /// changed from the start ([`KeptFile::state`]).
     pub fn new(file: std::fs::File, baseline: Option<(u64, i64, i64)>, offsets: &[u64]) -> Self {
-        let baseline = baseline
-            .or_else(|| file.metadata().ok().map(|m| times_of(&m)))
-            .unwrap_or_default();
+        let now = file.metadata().ok().map(|m| times_of(&m));
+        let changed_at_open = matches!((baseline, now), (Some(b), Some(n)) if b != n);
+        let baseline = baseline.or(now).unwrap_or_default();
         let probes = offsets
             .iter()
             .map(|&off| (off, read_at(&file, off)))
@@ -74,6 +80,7 @@ impl KeptFile {
             file,
             baseline: std::cell::Cell::new(baseline),
             probes,
+            changed_at_open,
         }
     }
 
@@ -86,6 +93,12 @@ impl KeptFile {
             return FileState::UNCHANGED;
         };
         let linked = m.nlink() > 0;
+        if self.changed_at_open {
+            return FileState {
+                linked,
+                changed: true,
+            };
+        }
         let now = times_of(&m);
         if now == self.baseline.get() {
             return FileState {
@@ -237,6 +250,12 @@ mod tests {
             st.changed && st.linked,
             "same size and mtime, new code: {st:?}"
         );
+        // Rewritten between examination and the attach: changed at once.
+        let examined = times_of(&std::fs::metadata(&path).unwrap());
+        tick();
+        open().write_all_at(&[0xcc], 200).unwrap();
+        let late = KeptFile::new(open(), Some(examined), &[0, 64]);
+        assert!(late.state().changed, "rewritten before its bytes were read");
         std::fs::remove_file(&path).unwrap();
         assert!(!kept.state().linked);
     }
