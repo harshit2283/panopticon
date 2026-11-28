@@ -328,8 +328,8 @@ production-hardened compliance platform.
     `Fetch` against the configured cap: a record after the cut of the
     response that carried it is reported as "past body cap", apart from
     recall, when the leg's loss counters (ring drops, reorder gaps,
-    truncated captures, parser errors, channel, export-queue and
-    rate-limit drops) are all zero; any other missing
+    truncated captures, parser errors, channel, export-queue,
+    rate-limit and panic drops, worker and reader restarts) are all zero; any other missing
     record, and every one in a leg with any loss, is still lost
     (BENCHMARKS.md, Kafka, AMQP, DNS). Rescored that way the 96.8% run is 419/419 with 14 past
     body cap. Since 2026-11-28 "after the cut" must be proven: later in
@@ -356,6 +356,22 @@ production-hardened compliance platform.
     one each on 7.0, 6.8, 5.15 and 9.8) gave the same score: `Fetch`
     439/439, lost 0, 8 past body cap (all from the held cut phase),
     every loss counter 0; AMQP and DNS 100%.
+    The loss counters are the node's: on a shared build VM (6.8,
+    2026-11-28) the SSH session and other tests' traffic made
+    `capture_truncated_total` 39 to 174 per leg with no Kafka packet
+    cut (in one leg a debug build traced all 39 truncated records to the
+    SSH session and another test's loopback TLS; in every failing leg no packet
+    of a raised connection was over 16 KiB or cut), which withheld the exclusion and failed the leg at random (Fetch
+    98.1%, the same 5 records missing as in a passing run). Since then
+    the held cut's records carry a 3000-byte pad (truth `pad`), and a
+    record whose place in the cut response is proven is excused, whatever
+    the counters, when the pads of the records before it in that
+    response alone reach the cap: it starts past the cap in the text the
+    broker sent, so a capture that lost nothing would not export it
+    either. The counter-gated rule still covers the rest. Five runs on
+    that VM (300 and 500 operations, seeds 3, 7, 11, one with 60 MB of
+    unrelated HTTP over the oracle's veth, `capture_truncated_total` 42
+    to 1842): `Fetch` 100%, lost 0, every past-cap record proven by size.
     On RHEL 9 an earlier run had passed (100%, one at 85%) before the
     AMQP fail-closed change; the 2026-11-28 run above is the current one.
     Open failure: at CI size (300 operations, seed 7) on 6.8 (build VM,
@@ -574,8 +590,8 @@ production-hardened compliance platform.
     masking is on.
   - Kafka, AMQP and DNS are scored against ground truth
     (`tests/oracle/run_messaging.sh`; Kafka `Fetch` records proven past
-    the body cap are reported apart as "past body cap" when the leg lost
-    nothing,
+    the body cap are reported apart as "past body cap" when the pads
+    before them reach the cap, or when the leg lost nothing,
     and every leg prints the
     agent's loss counters and `raise_packet_cap` counters). Compressed Kafka record batches are
     not decoded, and Kafka is recognised on port 9092 only.

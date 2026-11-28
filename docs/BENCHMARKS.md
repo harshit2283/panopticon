@@ -431,7 +431,8 @@ response of 1 MiB or more or one without a latency, can equally be one the
 agent dropped from a later response, and counts as lost (`score_mq.py` docstring; its fixtures are in
 `tests/oracle/test_score_mq.py`). The exclusion is made only when the
 leg's saved `/metrics` shows kernel ring drops, TCP reorder gaps, truncated captures, parser
-errors and channel, export-queue and rate-limit drops all at zero
+errors, channel, export-queue, rate-limit and panic drops, and worker and
+reader restarts all at zero
 (`score_mq.py --metrics`): a record the capture lost
 can look like one past the cut, so with any loss, or no metrics, every
 missing record counts as lost. The rescorings that follow were made under
@@ -468,6 +469,42 @@ runs on the new workload (three on 8.10, one each on 7.0, 6.8, 5.15 and
 9.8, default config) all scored `Fetch` 439/439 (`consume` 404,
 `consume-cut` 10, `consume-multi` 25), lost 0, 8 past body cap, Kafka,
 AMQP and DNS 100%, every loss counter 0.
+
+The loss counters are the node's, not the leg's. On the shared build VM
+(6.8, 2026-11-28, Kafka leg only, default config) other agents' builds and
+tests ran beside the oracle, and `capture_truncated_total` was 39 to 174
+per leg. In one leg (39) a debug build traced every truncated record to
+the VM's SSH session (37) and another test's loopback TLS (2), none to a
+Kafka connection; in every failing leg `conn_cap_raised_packets`,
+`conn_cap_truncated_before_raise` and `conn_cap_cut_packets` were 0 (no
+packet of a raised connection, Kafka's included, over 16 KiB or cut), and
+an idle agent with no oracle counted 141 in 60 s. With any counter non-zero the
+exclusion was withheld, so the leg failed at random: 300 operations, seed
+7 passed once (`Fetch` 261/261, 5 past body cap) and failed twice (261/266,
+`consume-cut` 6/11, the same 5 records missing); 500 operations failed
+with seeds 7 (439/447) and 11 (435/447). Since then the held cut pads its
+records with 3000 bytes (truth `pad`, exported verbatim), and
+`score_mq.py` excuses a record whose place in the cut response is proven
+(the rule above) when the pads of the records before it in that response
+alone reach the cap, whatever the counters: it starts past the cap in the
+text the broker sent, which lost bytes cannot change. Records it cannot
+prove that way stay under the counter-gated rule. After the change (same
+VM and build):
+
+| Operations | Seed | Unrelated traffic | `capture_truncated_total` | `Fetch` | Past body cap (by size) |
+|---|---|---|---|---|---|
+| 300 | 7 | 60 MB HTTP over the oracle's veth | 1842 | 261/261 | 5 (5) |
+| 300 | 7 | other agents' only | 101 | 261/261 | 5 (5) |
+| 500 | 7 | other agents' only | 97 | 439/439 | 8 (8) |
+| 500 | 11 | other agents' only | 163 | 435/435 | 12 (12) |
+| 300 | 3 | other agents' only | 42 | 261/261 | 8 (8) |
+
+Kafka 100% in each, no raw PII value in any export. In the 500 / 7 run
+`drops_parser_error_total` was 1, `conn_cap_truncated_before_raise` 1 and
+`conn_cap_raised_packets` 55 (0 in every other leg); its export also holds
+1,200 Redis records of another test's connection (Redis is raised too).
+Not traced: that they were the Redis connection's is an inference from
+those records and from every Kafka kind scoring 100%.
 
 In these runs every operation matched two records, on both kernels (the
 0-duplicate runs above predate cgroup_skb as the only capture backend).
@@ -1933,8 +1970,9 @@ sudo env PATH="$PATH" PYTHON=/path/to/venv/bin/python tests/oracle/run_modes.sh 
 # rcode) accuracy, DNS type or answers, PII visibility, on a wrong Basic.Ack
 # count, or on any leak.
 # Kafka Fetch records proven past the body cap (max_body_bytes) are reported
-# apart as "past body cap" when the leg's loss counters are all zero; every
-# leg runs at the config as given.
+# apart as "past body cap": by size whatever the loss counters, otherwise
+# only when the leg's loss counters are all zero; every leg runs at the
+# config as given.
 # Each leg saves the agent's /metrics and prints its loss counters and
 # its raise_packet_cap counters (conn_cap_*).
 sudo tests/oracle/run_messaging.sh 500 7
