@@ -57,8 +57,10 @@ cargo fmt --all -- --check
   `run_modes.sh`, `run_tls.sh`, `run_protocols.sh`, `run_messaging.sh`,
   `run_sampling.sh`, `run_overlay.sh`, `run_scope.sh`, `scope_lab.py`), each
   scoring the agent's export against ground truth. Supported: x86-64 on
-  upstream 5.8+, and RHEL 8 (4.18) and 9 (5.14) with their BPF backports
-  (README.md); the lab gate runs 7.0, 6.8, 5.15, RHEL 9 and RHEL 8.
+  upstream 5.15+, and RHEL 8 (4.18) and 9 (5.14) with their BPF backports;
+  upstream 5.8-5.14 is expected to load but not validated (README.md). The
+  lab gate is `tests/lab/gate.sh`, run on 7.0, 6.8, 5.15, RHEL 9 and RHEL
+  8; its results are committed under `docs/gate-results/` (none yet).
 - Verifier headroom is tight on 4.18 and 5.15 for `scope_skb_ingress` /
   `scope_skb_egress` (about 850K and 750K of the 1M-instruction limit):
   measure any change to the capture path on those kernels

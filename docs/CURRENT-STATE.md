@@ -762,11 +762,15 @@ passes only when it exits 0, prints no `SKIP` for a case the gate requires
 on that kernel, and leaves nothing behind (agents, netns, containers, bpffs
 pins, k3s); a dirty VM stops the gate. Required `scope_attach` cases
 (`SCOPE_ATTACH_REQUIRE`): `ktls_rewrite` and `relisten` always, `dedup` on
-5.14 and later, `vrf` where the vrf module exists; any other skip prints
+upstream 5.15 and later or RHEL 9, `vrf` where the vrf module exists; any other skip prints
 `SKIP <case>` and is listed in the result. A `scope_lab.py` test that ends
 PARTIAL fails unless `ALLOW_PARTIAL` names it, and a suite not run fails
 the gate unless `ALLOW_SKIP` names it. Nothing is retried. The gate exits
-non-zero unless every suite passed, and writes `OUT/summary.md`.
+non-zero unless every suite passed, and writes `OUT/summary.md`. A summary
+is a gate result only when the artifacts were built (`-b`) from the same
+clean commit the scripts run from (`ART/BUILT_FROM`; `GATE_SHA` names the
+commit of a source archive without `.git`); otherwise it is marked NOT A
+GATE RESULT and the gate fails.
 
 Results are committed as `docs/gate-results/<sha>-<kernel>.md`, one file per
 VM (`docs/gate-results/README.md`). The gate kernels are upstream 7.0, 6.8

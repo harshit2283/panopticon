@@ -14,7 +14,7 @@ tests/lab/gate.sh -b /tmp/gate/art /tmp/gate/out
 cp /tmp/gate/out/summary.md "docs/gate-results/$(git rev-parse HEAD)-$(uname -r).md"
 ```
 
-A summary whose "Source" line notes uncommitted changes is not a gate
-result. The gate kernels and the pass/fail rules are described in
+A summary that says NOT A GATE RESULT (artifacts not built with `-b` from
+the same clean commit, or uncommitted changes) is not committed. The gate kernels and the pass/fail rules are described in
 `docs/CURRENT-STATE.md`, "The lab gate". Lab runs before `gate.sh` existed
 (up to and including 2026-11-28) were manual and have no file here.
