@@ -483,22 +483,26 @@ fn collect_symbols<'data, Elf: FileHeader, R: ReadRef<'data>>(
     wanted: &[&str],
     result: &mut HashMap<String, u64>,
 ) {
+    // A uprobe is placed at a file offset: the symbol's address mapped
+    // through the executable segment that holds it ([`symbol_file_offset`]).
+    // An undefined symbol, or one in no executable segment, gets no probe.
     for sym in elf.symbols() {
         let Ok(name) = sym.name() else { return };
-        if wanted.contains(&name) {
-            // Use the symbol's address (virtual address / file offset).
-            // For uprobes, aya expects the offset within the ELF file,
-            // which for non-PIE executables equals the symbol address.
-            // For shared libraries (PIE), we need address - base_vaddr.
-            let offset = symbol_file_offset(elf, sym.address());
+        if wanted.contains(&name)
+            && !sym.is_undefined()
+            && let Some(offset) = symbol_file_offset(elf, sym.address())
+        {
             result.insert(name.to_string(), offset);
         }
     }
     // Also check dynamic symbols
     for sym in elf.dynamic_symbols() {
         let Ok(name) = sym.name() else { return };
-        if wanted.contains(&name) && !result.contains_key(name) {
-            let offset = symbol_file_offset(elf, sym.address());
+        if wanted.contains(&name)
+            && !result.contains_key(name)
+            && !sym.is_undefined()
+            && let Some(offset) = symbol_file_offset(elf, sym.address())
+        {
             result.insert(name.to_string(), offset);
         }
     }
@@ -1860,6 +1864,111 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(!lookup, "refused before the cache allocates");
         assert!(!after, "the refusal is latched");
+    }
+
+    /// H1: OpenSSL probe offsets are file offsets, through the PT_LOAD
+    /// segment that holds the symbol. The fixtures are one C file
+    /// (`int SSL_write(void *s, const void *b, int n) { return n + 1; }`,
+    /// `SSL_read` likewise with `n + 2`) linked as a shared object by lld
+    /// (`clang -fPIC -O1 -c f.c; rust-lld -flavor gnu -shared --build-id=none`:
+    /// code at file offset 0x2b0 loaded at 0x12b0, under a read-only
+    /// segment at 0) and by GNU ld (`clang -fPIC -shared -O1 -fuse-ld=bfd
+    /// -nostdlib -Wl,--build-id=none,-z,noseparate-code`: vaddr == offset).
+    /// Expected offsets as `readelf -lsW` gives them (symbol value - p_vaddr
+    /// + p_offset).
+    #[test]
+    fn test_openssl_offsets_are_file_offsets_lld_and_bfd() {
+        let lld: &[u8] = include_bytes!("testdata/libssl-lld.so");
+        let bfd: &[u8] = include_bytes!("testdata/libssl-bfd.so");
+        for (linker, elf, write, read) in [("lld", lld, 0x2b0, 0x2c0), ("bfd", bfd, 0x220, 0x230)] {
+            let syms = resolve_elf_symbols_from_bytes(elf, &["SSL_write", "SSL_read"]).unwrap();
+            assert_eq!(syms.get("SSL_write"), Some(&write), "{linker}");
+            assert_eq!(syms.get("SSL_read"), Some(&read), "{linker}");
+            // The bytes there are the functions' own: lea 0x1(%rdx),%eax;
+            // ret, and lea 0x2(%rdx),%eax; ret.
+            assert_eq!(
+                elf[write as usize..][..4],
+                [0x8d, 0x42, 0x01, 0xc3],
+                "{linker}"
+            );
+            assert_eq!(
+                elf[read as usize..][..4],
+                [0x8d, 0x42, 0x02, 0xc3],
+                "{linker}"
+            );
+        }
+    }
+
+    /// H1 lab check: the offsets the agent computes for a real binary named
+    /// by `PANOPTICON_ELF_OFFSETS` (an lld-linked Go or libssl, say), for
+    /// comparison with `readelf -lsW`: printed, and each checked to hold
+    /// the bytes the symbol table's section maps (a second derivation).
+    #[test]
+    #[ignore = "needs PANOPTICON_ELF_OFFSETS=<path to an ELF>"]
+    fn lab_elf_offsets() {
+        let path = std::env::var("PANOPTICON_ELF_OFFSETS").unwrap();
+        let elf_bytes = std::fs::read(&path).unwrap();
+        let elf =
+            ElfFile::<object::elf::FileHeader64<object::Endianness>, _>::parse(&elf_bytes[..])
+                .unwrap();
+        let by_section = |name: &str| {
+            let sym = elf
+                .symbols()
+                .chain(elf.dynamic_symbols())
+                .find(|s| s.name() == Ok(name) && !s.is_undefined())?;
+            let sec = elf.section_by_index(sym.section_index()?).ok()?;
+            Some(sec.file_range()?.0 + (sym.address() - sec.address()))
+        };
+        let syms = ["SSL_write", "SSL_read", super::super::go_read::WRITE];
+        for (name, off) in resolve_elf_symbols_from_bytes(&elf_bytes[..], &syms).unwrap() {
+            println!("OFFSET {name} {off:#x}");
+            assert_eq!(by_section(&name), Some(off), "{name}");
+        }
+        if let Some(r) = go_read_probes_from(&elf_bytes[..]) {
+            println!(
+                "OFFSET readRecordOrCCS {:#x} rets {:x?} decrypt rets {:x?}",
+                r.read_record_entry, r.read_record_rets, r.decrypt_rets
+            );
+            assert_eq!(
+                by_section(super::super::go_read::READ_RECORD),
+                Some(r.read_record_entry)
+            );
+            assert!(
+                r.read_record_rets
+                    .iter()
+                    .chain(&r.decrypt_rets)
+                    .all(|&o| elf_bytes[o as usize] == 0xc3)
+            );
+        }
+        if let Some(w) = go_write_probes_from(&elf_bytes[..]) {
+            println!(
+                "OFFSET Write {:#x} body {:#x} rets {:x?}",
+                w.write_entry, w.write_body, w.write_rets
+            );
+            assert_eq!(
+                by_section(super::super::go_read::WRITE),
+                Some(w.write_entry)
+            );
+            assert!(w.write_rets.iter().all(|&o| elf_bytes[o as usize] == 0xc3));
+        }
+    }
+
+    /// H1: a symbol in no executable segment, or an undefined one, gives
+    /// no offset (no probe), rather than its virtual address.
+    #[test]
+    fn test_symbol_outside_executable_segment_has_no_offset() {
+        use super::super::go_read::tests::{PF_RX, elf_with_layout};
+        let funcs: &[(&str, &[u8])] = &[("SSL_write", &[0xc3]), ("SSL_read", &[0xc3])];
+        let ro = elf_with_layout(funcs, 0x2000, &[(object::elf::PF_R, 0x1000, 0x2000, 2)]);
+        assert!(
+            resolve_elf_symbols_from_bytes(&ro[..], &["SSL_write"])
+                .unwrap()
+                .is_empty()
+        );
+        let half = elf_with_layout(funcs, 0x2000, &[(PF_RX, 0x1000, 0x2000, 1)]);
+        let syms = resolve_elf_symbols_from_bytes(&half[..], &["SSL_write", "SSL_read"]).unwrap();
+        assert_eq!(syms.get("SSL_write"), Some(&0x1000));
+        assert_eq!(syms.get("SSL_read"), None);
     }
 
     /// F8: the symbol scan stops at the first name it cannot read, instead
