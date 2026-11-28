@@ -1,0 +1,67 @@
+name: Kubernetes (kind, multi-node, dual-stack)
+
+# The agent DaemonSet on a three-node kind cluster with IPv4 + IPv6
+# dual-stack networking (tests/k8s/run_kind.sh): a server pod on one worker,
+# a client Job on the other, and on both nodes every IPv4 request must be
+# exported with both ends named by workload (k8sora/server, k8sora/client).
+# IPv6 is a known gap (the capture programs drop it): the job reports it as
+# KNOWN-NOT-CAPTURED with a warning, and fails if IPv6 starts being captured
+# so the expectation and the docs are updated. The kind nodes share the
+# runner's kernel: this checks the chart, the image, node-local scope and
+# cross-node Kubernetes identity, not kernel coverage. GitHub-hosted
+# runners only.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  BPF_TOOLCHAIN: nightly-2026-02-17
+  BPF_LINKER_VERSION: 0.10.3
+  KIND_VERSION: v0.24.0
+
+jobs:
+  kind-dual-stack:
+    name: kind 3 nodes, IPv4 + IPv6, pod attribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.BPF_TOOLCHAIN }}
+          components: rust-src
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.93.0"
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - uses: azure/setup-helm@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 llvm-18 libelf-dev "linux-headers-$(uname -r)" pkg-config libssl-dev
+          cargo +${{ env.BPF_TOOLCHAIN }} install bpf-linker --locked --version ${{ env.BPF_LINKER_VERSION }}
+          sudo curl -fsSLo /usr/local/bin/kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          sudo chmod +x /usr/local/bin/kind
+
+      - name: Scorer self-test
+        run: python3 -I tests/k8s/test_score_k8s.py
+
+      - name: Build agent (release, with eBPF)
+        run: cargo build -p panopticon-agent --release
+
+      - name: kind cluster, chart, workload, score
+        run: OUT=/tmp/k8s-out tests/k8s/run_kind.sh target/release/panopticon-agent 200 0.99
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k8s-results
+          path: /tmp/k8s-out
+          if-no-files-found: ignore
