@@ -1491,6 +1491,38 @@ is exported from it.
 **gRPC and HTTP/2** responses are paired by stream ID, so a call answered
 out of order, reset, or never answered moves no other call.
 
+**Large messages and parser memory.** Each direction of a connection is
+reassembled in a 256 KiB buffer. A message larger than that (a large
+PostgreSQL or MySQL row, statement or bound value, a Redis value, an
+HTTP/2 frame after a peer raised its maximum frame size) is skipped by
+the length its framing declares, and the connection goes on as before:
+- PostgreSQL and MySQL: the exchange is still recorded; a statement in
+  such a message keeps its keyword only (`SELECT`), a Bind or
+  COM_STMT_EXECUTE exports no bound value, and a statement prepared from
+  such a message binds none later. The rows are not needed. A MySQL
+  packet of 16 MiB (continued by the next) makes the connection
+  untrusted, as before.
+- Redis: an oversized command keeps its name only (no key, no argument);
+  an oversized reply answers its command as `(oversized)`. A command that
+  changes how replies line up (MULTI, SUBSCRIBE, …) ends matching.
+- HTTP/2: an oversized DATA frame keeps the body's first bytes (the body
+  cap) and counts its size; an oversized header block is not decoded, so
+  that side's headers are withheld from then on.
+Only when the framing itself is lost does a connection stop being read.
+Skipped messages count in `panopticon_parser_oversized_messages_total`.
+Statement text longer than 64 KiB keeps its keyword only (PostgreSQL,
+MySQL). What parsers keep between packets (queued requests, statement
+text, bodies and headers being assembled, bound values) is bounded at
+4 MiB per connection and 256 MiB for the agent, beside the stream
+buffers: past it a body keeps no more bytes (one with bytes dropped in
+its middle is withheld), a statement keeps its keyword, a Redis command
+its name, an AMQP request is exported without waiting for its reply,
+and each drop counts in `panopticon_parser_state_drops_total`. Nothing
+more is exported under pressure, only less. Not yet charged to that
+budget: HTTP/1.1 requests awaiting a response (at most 64 per
+connection, 64 KiB of body each) and Kafka requests awaiting a response
+(at most 256, 64 KiB of record text each).
+
 **After an agent restart**, a TCP connection that was open before the
 agent started (a keep-alive client, a connection pool, a Kafka
 producer) is joined mid-stream: it exports method or statement
@@ -1610,6 +1642,8 @@ leave the node, use `metrics_only`.
 | `panopticon_worker_panics_total` | Parser or PII steps that panicked on captured data. The step is skipped (a parser panic closes that connection) and the worker keeps running. Any increase is a bug: please report it |
 | `panopticon_drops_export_full_total` | Parsed exchanges the JSON writer could not keep up with (slow disk) |
 | `panopticon_drops_parser_error_total` | Streams a parser gave up on |
+| `panopticon_parser_oversized_messages_total` | Messages larger than a parser's 256 KiB stream buffer (a large row, value, statement or HTTP/2 frame), skipped by their length; the exchange is still exported, without what was skipped (§5.3) |
+| `panopticon_parser_state_drops_total` | Times a parser dropped state it would have kept because its connection's (4 MiB) or the agent's (256 MiB) parser-state budget was spent: a body not kept, a statement kept as its keyword, a queued command kept by name (§5.3). Steady growth means many connections hold large unanswered state |
 | `panopticon_tcp_segments_ignored_total` | TCP segments not parsed: retransmissions of bytes already parsed (normal on lossy links), or segments and RSTs outside the connection's sequence window (forged, or stale). Only the next expected bytes of each direction reach the parsers, once |
 | `panopticon_tcp_reorder_held_total` | TCP records held briefly because their bytes arrived ahead of the next expected byte: the records of two packets of one socket, captured on two CPUs at once, can reach the agent interleaved. Held with the rest of that connection's records (at most 5 ms, 128 KiB per connection, 1,024 records per worker) until the missing bytes arrive |
 | `panopticon_tcp_reorder_gaps_total` | Records that went on with the hole before them still open (the hold's time or space bound was reached, or the hole was wider than 64 KiB): the missing bytes are taken as lost, a gap for the parser (§5.3) |

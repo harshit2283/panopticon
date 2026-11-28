@@ -75,6 +75,9 @@ pub struct RedisParser {
     /// A value larger than the stream buffer being skipped on that side
     /// (audit M6): its bytes are scanned for its end, not kept.
     oversized: [Option<Oversized>; 2],
+    /// What this connection's queued commands hold of the parser-state
+    /// budget.
+    account: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// What is known of a value too large to buffer.
@@ -93,8 +96,11 @@ struct Pending {
     expect: Expect,
     /// The command was larger than the stream buffer and skipped: only
     /// its name is known (`parts[0]`), so nothing but the name and the
-    /// reply's shape is exported.
+    /// reply's shape is exported. Also when the parser-state budget could
+    /// not hold its arguments.
     oversized: bool,
+    /// Held of the parser-state budget while it waits (audit M5).
+    held: super::Held,
 }
 
 enum Expect {
@@ -141,7 +147,39 @@ impl RedisParser {
             silent: false,
             scan: Default::default(),
             oversized: [None, None],
+            account: Default::default(),
         }
+    }
+
+    /// Queue a command awaiting its reply, held of the parser-state budget.
+    /// Past it the command keeps its name only (`oversized`: neither key
+    /// nor argument is exported), not charged: at most [`MAX_PENDING`]
+    /// short names per connection, the queue's own bound. A name longer
+    /// than a command name ends matching instead.
+    fn queue(&mut self, mut parts: Vec<String>, timestamp_ns: u64, expect: Expect, oversized: bool) {
+        let cost = |parts: &[String]| {
+            std::mem::size_of::<Pending>() + parts.iter().map(String::len).sum::<usize>()
+        };
+        let mut held = super::Held::new(&self.account);
+        let mut oversized = oversized;
+        if !held.grow(cost(&parts)) {
+            for p in &mut parts[1..] {
+                zeroize::Zeroize::zeroize(p);
+            }
+            parts.truncate(1);
+            oversized = true;
+            if parts[0].len() > 64 {
+                self.lose_correspondence();
+                return;
+            }
+        }
+        self.pending_queue.push_back(Pending {
+            parts,
+            timestamp_ns,
+            expect,
+            oversized,
+            held,
+        });
     }
 
     fn buf(&mut self, side: usize) -> &mut StreamBuffer {
@@ -300,12 +338,7 @@ impl RedisParser {
             self.lose_correspondence();
             return;
         }
-        self.pending_queue.push_back(Pending {
-            parts,
-            timestamp_ns,
-            expect,
-            oversized: false,
-        });
+        self.queue(parts, timestamp_ns, expect, false);
     }
 
     /// Export nothing more for this connection.
@@ -423,6 +456,7 @@ impl RedisParser {
             timestamp_ns: req_ts,
             expect,
             oversized,
+            ..
         }) = pending
         else {
             // No command known to answer: no text, not even its shape.
@@ -537,12 +571,7 @@ impl RedisParser {
                         if super::mask_credentials_enabled() {
                             mask_credentials(&mut parts);
                         }
-                        self.pending_queue.push_back(Pending {
-                            parts,
-                            timestamp_ns,
-                            expect: Expect::Reply,
-                            oversized: true,
-                        });
+                        self.queue(parts, timestamp_ns, Expect::Reply, true);
                     }
                 }
                 None
@@ -3023,6 +3052,35 @@ mod tests {
         assert!(whole.contains("HGETALL"), "{whole}");
         assert_eq!(run(1), whole);
         assert_eq!(run(3), whole);
+    }
+
+    /// Audit M5: queued commands are held of the parser-state budget, at
+    /// most `PARSER_STATE_PER_CONNECTION` per connection. Past it a
+    /// command keeps its name only (no key or argument) and still pairs;
+    /// the drops are counted and everything is released with the parser.
+    #[test]
+    fn queued_commands_are_bounded_per_connection() {
+        let before = crate::protocol::state_held();
+        let drops = crate::protocol::parser_state_drops();
+        let mut p = RedisParser::new();
+        let v = "v".repeat(2048);
+        let n = 3000; // ~6 MB of arguments: more than one connection may hold
+        let mut cmds = Vec::new();
+        for i in 0..n {
+            cmds.extend(resp(&["SET", &format!("k{i}"), &v]));
+        }
+        feed_chunks(&mut p, &cmds, Direction::Egress);
+        assert_eq!(p.pending_queue.len(), n);
+        assert!(p.account.load(std::sync::atomic::Ordering::Relaxed) <= crate::protocol::PARSER_STATE_PER_CONNECTION);
+        assert!(crate::protocol::parser_state_drops() > drops);
+        let out = feed_chunks(&mut p, &b"+OK\r\n".repeat(n), Direction::Ingress);
+        assert_eq!(out.len(), n);
+        assert_eq!(out[0].path.as_deref(), Some("k0"));
+        let last = &out[n - 1];
+        assert_eq!((last.method.as_deref(), last.path.as_deref()), (Some("SET"), None));
+        assert!(last.request_text.is_none());
+        drop(p);
+        assert_eq!(crate::protocol::state_held(), before);
     }
 
     fn feed_chunks(p: &mut RedisParser, data: &[u8], dir: Direction) -> Vec<L7Message> {

@@ -451,6 +451,58 @@ impl Drop for StateBudget {
     }
 }
 
+/// Bytes one piece of parser state (a stream's bodies and headers, a
+/// message being assembled, a queued request) holds of the parser-state
+/// budget, charged to its connection's account too, and released when
+/// the piece is dropped however it leaves its parser: for state kept in
+/// maps a parser clears and evicts in many places.
+#[derive(Debug, Default)]
+pub(crate) struct Held {
+    n: usize,
+    /// The connection's account: bytes all its pieces hold.
+    account: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Held {
+    /// A piece charged to `account` (a parser's, shared by its pieces).
+    pub(crate) fn new(account: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self {
+            n: 0,
+            account: account.clone(),
+        }
+    }
+
+    /// Hold `n` more bytes. False (and counted) when the connection's or
+    /// the process's budget does not have them: the caller drops what it
+    /// would have kept.
+    pub(crate) fn grow(&mut self, n: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let conn_ok = self
+            .account
+            .fetch_update(Relaxed, Relaxed, |a| {
+                a.checked_add(n).filter(|&t| t <= PARSER_STATE_PER_CONNECTION)
+            })
+            .is_ok();
+        if conn_ok && reserve_global(n, PARSER_STATE_BUDGET) {
+            self.n += n;
+            return true;
+        }
+        if conn_ok {
+            self.account.fetch_sub(n, Relaxed);
+        }
+        STATE_DROPS.fetch_add(1, Relaxed);
+        false
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        release_global(self.n);
+        self.account
+            .fetch_sub(self.n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 // ── Parser Factory ───────────────────────────────────────────────────────
 
 /// Create a parser for the given protocol.

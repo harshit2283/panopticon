@@ -529,6 +529,17 @@ production-hardened compliance platform.
     they reconnect; verified on Linux for
     HTTP/1.1, MySQL, PostgreSQL and Kafka. gRPC/HTTP/2
     pair by stream ID.
+  - Large messages and parser memory (USER-GUIDE §5.3). A message larger
+    than the 256 KiB stream buffer (PostgreSQL, MySQL, Redis, HTTP/2) is
+    skipped by its declared length, its exchange still exported without
+    what was skipped (a statement as its keyword, no bound value); it
+    used to end the connection's parsing and latch its replacement for
+    the connection's life. Parser state between packets is bounded at
+    4 MiB per connection and 256 MiB per agent for PostgreSQL, MySQL,
+    Redis, HTTP/2 and AMQP, with counted drops; HTTP/1.1 and Kafka keep
+    their per-connection queue bounds only. Unit-tested; not yet
+    measured under load. HTTP/1.1 and Redis now scan a message fed in
+    small segments once (linear), not on every segment.
 - PII detection:
   - Regex-first scanning is the stable baseline: 16 validated patterns
     (checksums, issuer prefixes, context keywords), including Indian
