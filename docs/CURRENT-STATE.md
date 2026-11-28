@@ -23,7 +23,7 @@ production-hardened compliance platform.
 - Host-mode TLS E2E exists for local Linux debugging. It checks existence
   only: at least one OpenSSL and one Go TLS record.
 - The oracle scorers' gates have negative controls (`tests/oracle/test_score.py`,
-  `test_score_modes.py`, `test_score_fields.py`, `test_score_mq.py`,
+  `test_score_modes.py`, `test_score_fields.py`, `test_score_mq.py`, `test_score_scope.py`,
   `tests/load/test_score_load.py`, `tests/k8s/test_score_k8s.py`): each builds a
   fixture where a claim is false (a socket's view missing, a field wrong in
   one view, a planted value in a sink) and checks that the scorer fails.
