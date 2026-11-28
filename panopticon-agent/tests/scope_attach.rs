@@ -587,7 +587,10 @@ fn scope_programs_load_attach_and_hold() {
     // the gate requires `dedup`, every `_dedup` variant must load.
     let dedup_failed: Vec<_> = failed.iter().filter(|f| f.ends_with("_dedup")).collect();
     if !dedup_failed.is_empty() {
-        skip_case("dedup", &format!("_dedup programs did not load: {dedup_failed:?}"));
+        skip_case(
+            "dedup",
+            &format!("_dedup programs did not load: {dedup_failed:?}"),
+        );
     }
     assert!(
         failed.contains(&other_accept.to_string())
@@ -907,9 +910,10 @@ fn scope_programs_load_attach_and_hold() {
                         );
                         println!("KTLS rewrite marking OK");
                     }
-                    Err(e) => {
-                        skip_case("ktls_rewrite", &format!("cgroup/setsockopt unavailable ({e})"))
-                    }
+                    Err(e) => skip_case(
+                        "ktls_rewrite",
+                        &format!("cgroup/setsockopt unavailable ({e})"),
+                    ),
                 }
             }
             Err(_) => skip_case("ktls_rewrite", "SOCKOPT_REWRITE_OBJ not set"),
@@ -2376,7 +2380,10 @@ fn scope_programs_load_attach_and_hold() {
     // (udp_l3mdev_accept = 1). Off: none exported, counted, every socket
     // marked. On: captured. TCP: no close record once off (UDP has none).
     if !vrf_ok {
-        skip_case("vrf", "no vrf device type (the vrf module is not available)");
+        skip_case(
+            "vrf",
+            "no vrf device type (the vrf module is not available)",
+        );
     } else {
         let vrf_ifx = ifindex_of("pvrf");
         let vaddr = |port: u16| std::net::SocketAddr::from(([10, 212, 0, 1], port));
