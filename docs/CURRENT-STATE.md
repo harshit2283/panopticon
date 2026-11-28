@@ -298,7 +298,7 @@ production-hardened compliance platform.
     the held cut's records carry a 3000-byte pad (truth `pad`), and a
     record whose place in the cut response is proven is excused, whatever
     the counters, when the pads of the records before it in that
-    response alone pass the cap: it starts past the cap in the text the
+    response alone reach the cap: it starts past the cap in the text the
     broker sent, so a capture that lost nothing would not export it
     either. The counter-gated rule still covers the rest. Five runs on
     that VM (300 and 500 operations, seeds 3, 7, 11, one with 60 MB of
@@ -511,7 +511,7 @@ production-hardened compliance platform.
   - Kafka, AMQP and DNS are scored against ground truth
     (`tests/oracle/run_messaging.sh`; Kafka `Fetch` records proven past
     the body cap are reported apart as "past body cap" when the pads
-    before them pass the cap, or when the leg lost nothing,
+    before them reach the cap, or when the leg lost nothing,
     and every leg prints the
     agent's loss counters and `raise_packet_cap` counters). Compressed Kafka record batches are
     not decoded, and Kafka is recognised on port 9092 only.

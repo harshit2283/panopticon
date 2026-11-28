@@ -93,6 +93,18 @@ its truth, or with a smaller sum, falls to the last-record rule. mq_oracle.py's
 held cut pads its records so that, at the default cap (4096), every record
 after the cut response's first two is proven this way.
 
+The size proof assumes three more things. The batches are uncompressed
+(the agent skips compressed batches, and only an uncompressed batch
+carries the pad as bytes of the text; mq_oracle.py's producers set no
+compression and assert it); it also checks that the cut response shows
+the pad of the first record it counts whole, verbatim, and proves nothing
+otherwise. And each partition is fetched forward only, so that no other
+response carried the record (a rewind could have delivered it earlier in
+a response the capture lost whole, and the cut response again):
+mq_oracle.py's consumer never seeks and fails the run when any partition's
+offsets arrive out of order or twice, and this scorer refuses a truth that
+holds one partition offset twice.
+
 The cap is `max_body_bytes` from the agent config (`--agent-config PATH`,
 the file run_messaging.sh passes the agent), else the agent's default
 (`DEFAULT_MAX_BODY_BYTES` in panopticon-agent/src/config.rs), clamped as the
@@ -253,6 +265,13 @@ def past_body_cap(ops, cap, lossless):
             first_ts[key] = ts
         e["_resp_ts"] = first_ts[key]
     by_tok = {t["tokens"][0]: t for t in ops}
+    # Each partition is fetched forward only (module docstring): one
+    # partition offset held twice is a rewind, which the proofs exclude.
+    at = collections.Counter((t["path"], t.get("partition"), t.get("offset")) for t in ops
+                             if t.get("offset") is not None)
+    twice = [k for k, n in at.items() if n > 1]
+    if twice:
+        sys.exit(f"score_mq: truth holds a partition offset twice (a rewind), e.g. {twice[:3]}")
     shown = collections.defaultdict(list)  # token -> response times showing it
     for e in fetches:
         for tok in set(TOKEN.findall(e.get("payload_text") or "")):
@@ -301,7 +320,7 @@ def past_body_cap(ops, cap, lossless):
                 start = float("-inf")
                 if e.get("latency_ns") and e["response_size_bytes"] < PARTITION_MAX_BYTES:
                     start = e["timestamp_ns"] - e["latency_ns"]
-                cut.append((e["_resp_ts"], topics, c, start, inside))
+                cut.append((e["_resp_ts"], topics, c, start, inside, text))
                 continue
         short.append((e["_resp_ts"], set(topics) - {o["path"] for o in inside},
                       e.get("response_size_bytes") or 0))
@@ -328,18 +347,23 @@ def past_body_cap(ops, cap, lossless):
         return (place(t) == place(c) and t["offset"] > c["offset"]
                 and acked_at.get(t["tokens"][0], float("inf")) < start)
 
-    def starts_past_cap(t, inside):
-        """Whether `t`, proven in the cut response showing `inside`, starts
-        past the cap in that response's text, by size alone: the records
-        of its partition from the first one the response shows up to `t`
-        all come before it there, each adding at least its pad (truth
-        `pad`, exported verbatim), and the export holds at most `cap`
-        bytes. True whatever the capture lost: lost bytes cannot move `t`
-        earlier in the text the broker sent."""
-        first = min((o["offset"] for o in inside
-                     if place(o) == place(t) and o.get("offset") is not None
-                     and o["offset"] < t["offset"]), default=None)
-        if first is None:
+    def starts_past_cap(t, inside, text):
+        """Whether `t`, proven in the cut response showing `inside` (its
+        text `text`), starts past the cap in that response's text, by size
+        alone: the records of its partition from the first one the
+        response shows up to `t` all come before it there, each adding at
+        least its pad (truth `pad`, exported verbatim), and the export
+        holds at most `cap` bytes. True whatever the capture lost: lost
+        bytes cannot move `t` earlier in the text the broker sent."""
+        head = min((o for o in inside
+                    if place(o) == place(t) and o.get("offset") is not None
+                    and o["offset"] < t["offset"]), key=lambda o: o["offset"], default=None)
+        if head is None:
+            return False
+        first = head["offset"]
+        # The pads are bytes of the text (no compression, nothing redacted
+        # in them): the first record's shows whole.
+        if head.get("pad") and "x" * head["pad"] not in text:
             return False
         before = sum(o.get("pad", 0) for o in ops if place(o) == place(t)
                      and o.get("offset") is not None and first <= o["offset"] < t["offset"])
@@ -369,9 +393,9 @@ def past_body_cap(ops, cap, lossless):
         if any(lower <= ts <= upper and t["path"] in missing and rsize >= t.get("size", 0)
                for ts, missing, rsize in short):
             continue
-        within = [inside for ts, topics, c, start, inside in cut
+        within = [(inside, text) for ts, topics, c, start, inside, text in cut
                   if lower <= ts <= upper and after_cut(t, topics, c, start)]
-        if any(starts_past_cap(t, inside) for inside in within):
+        if any(starts_past_cap(t, inside, text) for inside, text in within):
             by_size.add(t["id"])
         elif within and lossless:
             by_last.add(t["id"])

@@ -73,6 +73,21 @@ each with a pad of truth `pad` bytes, 2 cut short; t is record 3 (offset
   sized_lossless
             `sized_short` with every loss counter zero: the rule above
             (t follows 2, the last record before the cut). Excused.
+  sized_dropped_inside
+            R shows 1 and 3; 2 is missing, lost inside R before the cap
+            (the capture's loss, not the cap's). Lost.
+  sized_no_fetch_latency
+            As `sized_proven`, but R has no latency. Lost.
+  sized_large_response
+            As `sized_proven`, but R is 1 MiB or more. Lost.
+  sized_pad_altered
+            As `sized_proven`, but R's text does not show record 1's pad
+            verbatim (compressed or rewritten): the pads are not proven
+            bytes of the text. Lost.
+  sized_rewind
+            As `sized_proven`, but the truth holds one partition offset
+            twice (the consumer was delivered a record again: a rewind).
+            The scorer refuses to score.
 
 Usage: python3 -I test_score_mq.py [SCORER]   (default: score_mq.py beside
 this file). Exits non-zero on any failed case.
@@ -149,12 +164,16 @@ def fixture(t_ack=150 * MS, t_partition=0, answered=True, r_size=4 * CAP, r_late
     return truth, export
 
 
-def sized_fixture(pad, with_pad=True, t_ack=150 * MS, t_partition=0):
+def sized_fixture(pad, with_pad=True, t_ack=150 * MS, t_partition=0, r_latency=True,
+                  r_size=None, drop_inside=False, pad_char="x", rewind=False):
     """(truth, export): R shows records 1 and 2 (pads of `pad` bytes, 2 cut
     short); t is record 3, shown nowhere; record 4, its successor, is in a
-    later uncut response."""
+    later uncut response. `drop_inside`: R shows 1 and 3 instead, and 2 is
+    missing (lost inside R, before the cap). `pad_char`: the character R's
+    text shows in record 1's pad (not "x": the pad not verbatim).
+    `rewind`: record 4's truth holds record 3's partition offset."""
     truth, export = [], []
-    parts = {1: (0, 10), 2: (0, 11), 3: (t_partition, 12), 4: (0, 13)}
+    parts = {1: (0, 10), 2: (0, 11), 3: (t_partition, 12), 4: (0, 12 if rewind else 13)}
     padded = {n: json.dumps({"id": f"tok_{n}_", "seq": n, "pad": "x" * pad})
               for n in parts}
     for n, (part, off) in parts.items():
@@ -173,10 +192,13 @@ def sized_fixture(pad, with_pad=True, t_ack=150 * MS, t_partition=0):
         export.append(e)
     # R: record 1 whole, record 2's key and the head of its value, cut at
     # the cap inside the pad (the partial token dropped).
-    text = f"k-tok_1_\n{padded[1]}\nk-tok_2_\n{padded[2]}"
+    second = 3 if drop_inside else 2
+    text = (f"k-tok_1_\n{padded[1].replace('x', pad_char)}"
+            f"\nk-tok_{second}_\n{padded[second]}")
     assert len(text.encode()) > CAP
     text = text[:CAP].rstrip("x")
-    export.append(fetch(text, R_START, 260 * MS, 4 * len(padded[1]), 40001))
+    export.append(fetch(text, R_START if r_latency else None, 260 * MS,
+                        r_size or 4 * len(padded[1]), 40001))
     export.append(fetch(f"k-tok_4_\n{padded[4]}", 320 * MS, 400 * MS, 200 + pad, 40001))
     return truth, export
 
@@ -208,6 +230,15 @@ CASES = {
     "sized_other_partition": ({"pad": PAD_OVER, "t_partition": 1}, (1, 0), sized_fixture,
                               LOSSY),
     "sized_lossless": ({"pad": PAD_UNDER}, (0, 1), sized_fixture, {}),
+    "sized_dropped_inside": ({"pad": PAD_OVER, "drop_inside": True}, (1, 0), sized_fixture,
+                             LOSSY),
+    "sized_no_fetch_latency": ({"pad": PAD_OVER, "r_latency": False}, (1, 0), sized_fixture,
+                               LOSSY),
+    "sized_large_response": ({"pad": PAD_OVER, "r_size": 1 << 20}, (1, 0), sized_fixture,
+                             LOSSY),
+    "sized_pad_altered": ({"pad": PAD_OVER, "pad_char": "y"}, (1, 0), sized_fixture, LOSSY),
+    # The scorer refuses the truth: no score at all.
+    "sized_rewind": ({"pad": PAD_OVER, "rewind": True}, None, sized_fixture, LOSSY),
 }
 
 

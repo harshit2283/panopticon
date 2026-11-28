@@ -41,10 +41,17 @@ after every acknowledgement:
           partition, one response larger than the cap: the records past
           its cut are in the cut record's partition, which score_mq.py
           proves (via "consume-cut"); after the first two, the pads before
-          a record alone pass the cap, which proves it past the cut
+          a record alone reach the cap, which proves it past the cut
           whatever the capture lost elsewhere on the node
   multi   one small record to each of several topics, one response of
           several topics below the cap (via "consume-multi")
+
+Both proofs assume each partition is fetched forward only: the consumer is
+assigned at the end of every partition and never seeks, so a record reaches
+it in one response at most. The consumer checks that every partition's
+offsets arrive in increasing order, each record once; a rewind (an offset
+reset, a seek, log truncation) fails the run instead of scoring it.
+Producers do not compress (asserted): the agent skips compressed batches.
 
 Usage:
   python mq_oracle.py kafka HOST N OUT [SEED]
@@ -90,7 +97,7 @@ def body(tok, i, pad=0, with_pii=True):
 KAFKA_TOPICS = ["orders", "user.events", "audit-log_v2", "payments.eu-west-1.settled"]
 SMALL_TOPIC = "o3.small"  # max.message.bytes=1024: larger records are rejected
 FETCH_WAIT_MS = 500  # the consumer's fetch.wait.max.ms
-# The held cut's pad: two pads alone (2 * 3000) pass the agent's default
+# The held cut's pad: two pads alone (2 * 3000) reach the agent's default
 # max_body_bytes (4096), so every record after the first two of the cut
 # response is proven past the cap by size (score_mq.py).
 CUT_PAD = 3000
@@ -151,8 +158,13 @@ def run_kafka():
     # linger.ms lets a burst of produce() calls to one partition share a
     # RecordBatch; flush() sends whatever is queued immediately. librdkafka
     # sends one ProduceRequest per partition.
-    prod = Producer({**conf, "linger.ms": 50, "acks": "all", "retries": 0,
-                     "compression.type": "none"})
+    # Uncompressed (both producers): the agent skips compressed batches,
+    # and score_mq.py's size proof reads a record's pad as bytes of the
+    # response text.
+    prod_conf = {**conf, "linger.ms": 50, "acks": "all", "retries": 0,
+                 "compression.type": "none"}
+    assert prod_conf["compression.type"] == "none"
+    prod = Producer(prod_conf)
 
     def delivered(errs):
         return lambda err, msg: errs.append(err)
@@ -178,6 +190,11 @@ def run_kafka():
     every = [TopicPartition(t, p) for t in KAFKA_TOPICS for p in range(2)]
     cons.assign([TopicPartition(t, p, OFFSET_END) for t in KAFKA_TOPICS for p in range(2)])
     consumed = {}  # token -> (partition, offset)
+    # Offsets delivered out of order or twice (a rewind: a seek, an offset
+    # reset or log truncation): score_mq.py's past-cap proofs assume every
+    # partition is fetched forward only, so any of these fails the run.
+    last_offset = {}  # (topic, partition) -> last offset delivered
+    refetched = []
     got = threading.Condition()
     stop = threading.Event()
     # (Consumer method, done) for the consumer thread: in the lab, pause()
@@ -194,11 +211,17 @@ def run_kafka():
             msg = cons.poll(0.05)
             if msg is None or msg.error():
                 continue
+            key = (msg.topic(), msg.partition())
+            if msg.offset() <= last_offset.get(key, -1):
+                refetched.append((key, msg.offset()))
+            last_offset[key] = max(msg.offset(), last_offset.get(key, -1))
             try:
                 tok = json.loads(msg.value())["id"]
             except (ValueError, KeyError, TypeError):
                 continue
             with got:
+                if tok in consumed:
+                    refetched.append((key, msg.offset()))
                 consumed[tok] = (msg.partition(), msg.offset())
                 got.notify_all()
 
@@ -209,7 +232,8 @@ def run_kafka():
     from kafka import KafkaProducer
 
     classic = KafkaProducer(bootstrap_servers=bootstrap, api_version=(2, 5), linger_ms=0,
-                            acks="all")
+                            acks="all", compression_type=None)
+    assert classic.config["compression_type"] is None
     raw = socket.create_connection((HOST, 9092))
     produced = {}  # token -> (topic, pii, value size, pad length)
     fresh = []  # tokens produced since the last drain
@@ -318,7 +342,7 @@ def run_kafka():
         elif r < 0.88 and N - i >= 3:
             # Held cut: records of a CUT_PAD-byte pad, each its own Produce
             # (each below the cap), to one partition; one Fetch response
-            # carries them all, and the pads of the first two alone pass the
+            # carries them all, and the pads of the first two alone reach the
             # cap (module docstring).
             k = rnd.randint(3, min(4, N - i))
             topic, part = rnd.choice(KAFKA_TOPICS), rnd.randint(0, 1)
@@ -360,6 +384,9 @@ def run_kafka():
     stop.set()
     consumer.join()
     cons.close()
+    if refetched:
+        sys.exit(f"mq_oracle: {len(refetched)} records delivered again or out of offset "
+                 f"order (a rewind), e.g. {refetched[:3]}: the past-cap proofs do not hold")
     for tok, (topic, pii, size, pad) in produced.items():
         if tok in consumed:
             part, offset = consumed[tok]
