@@ -343,7 +343,7 @@ pub struct TlsReadArgs {
 /// owning thread inserts, replaces, reads and deletes its key, and
 /// sched_process_exit removes the key of a thread that exits mid-call. A
 /// full map fails closed: the entry stores nothing and the call emits
-/// nothing. Not pinned (loader.rs `PINNED_MAP_NAMES`): per-call state.
+/// nothing. Per-call state (no map is pinned).
 #[map]
 pub static TLS_SCRATCH: HashMap<u64, TlsReadArgs> = HashMap::with_max_entries(TLS_SCRATCH_SIZE, 0);
 

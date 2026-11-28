@@ -231,18 +231,22 @@ journalctl -u panopticon -f
 
 ## 7. Upgrade notes
 
+- **`map_pin_path` is refused**: the agent stops at start if it is set.
+  No eBPF map is pinned. A pinned ring would hand the next run the records
+  the previous run captured but had not read yet, under the previous run's
+  scope, and the next run would export them. A pinned CONFIG would be
+  shared by every agent using that path, so a second agent could change a
+  running agent's scope. (Earlier releases also failed to start with it
+  set, with `BPF_OBJ_PIN ... File exists`.) Remove the key. If an older
+  release left pins behind, remove them: `rm -rf /sys/fs/bpf/panopticon`.
 - **0.1.0 changed the kernel↔agent event format** (`DataEvent` gained
-  `orig_len`, 4160 bytes) and several map types. If you enabled
-  `map_pin_path`, remove the old pins before upgrading:
-  `rm -rf /sys/fs/bpf/panopticon`.
+  `orig_len`, 4160 bytes) and several map types.
 - **After 0.1.0 the event format changed again**: `DataEvent` gained
   `tcp_seq` and `tcp_ack` (4168 bytes), used to drop retransmitted and
-  forged TCP segments. With `map_pin_path`, remove the old pins before
-  upgrading, as above.
+  forged TCP segments.
 - **The event format changed again** after that: capture-scope fields
   (4192 bytes), and a `TlsNew` event kind (OpenSSL `SSL_new`, Go's first
-  handshake of a connection). With
-  `map_pin_path`, remove the old pins before upgrading, as above.
+  handshake of a connection).
 - Replay capture files (`PNCAP`) are now format version 4 (0.1.0 wrote
   version 2); older files are rejected.
 - **The TC capture backend was removed**: capture is by `cgroup_skb` on the
@@ -260,8 +264,7 @@ journalctl -u panopticon -f
   `panopticon_head_only_cut_events` and the export fields `client_pid` /
   `server_pid` are gone; scope drops are in
   `panopticon_scope_dropped_events_total{reason}`. The chart now mounts the
-  host's `/sys/fs/cgroup` read-only. With `map_pin_path`, remove the old
-  pins before upgrading, as above.
+  host's `/sys/fs/cgroup` read-only.
 
 ## 8. Releasing (maintainers)
 

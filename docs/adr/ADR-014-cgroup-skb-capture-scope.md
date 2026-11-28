@@ -385,8 +385,10 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
 - Kernel cost per request is 1.4-1.8x TC's when scoped (preliminary, five
   kernels; docs/BENCHMARKS.md). TC figures elsewhere in BENCHMARKS.md are
   historical.
-- CONFIG indices 6 and 7 (TC's cookie key and SYN switch) stay reserved,
-  since CONFIG may be pinned across runs.
+- CONFIG indices 6 and 7 (TC's cookie key and SYN switch) stay reserved;
+  they date from when CONFIG could be pinned across runs. No map is pinned
+  now: `map_pin_path` is refused, since pinned rings would carry records
+  captured under one run's scope into the next.
 
 ## Alternatives Considered
 

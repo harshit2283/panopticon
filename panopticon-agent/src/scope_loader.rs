@@ -833,8 +833,7 @@ pub fn attach_disarmed(
     select: impl FnOnce(&mut Ebpf, &CgroupRoot) -> Result<()>,
     links: &mut Links,
 ) -> Result<(CgroupRoot, bool)> {
-    // Disarmed whatever CONFIG held before (a pinned CONFIG survives
-    // restarts); sync_config_to_ebpf writes 0 too.
+    // Disarmed whatever CONFIG holds; sync_config_to_ebpf writes 0 too.
     config_array(ebpf)?.set(CONFIG_SCOPE_ARMED, 0, 0)?;
     let report = load_check(ebpf, setup)?;
     let root = discover_cgroup_root(&setup.cgroup2_path)?;

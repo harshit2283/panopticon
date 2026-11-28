@@ -127,7 +127,7 @@ log_events = false
 json_export_path = "/var/lib/panopticon/events.jsonl"     # default: unset (off)
 pii_audit_log_path = "/var/lib/panopticon/pii-audit.jsonl" # default: unset (off)
 metrics_bind = "127.0.0.1:9435"                           # default: unset (off)
-# map_pin_path = "/sys/fs/bpf/panopticon"                 # default: unset (no pinning)
+# map_pin_path: refused if set (no eBPF map is pinned; see DEPLOYMENT.md §7)
 # capture_raw_path = "/var/lib/panopticon/raw.pncap"      # default: unset (off) — UNREDACTED, needs mode = "full"
 capture_raw_max_bytes = 1073741824  # raw capture stops at this size (1 GiB)
 

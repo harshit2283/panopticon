@@ -1,4 +1,3 @@
-use std::ffi::OsStr;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -81,31 +80,6 @@ pub fn ring_shard_count() -> usize {
     (cpus / 4).clamp(1, DATA_RING_SHARDS).next_power_of_two()
 }
 
-fn pinned_map_names() -> impl Iterator<Item = &'static str> {
-    PINNED_MAP_NAMES.into_iter().chain(DATA_RING_NAMES)
-}
-
-/// Never a capture-scope map (SOCK_STATE, CGROUP_ALLOW, SCOPE_DROPS, the
-/// pid_filter maps and the pre-accept hold's PENDING, PENDING_CTL,
-/// PENDING_LISTENERS and HOLD_PROG): their contents are only valid for the run that wrote
-/// them. CONFIG is pinned, so its scope words are rewritten at every start.
-///
-/// Never per-call TLS state either (TLS_SCRATCH, TLS_CALL, GO_READ_CALLS,
-/// PROC_EPOCH, GO_GUARD_CALLS): owner-only maps whose entries belong to
-/// this run's probes. Nor CONN_CAP (and its counters): its entries are
-/// the raises of this run's pipelines.
-const PINNED_MAP_NAMES: [&str; 9] = [
-    "DATA_EVENTS_PERF",
-    "PROCESS_EVENTS",
-    "CONN_MAP",
-    "PID_CGROUP_MAP",
-    "CONFIG",
-    "GO_ABI_MAP",
-    "PID_TO_CONN",
-    "IPV6_DROPS",
-    "EVENT_SCRATCH",
-];
-
 /// Detected kernel capabilities that determine which eBPF features are available.
 #[derive(Debug, Clone)]
 pub struct KernelCapabilities {
@@ -173,6 +147,25 @@ pub fn detect_kernel_caps() -> Result<KernelCapabilities> {
     })
 }
 
+/// `map_pin_path` is refused. No map holds state that is valid for another
+/// run: a pinned DATA_EVENTS ring hands the next run records captured under
+/// the previous run's scope, which it would export whatever its own scope,
+/// and a pinned CONFIG lets a second agent on the same path rewrite a
+/// running agent's capture scope. Any revival must keep every ring and
+/// scope map unpinned and take the instance lock before the first CONFIG
+/// write.
+fn refuse_map_pinning(config: &AgentConfig) -> Result<()> {
+    if let Some(path) = &config.map_pin_path {
+        anyhow::bail!(
+            "refusing map_pin_path = \"{path}\": eBPF map pinning is not supported (a pinned \
+             ring would hand the next run records captured under this run's scope, and a \
+             pinned CONFIG would be shared by every agent using the path); remove \
+             map_pin_path from the config"
+        );
+    }
+    Ok(())
+}
+
 /// Load eBPF programs and attach the capture programs (cgroup_skb and the
 /// scope writers, which refuse to start if one is missing) and the TLS and
 /// process hooks (each failure logs and continues). Returns the loaded
@@ -183,7 +176,8 @@ pub fn load_and_attach(
     pid_candidates: Option<Vec<scope_loader::Candidate>>,
     pods: &[crate::scope_select::SelectedPod],
 ) -> Result<LoadedPrograms> {
-    let mut ebpf = load_ebpf_bytes(config.map_pin_path.as_deref()).map_err(|e| {
+    refuse_map_pinning(config)?;
+    let mut ebpf = load_ebpf_bytes().map_err(|e| {
         if caps.has_ringbuf {
             e
         } else {
@@ -329,8 +323,8 @@ pub fn sync_config_to_ebpf(
     caps: &KernelCapabilities,
 ) -> Result<()> {
     // pid_filter: the list first, then the switch. A failure stops the agent
-    // rather than capturing every process. A pinned map may still hold an
-    // earlier run's list, so it is emptied first.
+    // rather than capturing every process. Emptied first, whatever it holds
+    // (no map is pinned, so a new object's map starts empty).
     {
         let mut pids: aya::maps::HashMap<_, u32, u8> = aya::maps::HashMap::try_from(
             ebpf.map_mut("PID_FILTER")
@@ -378,7 +372,7 @@ pub fn sync_config_to_ebpf(
     cfg_map.set(CONFIG_CAPTURE_LOOPBACK, opts.capture_loopback as u64, 0)?;
     cfg_map.set(CONFIG_PID_CREATOR_RULE, opts.creator_rule as u64, 0)?;
     // Disarmed until scope_loader::arm, the last step of startup. Written
-    // explicitly: a pinned CONFIG map keeps an earlier run's value. The mode
+    // explicitly rather than relying on a new map's zero. The mode
     // above is set now, not at arming: capture hooks running with mode 0
     // would capture unscoped during startup.
     cfg_map.set(CONFIG_SCOPE_ARMED, 0, 0)?;
@@ -1018,7 +1012,7 @@ pub fn sum_per_cpu(map: &aya::maps::PerCpuArray<aya::maps::MapData, u64>, index:
 
 // ── Internal helpers ──────────────────────────────────────────────────────
 
-fn load_ebpf_bytes(map_pin_path: Option<&str>) -> Result<Ebpf> {
+fn load_ebpf_bytes() -> Result<Ebpf> {
     // aya-build writes the compiled eBPF ELF to OUT_DIR during cargo build.
     // include_bytes_aligned! embeds it into the agent binary.
     let bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/panopticon-ebpf"));
@@ -1034,99 +1028,7 @@ fn load_ebpf_bytes(map_pin_path: Option<&str>) -> Result<Ebpf> {
         loader.map_max_entries(name, if i < shards { shard_bytes } else { page });
     }
 
-    let ebpf = match map_pin_path {
-        Some(pin_path) => {
-            // Verify bpffs is mounted before attempting to pin
-            if !verify_bpffs_mounted(pin_path) {
-                warn!(
-                    path = pin_path,
-                    "bpffs not detected at pin path — map pinning may fail. \
-                     Ensure 'mount -t bpf bpf /sys/fs/bpf' is configured."
-                );
-            }
-
-            // Ensure dedicated pin directory exists
-            let pin_dir = normalize_pin_dir(pin_path);
-            std::fs::create_dir_all(&pin_dir).with_context(|| {
-                format!("Failed to create map pin directory: {}", pin_dir.display())
-            })?;
-
-            info!(
-                path = %pin_dir.display(),
-                "eBPF map pinning enabled — maps will persist across restarts"
-            );
-
-            for map_name in pinned_map_names() {
-                loader.map_pin_path(map_name, pin_dir.as_path());
-            }
-            loader.load(bytes)?
-        }
-        None => loader.load(bytes)?,
-    };
-
-    Ok(ebpf)
-}
-
-/// Check if bpffs is mounted at or above the given path.
-/// Parses /proc/mounts for a bpf filesystem mount.
-fn verify_bpffs_mounted(path: &str) -> bool {
-    parse_bpffs_mounted_from_content(path, "/proc/mounts")
-}
-
-/// Inner function: reads the mounts file and checks for bpf mount.
-/// Extracted so tests can use fixture content via `parse_bpffs_from_mounts_content`.
-fn parse_bpffs_mounted_from_content(path: &str, mounts_path: &str) -> bool {
-    if let Ok(mounts) = std::fs::read_to_string(mounts_path) {
-        return parse_bpffs_from_mounts_content(path, &mounts);
-    }
-    false
-}
-
-/// Parse /proc/mounts content to check if bpffs is mounted at or above `path`.
-fn parse_bpffs_from_mounts_content(path: &str, mounts_content: &str) -> bool {
-    for line in mounts_content.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 3 && parts[2] == "bpf" && path.starts_with(parts[1]) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Remove all pinned maps from the bpffs directory.
-/// Call on agent uninstall or when a clean restart is desired.
-#[allow(dead_code)]
-pub fn unpin_maps(pin_path: &str) -> Result<usize> {
-    let pin_dir = normalize_pin_dir(pin_path);
-    std::fs::read_dir(&pin_dir)
-        .with_context(|| format!("Failed to read pin directory: {}", pin_dir.display()))?;
-
-    let mut removed = 0;
-    for map_name in pinned_map_names() {
-        let path = pin_dir.join(map_name);
-        if path.exists() && std::fs::remove_file(&path).is_ok() {
-            removed += 1;
-        }
-    }
-
-    info!(
-        path = %pin_dir.display(),
-        maps_removed = removed,
-        "Unpinned eBPF maps"
-    );
-    Ok(removed)
-}
-
-fn normalize_pin_dir(pin_path: &str) -> std::path::PathBuf {
-    let base = std::path::Path::new(pin_path);
-    if base
-        .file_name()
-        .is_some_and(|name| name == OsStr::new("panopticon"))
-    {
-        base.to_path_buf()
-    } else {
-        base.join("panopticon")
-    }
+    Ok(loader.load(bytes)?)
 }
 
 /// Attach an fentry program; `false` (logged at debug) if the kernel lacks
@@ -1515,96 +1417,17 @@ CapPrm:\t00000000ffffffff
         assert_eq!(missing, vec!["CAP_SYS_ADMIN"]);
     }
 
-    // ── Map pinning / bpffs tests ─────────────────────────────────────
-
+    /// `map_pin_path` refuses to start, naming the setting and why; unset
+    /// passes.
     #[test]
-    fn scope_maps_are_never_pinned() {
-        for m in [
-            "SOCK_STATE",
-            "CGROUP_ALLOW",
-            "SCOPE_DROPS",
-            "PID_FILTER",
-            "PID_CANDIDATES",
-            "PID_EXITED",
-            "PID_EXITED_LOST",
-            "TLS_SCRATCH",
-            "TLS_CALL",
-            "GO_READ_CALLS",
-            "PROC_EPOCH",
-            "PENDING",
-            "PENDING_CTL",
-            "PENDING_LISTENERS",
-            "HOLD_PROG",
-            "CONN_CAP",
-            "CONN_CAP_STATS",
-        ] {
-            assert!(!pinned_map_names().any(|n| n == m), "{m} is pinned");
-        }
-    }
-
-    #[test]
-    fn test_bpffs_mounted_with_bpf_entry() {
-        let mounts = "\
-sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
-proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
-bpf /sys/fs/bpf bpf rw,nosuid,nodev,noexec,relatime,mode=700 0 0
-tmpfs /run tmpfs rw,nosuid,nodev,size=1624628k,mode=755,inode64 0 0
-";
-        assert!(parse_bpffs_from_mounts_content(
-            "/sys/fs/bpf/panopticon",
-            mounts
-        ));
-    }
-
-    #[test]
-    fn test_bpffs_not_mounted() {
-        let mounts = "\
-sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
-proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
-tmpfs /run tmpfs rw,nosuid,nodev 0 0
-";
-        assert!(!parse_bpffs_from_mounts_content(
-            "/sys/fs/bpf/panopticon",
-            mounts
-        ));
-    }
-
-    #[test]
-    fn test_bpffs_wrong_mount_path() {
-        let mounts = "bpf /other/bpf bpf rw 0 0\n";
-        assert!(!parse_bpffs_from_mounts_content(
-            "/sys/fs/bpf/panopticon",
-            mounts
-        ));
-    }
-
-    #[test]
-    fn test_unpin_maps_on_temp_dir() {
-        let root = std::env::temp_dir().join("panopticon_test_unpin");
-        let dir = root.join("panopticon");
-        let _ = std::fs::create_dir_all(&dir);
-
-        // Create some test files
-        std::fs::write(dir.join("DATA_EVENTS_0"), b"fake").unwrap();
-        std::fs::write(dir.join("CONFIG"), b"fake").unwrap();
-        std::fs::write(dir.join("CONN_MAP"), b"fake").unwrap();
-
-        let removed = unpin_maps(root.to_str().unwrap()).unwrap();
-        assert_eq!(removed, 3);
-
-        // Pin directory should still exist but be empty.
-        let count = std::fs::read_dir(&dir).unwrap().count();
-        assert_eq!(count, 0);
-
-        let _ = std::fs::remove_dir(&dir);
-        let _ = std::fs::remove_dir(&root);
-    }
-
-    #[test]
-    fn test_normalize_pin_dir_suffix_behavior() {
-        let a = normalize_pin_dir("/sys/fs/bpf");
-        let b = normalize_pin_dir("/sys/fs/bpf/panopticon");
-        assert_eq!(a, std::path::Path::new("/sys/fs/bpf/panopticon"));
-        assert_eq!(b, std::path::Path::new("/sys/fs/bpf/panopticon"));
+    fn map_pin_path_is_refused() {
+        let mut config = AgentConfig::default();
+        assert!(refuse_map_pinning(&config).is_ok());
+        config.map_pin_path = Some("/sys/fs/bpf/panopticon".into());
+        let e = refuse_map_pinning(&config).unwrap_err().to_string();
+        assert!(
+            e.contains("refusing map_pin_path") && e.contains("remove map_pin_path"),
+            "{e}"
+        );
     }
 }

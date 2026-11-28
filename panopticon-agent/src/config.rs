@@ -336,8 +336,8 @@ pub struct AgentConfig {
     pub capture_raw_max_bytes: u64,
 
     // ── Map pinning ─────────────────────────────────
-    /// If set, pin eBPF maps to this bpffs directory for zero-gap restarts.
-    /// Directory must exist and bpffs must be mounted (typically /sys/fs/bpf/).
+    /// Refused if set (loader.rs `refuse_map_pinning`): no eBPF map is
+    /// pinned. Kept as a key so a config that sets it fails with the reason.
     pub map_pin_path: Option<String>,
 }
 
