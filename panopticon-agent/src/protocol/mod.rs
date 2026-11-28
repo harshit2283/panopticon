@@ -380,6 +380,33 @@ fn release_global(n: usize) {
     STATE_HELD.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Connections holding any of the budget (review M-b).
+#[cfg(not(test))]
+static STATE_CHARGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(not(test))]
+fn charged_add(d: isize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if d > 0 {
+        STATE_CHARGED.fetch_add(1, Relaxed);
+    } else {
+        let _ = STATE_CHARGED.fetch_update(Relaxed, Relaxed, |c| c.checked_sub(1));
+    }
+}
+
+#[cfg(not(test))]
+fn charged() -> usize {
+    STATE_CHARGED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(test))]
+fn budget_state() -> (usize, usize) {
+    (
+        STATE_HELD.load(std::sync::atomic::Ordering::Relaxed),
+        PARSER_STATE_BUDGET,
+    )
+}
+
 // Tests run in parallel threads: each has its own "process" budget, so a
 // test that spends it cannot starve another.
 #[cfg(test)]
@@ -387,6 +414,28 @@ thread_local! {
     static STATE_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static STATE_BUDGET_LIMIT: std::cell::Cell<usize> =
         const { std::cell::Cell::new(PARSER_STATE_BUDGET) };
+    static STATE_CHARGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn charged_add(d: isize) {
+    STATE_CHARGED.with(|c| {
+        c.set(if d > 0 {
+            c.get() + 1
+        } else {
+            c.get().saturating_sub(1)
+        })
+    });
+}
+
+#[cfg(test)]
+fn charged() -> usize {
+    STATE_CHARGED.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn budget_state() -> (usize, usize) {
+    (state_held(), STATE_BUDGET_LIMIT.with(|l| l.get()))
 }
 
 #[cfg(test)]
@@ -411,6 +460,26 @@ pub(crate) fn state_held() -> usize {
     STATE_HELD.with(|h| h.get())
 }
 
+/// The most one connection may hold now (review M-b): its own cap while
+/// the process budget is at most half spent; past half, an equal share
+/// of the second half among the connections holding state (`charged`
+/// counts this one), at least [`PARSER_STATE_FAIR_FLOOR`]. One process
+/// opening many connections cannot then take the rest of the budget
+/// from every other connection on the node: it spends at most what its
+/// connections' shares add up to.
+fn fair_cap(this_charged: bool) -> usize {
+    let (held, limit) = budget_state();
+    if held <= limit / 2 {
+        return PARSER_STATE_PER_CONNECTION;
+    }
+    let active = charged() + usize::from(!this_charged);
+    ((limit / 2) / active.max(1)).clamp(PARSER_STATE_FAIR_FLOOR, PARSER_STATE_PER_CONNECTION)
+}
+
+/// What one connection may always grow to, however many share the
+/// budget's second half.
+pub const PARSER_STATE_FAIR_FLOOR: usize = 16 << 10;
+
 /// What one parser holds of the parser-state budget
 /// ([`PARSER_STATE_BUDGET`], [`PARSER_STATE_PER_CONNECTION`]): it holds
 /// bytes before keeping them and releases them when it lets them go;
@@ -426,12 +495,18 @@ impl StateBudget {
     /// the process's budget does not have them: the caller drops what
     /// it would have kept.
     pub(crate) fn hold(&mut self, n: usize) -> bool {
+        if n == 0 {
+            return true;
+        }
         let ok = self
             .held
             .checked_add(n)
-            .is_some_and(|t| t <= PARSER_STATE_PER_CONNECTION)
+            .is_some_and(|t| t <= fair_cap(self.held > 0))
             && reserve_global(n, PARSER_STATE_BUDGET);
         if ok {
+            if self.held == 0 {
+                charged_add(1);
+            }
             self.held += n;
         } else {
             STATE_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -442,6 +517,9 @@ impl StateBudget {
     /// Let `n` held bytes go (saturating at what is held).
     pub(crate) fn release(&mut self, n: usize) {
         let n = n.min(self.held);
+        if n > 0 && self.held == n {
+            charged_add(-1);
+        }
         self.held -= n;
         release_global(n);
     }
@@ -453,6 +531,9 @@ impl StateBudget {
 
 impl Drop for StateBudget {
     fn drop(&mut self) {
+        if self.held > 0 {
+            charged_add(-1);
+        }
         release_global(self.held);
     }
 }
@@ -483,18 +564,21 @@ impl Held {
     /// would have kept.
     pub(crate) fn grow(&mut self, n: usize) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let conn_ok = self
-            .account
-            .fetch_update(Relaxed, Relaxed, |a| {
-                a.checked_add(n)
-                    .filter(|&t| t <= PARSER_STATE_PER_CONNECTION)
-            })
-            .is_ok();
-        if conn_ok && reserve_global(n, PARSER_STATE_BUDGET) {
-            self.n += n;
+        if n == 0 {
             return true;
         }
-        if conn_ok {
+        let cap = fair_cap(self.account.load(Relaxed) > 0);
+        let prev = self
+            .account
+            .fetch_update(Relaxed, Relaxed, |a| a.checked_add(n).filter(|&t| t <= cap));
+        if let Ok(prev) = prev {
+            if reserve_global(n, PARSER_STATE_BUDGET) {
+                if prev == 0 {
+                    charged_add(1);
+                }
+                self.n += n;
+                return true;
+            }
             self.account.fetch_sub(n, Relaxed);
         }
         STATE_DROPS.fetch_add(1, Relaxed);
@@ -505,8 +589,14 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         release_global(self.n);
-        self.account
-            .fetch_sub(self.n, std::sync::atomic::Ordering::Relaxed);
+        if self.n > 0
+            && self
+                .account
+                .fetch_sub(self.n, std::sync::atomic::Ordering::Relaxed)
+                == self.n
+        {
+            charged_add(-1);
+        }
     }
 }
 
@@ -619,5 +709,34 @@ mod tests {
     #[should_panic(expected = "Unknown protocol")]
     fn test_create_parser_unknown_panics() {
         create_parser(Protocol::Unknown, &Default::default());
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    /// Review M-b: past half the budget, a connection may grow only to an
+    /// equal share of the second half: one that holds more is refused
+    /// (counted), a new one still gets its share.
+    #[test]
+    fn past_half_the_budget_connections_get_equal_shares() {
+        let (base, charged0) = (state_held(), charged());
+        STATE_BUDGET_LIMIT.with(|l| l.set(base + (1 << 20)));
+        let drops = parser_state_drops();
+        let mut a = StateBudget::default();
+        assert!(a.hold(600 << 10));
+        assert!(!a.hold(10 << 10), "over its share");
+        assert!(parser_state_drops() > drops);
+        let mut b = StateBudget::default();
+        assert!(b.hold(200 << 10), "a new connection gets its share");
+        assert!(!b.hold(100 << 10), "and no more");
+        let account = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut c = Held::new(&account);
+        assert!(c.grow(PARSER_STATE_FAIR_FLOOR), "the floor is always there");
+        drop((a, b, c));
+        assert_eq!(state_held(), base);
+        assert_eq!(charged(), charged0);
+        STATE_BUDGET_LIMIT.with(|l| l.set(PARSER_STATE_BUDGET));
     }
 }

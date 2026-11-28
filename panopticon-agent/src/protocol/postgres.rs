@@ -383,7 +383,9 @@ impl PostgresParser {
         let max = buf.len() + buf.room();
         let data = buf.data();
         let buffered = data.len();
-        if self.state != State::Ready || data.len() < 5 {
+        // While server framing is lost the buffer front is not a message
+        // header but bytes searched for a ReadyForQuery (review L-c).
+        if self.state != State::Ready || data.len() < 5 || (side == 1 && self.framing_lost) {
             return false;
         }
         let kind = data[0];
@@ -3630,6 +3632,30 @@ mod oversized_tests {
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].status, Some(0));
         assert!(!p.untrusted && !p.server_unproven && !p.in_doubt);
+    }
+
+    /// Review L-c: after lost server bytes the buffer holds bytes searched
+    /// for a ReadyForQuery, not a message: a further gap does not read a
+    /// "message length" out of them and skip by it.
+    #[test]
+    fn skip_while_server_framing_is_lost_reads_no_header() {
+        let mut p = ready();
+        feed(
+            &mut p,
+            &msg(b'Q', b"SELECT doc FROM t\0"),
+            Direction::Egress,
+            1000,
+        );
+        crate::protocol::skip_as_manager(&mut p, Direction::Ingress, 100, 1500);
+        assert!(p.framing_lost);
+        let mut b = vec![0u8; 20];
+        b.push(b'D');
+        b.extend_from_slice(&300_000u32.to_be_bytes());
+        b.push(b'x');
+        p.feed(&b, Direction::Ingress, 1600);
+        crate::protocol::skip_as_manager(&mut p, Direction::Ingress, 10, 1700);
+        assert_eq!(p.skip_left[1], 0);
+        assert!(p.untrusted);
     }
 
     /// Audit M5: statement text past `MAX_SQL_TEXT` keeps its keyword

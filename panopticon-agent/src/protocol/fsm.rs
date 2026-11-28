@@ -476,8 +476,8 @@ pub struct ConnectionFsmManager {
     origins: DashMap<u64, Origin>,
     max_connections: usize,
     /// The pipeline's Kafka topic ID maps: each Kafka parser reads its
-    /// connection's broker endpoint's, and those of the endpoints that
-    /// listed it ([`super::kafka::KafkaTopics::for_broker`]).
+    /// connection's broker endpoint's, then what all endpoint maps agree
+    /// on ([`super::kafka::KafkaTopics::for_broker`]).
     topics: super::kafka::KafkaTopics,
 }
 
@@ -643,25 +643,7 @@ impl ConnectionFsmManager {
         timestamp_ns: u64,
     ) -> Option<FsmResult> {
         let mut entry = self.connections.get_mut(&conn_id)?;
-        let r = self.feed(&mut entry, direction, data, timestamp_ns);
-        Some(self.observed(entry.fsm.protocol(), r))
-    }
-
-    /// DNS answers name the addresses of brokers a Kafka Metadata
-    /// response listed by host name ([`super::kafka::KafkaTopics`]).
-    fn observed(&self, protocol: Protocol, r: FsmResult) -> FsmResult {
-        if protocol == Protocol::Dns {
-            match &r {
-                FsmResult::MessageComplete(m) => self.topics.observe_dns(&m.dns_answers),
-                FsmResult::Messages(ms) => {
-                    for m in ms {
-                        self.topics.observe_dns(&m.dns_answers);
-                    }
-                }
-                _ => {}
-            }
-        }
-        r
+        Some(self.feed(&mut entry, direction, data, timestamp_ns))
     }
 
     /// Feed a packet sent by `src`. If the connection's server endpoint is
@@ -677,8 +659,7 @@ impl ConnectionFsmManager {
     ) -> Option<FsmResult> {
         let mut entry = self.connections.get_mut(&conn_id)?;
         let direction = entry.direction_of(src, capture_direction);
-        let r = self.feed(&mut entry, direction, data, timestamp_ns);
-        Some(self.observed(entry.fsm.protocol(), r))
+        Some(self.feed(&mut entry, direction, data, timestamp_ns))
     }
 
     /// A fresh parser for `entry`, of its protocol, given what the entry
@@ -1107,7 +1088,10 @@ mod tests {
         assert_eq!(admit_acked(&m, CLIENT, first), ACCEPT);
         assert_eq!(admit_acked(&m, CLIENT, seg(1100, 100)), ACCEPT);
         // Exact and partial retransmissions of bytes already parsed.
-        assert_eq!(admit_acked(&m, CLIENT, seg(1000, 100)), SegmentVerdict::Drop);
+        assert_eq!(
+            admit_acked(&m, CLIENT, seg(1000, 100)),
+            SegmentVerdict::Drop
+        );
         assert_eq!(admit_acked(&m, CLIENT, seg(1100, 50)), SegmentVerdict::Drop);
         // A coalesced retransmission that also carries new bytes: only the
         // new tail is parsed.
@@ -1118,7 +1102,10 @@ mod tests {
         assert_eq!(admit_acked(&m, CLIENT, seg(1250, 10)), ACCEPT);
         // The other direction is tracked on its own.
         assert_eq!(admit_acked(&m, SERVER, seg(5_000_000, 10)), ACCEPT);
-        assert_eq!(admit_acked(&m, SERVER, seg(5_000_000, 10)), SegmentVerdict::Drop);
+        assert_eq!(
+            admit_acked(&m, SERVER, seg(5_000_000, 10)),
+            SegmentVerdict::Drop
+        );
         assert_eq!(
             m.admit_segment(99, CLIENT, Direction::Egress, seg(0, 1)),
             None
@@ -1180,9 +1167,15 @@ mod tests {
         // client's acknowledgment. A spoofed one with a guessed sequence
         // number is out of window...
         assert_eq!(admit_acked(&m, SERVER, rst(123_456)), SegmentVerdict::Drop);
-        assert_eq!(admit_acked(&m, SERVER, rst(6_999_999)), SegmentVerdict::Drop);
+        assert_eq!(
+            admit_acked(&m, SERVER, rst(6_999_999)),
+            SegmentVerdict::Drop
+        );
         // Inside the window but not at the next byte: still not honoured.
-        assert_eq!(admit_acked(&m, SERVER, rst(7_000_010)), SegmentVerdict::Drop);
+        assert_eq!(
+            admit_acked(&m, SERVER, rst(7_000_010)),
+            SegmentVerdict::Drop
+        );
         // ...the real one, at the acknowledged sequence number, is.
         assert_eq!(admit_acked(&m, SERVER, rst(7_000_000)), ACCEPT);
         // A client RST behind the stream (stale) is dropped, also when its
@@ -1337,7 +1330,10 @@ mod tests {
             ack: Some(ack),
             ..seg(seq, len)
         };
-        assert_eq!(admit_acked(&m, CLIENT, with_ack(1000, 100, 7_000_000)), ACCEPT);
+        assert_eq!(
+            admit_acked(&m, CLIENT, with_ack(1000, 100, 7_000_000)),
+            ACCEPT
+        );
         // Ahead of the next byte, with an acknowledgment far ahead or far
         // behind: a guess, not the client.
         assert_eq!(
@@ -1352,7 +1348,10 @@ mod tests {
             ),
             SegmentVerdict::Drop
         );
-        assert_eq!(admit_acked(&m, CLIENT, with_ack(1100, 10, 7_000_000)), ACCEPT);
+        assert_eq!(
+            admit_acked(&m, CLIENT, with_ack(1100, 10, 7_000_000)),
+            ACCEPT
+        );
     }
 
     #[test]

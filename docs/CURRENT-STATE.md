@@ -499,15 +499,14 @@ production-hardened compliance platform.
     and every leg prints the
     agent's loss counters and `raise_packet_cap` counters). Compressed Kafka record batches are
     not decoded, and Kafka is recognised on port 9092 only. Topic IDs
-    are named within a cluster scope (USER-GUIDE §5.3): a Fetch v13+ is
-    named from the broker's own Metadata, else from Metadata of an
-    endpoint that listed that broker (by address, or by a host name the
-    captured DNS gave that address), else by the name all broker
-    endpoints that know the ID agree on (a broker listed by a host name
-    whose DNS answer was not captured, as is usual in Kubernetes). Any
-    disagreement exports the topic ID in hex: a forged Metadata response
-    can turn a name into hex, not into another name, and names an ID
-    alone only if no genuine source named it. Not yet rescored by
+    are named per cluster (USER-GUIDE §5.3): a Fetch v13+ is named from the
+    broker's own Metadata, else by the name all broker endpoints that
+    know the ID agree on (a client reads Metadata from a bootstrap
+    broker and fetches from the leaders it lists). Any disagreement
+    exports the topic ID in hex: a forged Metadata response can turn a
+    name into hex, not into another name, and names an ID alone only if
+    no other endpoint named it. The maps age (least recently used
+    evicted, counted). Not yet rescored by
     `run_messaging.sh` since that change.
   - Pairing and late joins (USER-GUIDE §5.3). MySQL error text is never
     exported: an error adds only its code and SQLSTATE. MySQL replies
@@ -543,10 +542,15 @@ production-hardened compliance platform.
     used to end the connection's parsing and latch its replacement for
     the connection's life. Parser state between packets is bounded at
     4 MiB per connection and 256 MiB per agent for PostgreSQL, MySQL,
-    Redis, HTTP/2 and AMQP, with counted drops; HTTP/1.1 and Kafka keep
-    their per-connection queue bounds only. Unit-tested; not yet
-    measured under load. HTTP/1.1 and Redis now scan a message fed in
-    small segments once (linear), not on every segment.
+    Redis, HTTP/2 and AMQP, with counted drops; past half the agent
+    budget a connection grows only to an equal share of the rest, so
+    one process cannot take it all, though many connections of one
+    process still shrink every connection's share. HTTP/1.1 and Kafka
+    keep their per-connection queue bounds only. Unit-tested; not yet
+    measured under load. Redis scans a value fed in small segments once
+    (linear); HTTP/1.1 parses a header block fed in small segments once
+    per line that ended (at most its 64 headers and start line), not on
+    every segment.
 - PII detection:
   - Regex-first scanning is the stable baseline: 16 validated patterns
     (checksums, issuer prefixes, context keywords), including Indian
@@ -670,7 +674,12 @@ production-hardened compliance platform.
     hour, and are dropped when they hold PII (except in `full`); there is no
     list of trusted resolvers, so a workload can still name an address of
     its choosing through a resolver it runs. The audit log records the
-    address beside the name (`service_addr`).
+    address beside the name (`service_addr`). Known limit: an answer
+    that arrives from another address than the query went to names
+    nothing (an unconnected UDP socket asking several resolvers, a
+    multi-homed resolver answering from another address); accepting
+    it would let any local sender that guesses the 16-bit transaction ID name an
+    address.
   - Kubernetes-aware identity (`namespace/workload`, `svc:namespace/service`,
     `node:name`) is implemented and tested against a fake API server only;
     not yet validated on a real cluster.

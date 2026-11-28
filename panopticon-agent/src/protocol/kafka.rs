@@ -14,7 +14,7 @@
 //! request). For Produce, Fetch and Metadata the body is decoded for:
 //! - `path`: the topic(s) — for Fetch v13+ (topic IDs only) names are
 //!   resolved from IDs seen in Metadata responses of the same broker
-//!   endpoint, or of an endpoint whose Metadata listed that broker
+//!   endpoint, else by the name all endpoints' Metadata agree on
 //!   ([`KafkaTopics`]);
 //! - `status`: the first non-zero error code (top-level, topic or partition);
 //! - `request_text` / `payload_text`: record keys and values of produced /
@@ -65,18 +65,10 @@ const MAX_TOPIC_IDS_TOTAL: usize = 64 * 1024;
 /// Broker endpoints a pipeline keeps a topic-ID map for.
 const MAX_BROKERS: usize = 1024;
 
-/// Brokers (host, port) listed in Metadata responses a pipeline keeps.
-const MAX_LISTED: usize = 4096;
-
-/// Endpoints remembered as listing one broker.
-const MAX_LISTERS: usize = 8;
-
-/// Addresses a pipeline keeps DNS host names for (to match brokers
-/// listed by name).
-const MAX_DNS_ADDRS: usize = 4096;
-
-/// Host names kept for one address.
-const MAX_NAMES_PER_ADDR: usize = 4;
+/// Distinct topic IDs one Kafka body looks up by name; later ones are
+/// exported as hex without a lookup (a Fetch names at most
+/// [`MAX_PATH_TOPICS`] in its path, and its record topics).
+const MAX_ID_LOOKUPS: usize = 64;
 
 // ── Kafka API Keys ───────────────────────────────────────────────────────
 
@@ -214,43 +206,94 @@ fn is_flexible(api_key: i16, api_version: i16) -> bool {
 
 // ── Topic IDs ────────────────────────────────────────────────────────────
 
+/// What a [`Names::put`] did.
+enum Put {
+    /// The ID was not known: it is now, under this name.
+    New,
+    /// Known under another name, renamed (that old name).
+    Renamed(String),
+    /// Already known under this name.
+    Same,
+    /// Not learned: the pipeline's bound is reached.
+    Refused,
+}
+
 /// One topic-ID map, counted in its pipeline's total while it lives.
 struct Names {
-    map: HashMap<[u8; 16], String>,
+    /// ID -> (name, the tick it was last named or read at).
+    map: HashMap<[u8; 16], (String, u64)>,
+    /// The tick a name was last read from this map (or it was made).
+    read: u64,
     total: Arc<AtomicUsize>,
 }
 
 impl Names {
-    fn new(total: Arc<AtomicUsize>) -> Self {
+    fn new(total: Arc<AtomicUsize>, tick: u64) -> Self {
         Self {
             map: HashMap::new(),
+            read: tick,
             total,
         }
     }
 
+    fn get(&mut self, id: &[u8; 16], tick: u64) -> Option<String> {
+        let e = self.map.get_mut(id)?;
+        e.1 = tick;
+        self.read = tick;
+        Some(e.0.clone())
+    }
+
+    /// The least recently used eighth of a full map, removed (counted):
+    /// returned so an index of them can follow.
+    fn evict_oldest(&mut self) -> Vec<([u8; 16], String)> {
+        let n = (self.map.len() / 8).max(1);
+        let mut ticks: Vec<(u64, [u8; 16])> = self.map.iter().map(|(id, e)| (e.1, *id)).collect();
+        if ticks.len() > n {
+            ticks.select_nth_unstable(n - 1);
+            ticks.truncate(n);
+        }
+        super::count_state_drop();
+        let out: Vec<_> = ticks
+            .into_iter()
+            .filter_map(|(_, id)| self.map.remove(&id).map(|(name, _)| (id, name)))
+            .collect();
+        self.total.fetch_sub(out.len(), Ordering::Relaxed);
+        out
+    }
+
     /// Name `id`. A name a broker gives an ID it already named replaces
-    /// the old one (the broker is that map's authority); a new ID past the
-    /// map's or the pipeline's bound is not learned (it reads as hex):
-    /// nothing already learned is ever cleared to make room.
-    fn insert(&mut self, id: [u8; 16], name: &str) {
-        if let Some(v) = self.map.get_mut(&id) {
-            if v != name {
-                *v = name.to_string();
+    /// the old one (the broker is that map's authority). A new ID in a
+    /// full map evicts the map's least recently used eighth; past the
+    /// pipeline's bound (which the caller makes room in first) it is not
+    /// learned (counted).
+    fn put(&mut self, id: [u8; 16], name: &str, tick: u64) -> (Put, Vec<([u8; 16], String)>) {
+        if let Some(e) = self.map.get_mut(&id) {
+            e.1 = tick;
+            if e.0 == name {
+                return (Put::Same, vec![]);
             }
-            return;
+            return (
+                Put::Renamed(std::mem::replace(&mut e.0, name.to_string())),
+                vec![],
+            );
         }
-        if self.map.len() >= MAX_TOPIC_IDS
-            || self
-                .total
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-                    (t < MAX_TOPIC_IDS_TOTAL).then_some(t + 1)
-                })
-                .is_err()
-        {
+        let evicted = if self.map.len() >= MAX_TOPIC_IDS {
+            self.evict_oldest()
+        } else {
+            vec![]
+        };
+        let reserved = self
+            .total
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+                (t < MAX_TOPIC_IDS_TOTAL).then_some(t + 1)
+            })
+            .is_ok();
+        if !reserved {
             super::count_state_drop();
-            return;
+            return (Put::Refused, evicted);
         }
-        self.map.insert(id, name.to_string());
+        self.map.insert(id, (name.to_string(), tick));
+        (Put::New, evicted)
     }
 }
 
@@ -270,18 +313,129 @@ enum Scope {
     Local(Arc<Mutex<Names>>),
 }
 
+/// A name an ID is given, and the endpoints whose maps give it.
+type NameHolders = (String, Vec<Option<Endpoint>>);
+
 /// A pipeline's topic-ID knowledge, behind one lock.
 #[derive(Default)]
 struct Shared {
     /// Each broker endpoint's own map: what its Metadata responses named.
     brokers: HashMap<Option<Endpoint>, Names>,
-    /// A broker as a Metadata response listed it (host lowercased, port)
-    /// -> the endpoints whose responses listed it, so whose maps a Fetch
-    /// to it may read.
-    listed: HashMap<(String, u16), Vec<Option<Endpoint>>>,
-    /// An IPv4 address -> host names DNS answers gave it (a listed broker
-    /// is usually a host name).
-    dns: HashMap<u32, Vec<String>>,
+    /// ID -> each name the endpoint maps give it, with the endpoints that
+    /// give it: whether they agree is one lookup, not a scan of the maps.
+    /// Its entries are the maps' entries, so it holds no more than they.
+    index: HashMap<[u8; 16], Vec<NameHolders>>,
+    /// A clock of uses, for least-recently-used eviction.
+    tick: u64,
+}
+
+impl Shared {
+    fn index_add(&mut self, id: [u8; 16], name: &str, holder: Option<Endpoint>) {
+        let names = self.index.entry(id).or_default();
+        match names.iter_mut().find(|(n, _)| n == name) {
+            Some((_, holders)) => holders.push(holder),
+            None => names.push((name.to_string(), vec![holder])),
+        }
+    }
+
+    fn index_remove(&mut self, id: [u8; 16], name: &str, holder: Option<Endpoint>) {
+        let Some(names) = self.index.get_mut(&id) else {
+            return;
+        };
+        if let Some(i) = names.iter().position(|(n, _)| n == name) {
+            names[i].1.retain(|h| *h != holder);
+            if names[i].1.is_empty() {
+                names.swap_remove(i);
+            }
+        }
+        if names.is_empty() {
+            self.index.remove(&id);
+        }
+    }
+
+    /// Drop the endpoint map read least recently, other than `keep`
+    /// (counted). False if there is none.
+    fn evict_map(&mut self, keep: &Option<Endpoint>) -> bool {
+        let Some(victim) = self
+            .brokers
+            .iter()
+            .filter(|(k, _)| *k != keep)
+            .min_by_key(|(_, n)| n.read)
+            .map(|(k, _)| *k)
+        else {
+            return false;
+        };
+        if let Some(names) = self.brokers.remove(&victim) {
+            for (id, (name, _)) in &names.map {
+                self.index_remove(*id, name, victim);
+            }
+        }
+        super::count_state_drop();
+        true
+    }
+
+    fn remember(
+        &mut self,
+        key: Option<Endpoint>,
+        id: [u8; 16],
+        name: &str,
+        total: &Arc<AtomicUsize>,
+    ) {
+        self.tick += 1;
+        let tick = self.tick;
+        if !self.brokers.contains_key(&key) {
+            if self.brokers.len() >= MAX_BROKERS {
+                self.evict_map(&key);
+            }
+            self.brokers.insert(key, Names::new(total.clone(), tick));
+        }
+        let known = self
+            .brokers
+            .get(&key)
+            .is_some_and(|n| n.map.contains_key(&id));
+        // Room in the pipeline for a new ID: the endpoint maps read least
+        // recently go first (a map that floods IDs nobody fetches is
+        // the first evicted, not the cluster's).
+        while !known && total.load(Ordering::Relaxed) >= MAX_TOPIC_IDS_TOTAL && self.evict_map(&key)
+        {
+        }
+        let Some(names) = self.brokers.get_mut(&key) else {
+            return;
+        };
+        let (put, evicted) = names.put(id, name, tick);
+        for (old_id, old_name) in evicted {
+            self.index_remove(old_id, &old_name, key);
+        }
+        match put {
+            Put::New => self.index_add(id, name, key),
+            Put::Renamed(old) => {
+                self.index_remove(id, &old, key);
+                self.index_add(id, name, key);
+            }
+            Put::Same | Put::Refused => {}
+        }
+    }
+
+    /// B's own map; else the name every endpoint map that knows the ID
+    /// gives it (any disagreement names nothing). The maps that gave it
+    /// count as read.
+    fn name_for(&mut self, key: Option<Endpoint>, id: &[u8; 16]) -> Option<String> {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(name) = self.brokers.get_mut(&key).and_then(|n| n.get(id, tick)) {
+            return Some(name);
+        }
+        let [(name, holders)] = self.index.get(id)?.as_slice() else {
+            return None;
+        };
+        let (name, holders) = (name.clone(), holders.clone());
+        for h in holders {
+            if let Some(n) = self.brokers.get_mut(&h) {
+                n.get(id, tick);
+            }
+        }
+        Some(name)
+    }
 }
 
 /// Topic ID -> name, learned from Metadata responses. Topic IDs are
@@ -292,29 +446,26 @@ struct Shared {
 ///
 /// Names are kept per broker endpoint (the server endpoint of the
 /// connection that read them). A Fetch to broker B is named from B's own
-/// map first; else from the maps of the endpoints whose Metadata
-/// responses listed B among their brokers (a client reads Metadata from a
-/// bootstrap broker, then fetches from the partition leaders it lists):
-/// the cluster scope of a Metadata response is its sender plus the
-/// brokers it lists. B matches a listed broker by its address, or by a
-/// host name a DNS answer gave that address. When no listing matches (a
-/// broker listed by a host name whose DNS answer was not captured, the
-/// usual case in Kubernetes), the name every endpoint map that knows the
-/// ID agrees on. Sources that name the same ID differently name it in
-/// none (hex): a forged Metadata response can therefore not rename a
-/// topic the real cluster's Metadata named, nor rename or evict anything
-/// in another endpoint's own map. It can name only an ID no genuine
-/// source named (alone, through the last fallback), and a topic ID is a
-/// 128-bit UUID seen only on the wire.
+/// map; else by the name every endpoint map that knows the ID agrees on
+/// (a client reads Metadata from a bootstrap broker, then fetches from
+/// the partition leaders it lists). Maps that name the same ID
+/// differently name it in none (hex): a forged Metadata response can
+/// neither rename nor evict anything in another endpoint's own map, nor
+/// rename, for a Fetch to any other broker, a topic another endpoint
+/// named; it can turn that name into hex. It names an ID on its own only
+/// where no other endpoint named it, so only an ID it knows: topic IDs
+/// are 128-bit UUIDs, which a client authorised on the cluster reads
+/// from Metadata v10+, and anyone who sees the cluster's traffic reads
+/// on the wire.
 ///
-/// Bounded, each refusal counted ([`super::count_state_drop`]):
-/// [`MAX_BROKERS`] endpoint maps, [`MAX_TOPIC_IDS`] per map,
-/// [`MAX_TOPIC_IDS_TOTAL`] in all, [`MAX_LISTED`] listed brokers with
-/// [`MAX_LISTERS`] listing endpoints each, [`MAX_DNS_ADDRS`] addresses
-/// with [`MAX_NAMES_PER_ADDR`] names each; past a bound nothing new is
-/// learned and nothing is cleared. The maps are captured-derived: one set
-/// per capture pipeline, shared by that pipeline's parsers and dropped
-/// with it (DESIGN §3), never process-global.
+/// Bounded and aged, each eviction or refusal counted
+/// ([`super::count_state_drop`]): [`MAX_BROKERS`] endpoint maps (past
+/// it the map read least recently is dropped), [`MAX_TOPIC_IDS`] per map
+/// (past it the map's least recently used eighth), [`MAX_TOPIC_IDS_TOTAL`]
+/// in all (past it whole maps, least recently read first, other than
+/// the one learning). The maps are captured-derived: one set per capture
+/// pipeline, shared by that pipeline's parsers and dropped with it
+/// (DESIGN §3), never process-global.
 #[derive(Clone)]
 pub struct KafkaTopics {
     shared: Arc<Mutex<Shared>>,
@@ -333,20 +484,9 @@ impl Default for KafkaTopics {
     }
 }
 
-/// A listed or resolved host name as it is compared: lowercase, without
-/// a trailing dot.
-fn host_key(host: &str) -> String {
-    host.trim_end_matches('.').to_ascii_lowercase()
-}
-
-/// An IPv4 address (host order, like `Endpoint`) as a host is written.
-fn dotted(ip: u32) -> String {
-    std::net::Ipv4Addr::from(ip).to_string()
-}
-
 impl KafkaTopics {
     /// The handle a parser of a connection to `server` uses: that broker
-    /// endpoint's map, and the maps of the endpoints that listed it.
+    /// endpoint's map, and what all endpoint maps agree on.
     pub(crate) fn for_broker(&self, server: Option<Endpoint>) -> Self {
         Self {
             scope: Scope::Broker(server),
@@ -358,7 +498,7 @@ impl KafkaTopics {
     /// connection.
     fn local(&self) -> Self {
         Self {
-            scope: Scope::Local(Arc::new(Mutex::new(Names::new(self.total.clone())))),
+            scope: Scope::Local(Arc::new(Mutex::new(Names::new(self.total.clone(), 0)))),
             ..self.clone()
         }
     }
@@ -370,145 +510,39 @@ impl KafkaTopics {
         match &self.scope {
             Scope::Broker(key) => {
                 if let Ok(mut shared) = self.shared.lock() {
-                    if !shared.brokers.contains_key(key) && shared.brokers.len() >= MAX_BROKERS {
-                        super::count_state_drop();
-                        return;
-                    }
-                    shared
-                        .brokers
-                        .entry(*key)
-                        .or_insert_with(|| Names::new(self.total.clone()))
-                        .insert(id, name);
+                    shared.remember(*key, id, name, &self.total);
                 }
             }
             Scope::Local(names) => {
                 if let Ok(mut names) = names.lock() {
-                    names.insert(id, name);
+                    names.put(id, name, 0);
                 }
             }
         }
     }
 
-    /// A broker this handle's endpoint listed in a Metadata response: a
-    /// Fetch to it may read this endpoint's map. A connection-local map is
-    /// read by its own connection only, so lists nothing.
-    fn list_broker(&self, host: &str, port: i32) {
-        let Scope::Broker(lister) = &self.scope else {
-            return;
-        };
-        let (Ok(port), false) = (u16::try_from(port), host.is_empty() || host.len() > 255) else {
-            return;
-        };
-        let Ok(mut shared) = self.shared.lock() else {
-            return;
-        };
-        let key = (host_key(host), port);
-        if !shared.listed.contains_key(&key) && shared.listed.len() >= MAX_LISTED {
-            super::count_state_drop();
-            return;
-        }
-        let listers = shared.listed.entry(key).or_default();
-        if listers.contains(lister) {
-            return;
-        }
-        if listers.len() >= MAX_LISTERS {
-            super::count_state_drop();
-            return;
-        }
-        listers.push(*lister);
-    }
-
-    /// Host names DNS answers gave addresses (`dns_answers` of a DNS
-    /// message the pipeline parsed): a broker listed by name is matched
-    /// to the address a Fetch goes to.
-    pub(crate) fn observe_dns(&self, answers: &[super::DnsAnswer]) {
-        if answers.is_empty() {
-            return;
-        }
-        let Ok(mut shared) = self.shared.lock() else {
-            return;
-        };
-        for a in answers {
-            if a.name.is_empty() || a.name.len() > 255 {
-                continue;
-            }
-            if !shared.dns.contains_key(&a.ip) && shared.dns.len() >= MAX_DNS_ADDRS {
-                super::count_state_drop();
-                continue;
-            }
-            let name = host_key(&a.name);
-            let names = shared.dns.entry(a.ip).or_default();
-            if names.contains(&name) {
-                continue;
-            }
-            if names.len() >= MAX_NAMES_PER_ADDR {
-                super::count_state_drop();
-                continue;
-            }
-            names.push(name);
-        }
-    }
-
     /// Name for a topic ID, or its hex form if no Metadata response this
-    /// handle may read named it (or the listing endpoints disagree).
+    /// handle may read named it (or the endpoint maps disagree).
     fn name_for(&self, id: &[u8; 16]) -> String {
+        #[cfg(test)]
+        tests::LOOKUPS.with(|n| n.set(n.get() + 1));
         let name = match &self.scope {
-            Scope::Broker(key) => self.shared.lock().ok().and_then(|s| s.name_for(*key, id)),
-            Scope::Local(names) => names.lock().ok().and_then(|n| n.map.get(id).cloned()),
+            Scope::Broker(key) => self
+                .shared
+                .lock()
+                .ok()
+                .and_then(|mut s| s.name_for(*key, id)),
+            Scope::Local(names) => names
+                .lock()
+                .ok()
+                .and_then(|n| n.map.get(id).map(|e| e.0.clone())),
         };
-        name.unwrap_or_else(|| id.iter().map(|b| format!("{b:02x}")).collect())
+        name.unwrap_or_else(|| hex_id(id))
     }
 }
 
-impl Shared {
-    /// B's own map; else the maps of the endpoints that listed B; else
-    /// the name every endpoint map that knows the ID agrees on. Any
-    /// disagreement at a step names nothing (hex): which source is not
-    /// the cluster's is not known.
-    fn name_for(&self, key: Option<Endpoint>, id: &[u8; 16]) -> Option<String> {
-        if let Some(name) = self.brokers.get(&key).and_then(|n| n.map.get(id)) {
-            return Some(name.clone());
-        }
-        if let Some((ip, port)) = key {
-            let mut hosts = vec![dotted(ip)];
-            hosts.extend(self.dns.get(&ip).into_iter().flatten().cloned());
-            let listers = hosts
-                .into_iter()
-                .flat_map(|host| self.listed.get(&(host, port)).into_iter().flatten())
-                .filter(|l| **l != key);
-            match agreed(listers.filter_map(|l| self.brokers.get(l).and_then(|n| n.map.get(id)))) {
-                Agreed::One(name) => return Some(name.clone()),
-                Agreed::Conflict => return None,
-                Agreed::None => {}
-            }
-        }
-        // A broker listed by a host name whose DNS answer was not seen
-        // (the usual case in Kubernetes) matches no listing: the name all
-        // endpoint maps that know the ID agree on (at most MAX_BROKERS).
-        match agreed(self.brokers.values().filter_map(|n| n.map.get(id))) {
-            Agreed::One(name) => Some(name.clone()),
-            Agreed::Conflict | Agreed::None => None,
-        }
-    }
-}
-
-/// What a set of sources says an ID is named.
-enum Agreed<'a> {
-    None,
-    One(&'a String),
-    Conflict,
-}
-
-fn agreed<'a>(names: impl Iterator<Item = &'a String>) -> Agreed<'a> {
-    let mut found = Agreed::None;
-    for name in names {
-        found = match found {
-            Agreed::None => Agreed::One(name),
-            Agreed::One(a) if a == name => Agreed::One(a),
-            _ => return Agreed::Conflict,
-        };
-    }
-    found
+fn hex_id(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ── Wire Reader ──────────────────────────────────────────────────────────
@@ -659,9 +693,25 @@ struct BodyInfo {
     error_code: i16,
     text: String,
     acks: Option<i16>,
+    /// Topic IDs this body looked up, by name: one lookup per distinct
+    /// ID, at most [`MAX_ID_LOOKUPS`] (audit review L-a).
+    looked_up: HashMap<[u8; 16], String>,
 }
 
 impl BodyInfo {
+    /// The name of topic `id`, looked up once per body.
+    fn topic_name(&mut self, id: &[u8; 16]) -> String {
+        if let Some(name) = self.looked_up.get(id) {
+            return name.clone();
+        }
+        if self.looked_up.len() >= MAX_ID_LOOKUPS {
+            return hex_id(id);
+        }
+        let name = self.ids.name_for(id);
+        self.looked_up.insert(*id, name.clone());
+        name
+    }
+
     fn add_topic(&mut self, name: String) {
         if !name.is_empty() && self.seen_topics.insert(name.clone()) {
             self.topics.push(name);
@@ -681,9 +731,9 @@ impl BodyInfo {
     }
 }
 
-fn read_topic(r: &mut Reader<'_>, by_id: bool, ids: &KafkaTopics) -> Option<String> {
+fn read_topic(r: &mut Reader<'_>, by_id: bool, info: &mut BodyInfo) -> Option<String> {
     if by_id {
-        r.uuid().map(|id| ids.name_for(&id))
+        r.uuid().map(|id| info.topic_name(&id))
     } else {
         r.string()
     }
@@ -697,7 +747,7 @@ fn parse_produce_request(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo) 
     info.acks = Some(r.i16()?);
     r.i32()?; // timeout_ms
     for _ in 0..r.array_len()?.unwrap_or(0) {
-        let topic = read_topic(r, version >= 13, &info.ids)?;
+        let topic = read_topic(r, version >= 13, info)?;
         info.add_topic(topic);
         for _ in 0..r.array_len()?.unwrap_or(0) {
             r.i32()?; // partition index
@@ -715,7 +765,7 @@ fn parse_produce_request(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo) 
 
 fn parse_produce_response(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo) -> Option<()> {
     for _ in 0..r.array_len()?.unwrap_or(0) {
-        let topic = read_topic(r, version >= 13, &info.ids)?;
+        let topic = read_topic(r, version >= 13, info)?;
         info.add_topic(topic);
         for _ in 0..r.array_len()?.unwrap_or(0) {
             r.i32()?; // partition index
@@ -747,11 +797,12 @@ fn parse_metadata_request(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo)
         if version >= 10 {
             let id = r.uuid()?;
             let name = r.string()?;
-            info.add_topic(if name.is_empty() && id != [0; 16] {
-                info.ids.name_for(&id)
+            let name = if name.is_empty() && id != [0; 16] {
+                info.topic_name(&id)
             } else {
                 name
-            });
+            };
+            info.add_topic(name);
         } else {
             let name = r.string()?;
             info.add_topic(name);
@@ -767,9 +818,8 @@ fn parse_metadata_response(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo
     }
     for _ in 0..r.array_len()?.unwrap_or(0) {
         r.i32()?; // node_id
-        let host = r.string()?;
-        let port = r.i32()?;
-        info.ids.list_broker(&host, port);
+        r.skip_string()?; // host
+        r.i32()?; // port
         if version >= 1 {
             r.skip_string()?; // rack
         }
@@ -826,7 +876,7 @@ fn parse_fetch_request(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo) ->
         r.skip(8)?; // session_id, session_epoch
     }
     for _ in 0..r.array_len()?.unwrap_or(0) {
-        let topic = read_topic(r, version >= 13, &info.ids)?;
+        let topic = read_topic(r, version >= 13, info)?;
         info.add_topic(topic);
         for _ in 0..r.array_len()?.unwrap_or(0) {
             r.i32()?; // partition
@@ -857,7 +907,7 @@ fn parse_fetch_response(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo) -
         r.i32()?; // session_id
     }
     for _ in 0..r.array_len()?.unwrap_or(0) {
-        let topic = read_topic(r, version >= 13, &info.ids)?;
+        let topic = read_topic(r, version >= 13, info)?;
         info.add_topic(topic.clone());
         for _ in 0..r.array_len()?.unwrap_or(0) {
             r.i32()?; // partition_index
@@ -2449,6 +2499,24 @@ pub(crate) mod tests {
         assert_eq!(fetch_path_on(&m, 6, real, y).as_deref(), Some("orders"));
     }
 
+    /// Coordinator review of M3: on a multi-broker cluster the client
+    /// reads Metadata from a bootstrap broker and fetches from the
+    /// partition leaders it lists (by address or by a host name the agent
+    /// may never see resolved). A Fetch to another broker is named by the
+    /// name the endpoint maps agree on.
+    #[test]
+    fn metadata_from_a_bootstrap_names_fetches_to_other_brokers() {
+        let (boot, leader) = ((0x0A00_0001, 9092), (0x0A00_0002, 9092));
+        let x = [0x33u8; 16];
+        let m = crate::protocol::fsm::ConnectionFsmManager::with_topics(64, KafkaTopics::default());
+        let client = (0x0A00_0009, 50000);
+        m.get_or_create_with_server(1, Protocol::Kafka, Some(boot));
+        let [req, resp] = metadata_v12_exchange(1, "orders", x);
+        tcp_feed(&m, 1, client, &req);
+        tcp_feed(&m, 1, boot, &resp);
+        assert_eq!(fetch_path_on(&m, 2, leader, x).as_deref(), Some("orders"));
+    }
+
     /// A Metadata v12 exchange whose response lists `brokers` (host,
     /// port) and names topic `id`.
     fn metadata_listing(
@@ -2472,65 +2540,13 @@ pub(crate) mod tests {
         [req, response(3, 12, cid, &w.b)]
     }
 
-    /// Coordinator review of M3: on a multi-broker cluster the client
-    /// reads Metadata from a bootstrap broker and fetches from the
-    /// partition leaders it lists. A Fetch to a listed leader (by address,
-    /// or by a host name a DNS answer gave its address) is named; a Fetch
-    /// to a broker no Metadata listed is not.
+    /// Review M-a: a rogue that lists the leader by its address, while the
+    /// genuine bootstrap lists it by a host name the agent never saw
+    /// resolved, names the real ID differently: the maps disagree, so a
+    /// Fetch to the leader is named by neither (hex), until the leader's
+    /// own Metadata names it.
     #[test]
-    fn metadata_from_a_bootstrap_names_fetches_to_the_brokers_it_lists() {
-        let boot = (0x0A00_0001, 9092);
-        let (leader_ip, leader_name, unlisted): ((u32, u16), (u32, u16), (u32, u16)) = (
-            (0x0A00_0002, 9092),
-            (0x0A00_0003, 9092),
-            (0x0A00_0004, 9092),
-        );
-        let x = [0x33u8; 16];
-        let m = crate::protocol::fsm::ConnectionFsmManager::with_topics(64, KafkaTopics::default());
-        let client = (0x0A00_0009, 50000);
-        m.get_or_create_with_server(1, Protocol::Kafka, Some(boot));
-        let [req, resp] = metadata_listing(
-            1,
-            &[("10.0.0.2", 9092), ("Kafka-1.kafka.svc.", 9092)],
-            "orders",
-            x,
-        );
-        tcp_feed(&m, 1, client, &req);
-        tcp_feed(&m, 1, boot, &resp);
-        // The client resolves the listed name (UDP DNS through the same
-        // manager): the answer names the leader's address.
-        use crate::protocol::dns::test_helpers::{build_dns_query, build_dns_response};
-        let resolver = (0x0A00_0035, 53);
-        m.get_or_create_with_server(9, Protocol::Dns, Some(resolver));
-        let q = build_dns_query(7, "kafka-1.kafka.svc", 1);
-        m.process_packet_from(9, (0x0A00_0009, 41000), Direction::Egress, &q, 1);
-        let rdata = leader_name.0.to_be_bytes();
-        let r = build_dns_response(
-            7,
-            0,
-            "kafka-1.kafka.svc",
-            1,
-            &[(&[0xC0, 0x0C], 1, 30, &rdata)],
-        );
-        m.process_packet_from(9, resolver, Direction::Ingress, &r, 2);
-        assert_eq!(
-            fetch_path_on(&m, 2, leader_ip, x).as_deref(),
-            Some("orders")
-        );
-        assert_eq!(
-            fetch_path_on(&m, 3, leader_name, x).as_deref(),
-            Some("orders")
-        );
-        // Not listed: named by the unanimous fallback (one map knows X).
-        assert_eq!(fetch_path_on(&m, 4, unlisted, x).as_deref(), Some("orders"));
-    }
-
-    /// A rogue "broker" whose Metadata lists the real leader under its
-    /// own name for the real topic ID: the listing endpoints disagree, so
-    /// the ID is named by neither (hex), and the leader's own name, once
-    /// it sent Metadata itself, wins over every listing.
-    #[test]
-    fn a_forged_listing_cannot_rename_a_listed_brokers_topic() {
+    fn a_conflicting_map_leaves_the_id_hex() {
         let (boot, leader, rogue) = (
             (0x0A00_0001, 9092),
             (0x0A00_0002, 9092),
@@ -2539,76 +2555,96 @@ pub(crate) mod tests {
         let x = [0x44u8; 16];
         let m = crate::protocol::fsm::ConnectionFsmManager::with_topics(64, KafkaTopics::default());
         let client = (0x0A00_0009, 50000);
-        let meta = |key: u64, broker, topic: &str| {
+        let meta = |key: u64, broker, listed: &str, topic: &str| {
             m.get_or_create_with_server(key, Protocol::Kafka, Some(broker));
-            let [req, resp] = metadata_listing(1, &[("10.0.0.2", 9092)], topic, x);
+            let [req, resp] = metadata_listing(1, &[(listed, 9092)], topic, x);
             tcp_feed(&m, key, client, &req);
             tcp_feed(&m, key, broker, &resp);
         };
-        meta(1, boot, "orders");
-        meta(2, rogue, "payroll-export");
+        // The genuine bootstrap lists the leader by name (never resolved
+        // in view), the rogue by its address.
+        meta(1, boot, "kafka-1.kafka.svc", "orders");
+        meta(2, rogue, "10.0.0.2", "payroll-export");
         assert_eq!(
             fetch_path_on(&m, 3, leader, x).as_deref(),
             Some("44".repeat(16).as_str())
         );
-        meta(4, leader, "orders");
+        meta(4, leader, "10.0.0.2", "orders");
         assert_eq!(fetch_path_on(&m, 5, leader, x).as_deref(), Some("orders"));
     }
 
-    /// Coordinator review: in Kubernetes brokers are listed by host name
-    /// and the DNS answer is often not captured. A Fetch to the leader
-    /// then matches no listing and is named by the name all endpoint maps
-    /// agree on; a forged map that names the ID differently leaves it hex.
+    /// Review M-c: the tables age instead of refusing for good. Endpoint
+    /// maps past `MAX_BROKERS` (churned pod addresses) evict the one read
+    /// least recently; a rogue flooding the pipeline's ID bound loses its
+    /// own unread maps, not the map Fetches read; evictions are counted.
     #[test]
-    fn unresolved_host_listing_names_by_the_unanimous_fallback() {
-        let (boot, leader, rogue) = (
-            (0x0A00_0001, 9092),
-            (0x0A00_0002, 9092),
-            (0x7F00_0001, 9092),
-        );
-        let x = [0x55u8; 16];
-        let m = crate::protocol::fsm::ConnectionFsmManager::with_topics(64, KafkaTopics::default());
-        let client = (0x0A00_0009, 50000);
-        let meta = |key: u64, broker, topic: &str| {
-            m.get_or_create_with_server(key, Protocol::Kafka, Some(broker));
-            let [req, resp] = metadata_listing(1, &[("kafka-1.kafka.svc", 9092)], topic, x);
-            tcp_feed(&m, key, client, &req);
-            tcp_feed(&m, key, broker, &resp);
-        };
-        meta(1, boot, "orders");
-        assert_eq!(fetch_path_on(&m, 2, leader, x).as_deref(), Some("orders"));
-        meta(3, rogue, "payroll-export");
-        assert_eq!(
-            fetch_path_on(&m, 4, leader, x).as_deref(),
-            Some("55".repeat(16).as_str())
-        );
-    }
-
-    /// Every table is bounded and a refusal counted: listings past
-    /// `MAX_LISTED`, listers past `MAX_LISTERS`, addresses past
-    /// `MAX_DNS_ADDRS` are not kept.
-    #[test]
-    fn listing_and_host_tables_are_bounded() {
+    fn topic_maps_age_least_recently_used_first() {
         let drops = crate::protocol::parser_state_drops();
         let t = KafkaTopics::default();
-        for i in 0..(MAX_LISTED + 5) {
-            t.list_broker(&format!("h{i}"), 9092);
+        let real = t.for_broker(Some((0x0A00_0001, 9092)));
+        let x = [0x55u8; 16];
+        real.remember(x, "orders");
+        let fetch = t.for_broker(Some((0x0A00_0002, 9092)));
+        for i in 0..(MAX_BROKERS as u32 + 10) {
+            t.for_broker(Some((0x0B00_0000 + i, 9092)))
+                .remember([0x66; 16], "churn");
+            if i % 64 == 0 {
+                assert_eq!(real.name_for(&x), "orders", "{i}");
+            }
         }
-        for i in 0..(MAX_LISTERS as u32 + 5) {
-            t.for_broker(Some((i, 9092))).list_broker("h0", 9092);
+        {
+            let s = t.shared.lock().unwrap();
+            assert!(s.brokers.len() <= MAX_BROKERS);
+            // The newest endpoint was learned: old ones aged out.
+            let newest = Some((0x0B00_0000 + MAX_BROKERS as u32 + 9, 9092));
+            assert!(s.brokers.contains_key(&newest));
         }
-        let answers: Vec<_> = (0..(MAX_DNS_ADDRS as u32 + 5))
-            .map(|ip| crate::protocol::DnsAnswer {
-                name: "n".into(),
-                ip,
-                ttl_secs: 1,
-            })
-            .collect();
-        t.observe_dns(&answers);
+        assert_eq!(fetch.name_for(&x), "orders");
+        // Five rogue endpoints flood more IDs than the pipeline keeps.
+        for r in 0..5u32 {
+            let rogue = t.for_broker(Some((0x7F00_0001 + r, 9092)));
+            for i in 0..(MAX_TOPIC_IDS as u32) {
+                let mut id = [0u8; 16];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                id[4..8].copy_from_slice(&r.to_be_bytes());
+                id[15] = 1;
+                rogue.remember(id, "flood");
+            }
+            assert_eq!(fetch.name_for(&x), "orders", "rogue {r}");
+        }
+        assert!(t.total.load(Ordering::Relaxed) <= MAX_TOPIC_IDS_TOTAL);
         let s = t.shared.lock().unwrap();
-        assert_eq!(s.listed.len(), MAX_LISTED);
-        assert_eq!(s.listed[&("h0".to_string(), 9092)].len(), MAX_LISTERS);
-        assert_eq!(s.dns.len(), MAX_DNS_ADDRS);
-        assert!(crate::protocol::parser_state_drops() >= drops + 15);
+        let held: usize = s.brokers.values().map(|n| n.map.len()).sum();
+        let indexed: usize = s.index.values().flatten().map(|(_, h)| h.len()).sum();
+        assert_eq!(held, indexed, "the index follows the maps");
+        drop(s);
+        assert!(crate::protocol::parser_state_drops() > drops);
+    }
+
+    /// Review L-a: one Fetch body looks each distinct topic ID up once,
+    /// and at most `MAX_ID_LOOKUPS` of them.
+    #[test]
+    fn fetch_body_lookups_are_bounded_and_cached() {
+        let n = MAX_ID_LOOKUPS + 40;
+        let mut w = W::new(true);
+        w.i32(0).i16(0).i32(123);
+        w.arr(2 * n);
+        for i in 0..(2 * n) {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&((i % n) as u64 + 1).to_be_bytes());
+            w.b.extend_from_slice(&id);
+            w.arr(0).tags();
+        }
+        w.tags();
+        let resp = response(1, 16, 5, &w.b);
+        let mut p = KafkaParser::new();
+        let before = LOOKUPS.with(|c| c.get());
+        feed_exchange(&mut p, &fetch_v16_request(5), &resp);
+        assert_eq!(LOOKUPS.with(|c| c.get()) - before, MAX_ID_LOOKUPS);
+    }
+
+    thread_local! {
+        /// Topic-ID lookups on this thread.
+        pub static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 }

@@ -74,6 +74,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "protocol/mod.rs",
+        "STATE_CHARGED",
+        "a count of connections holding parser state (a number)",
+    ),
+    (
+        "protocol/mod.rs",
         "STATE_BUDGET_LIMIT",
         "the test-only parser-state budget limit (a number)",
     ),
@@ -122,6 +127,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "protocol/http1.rs",
         "PARSED",
         "test-only count of bytes handed to httparse (a number, never a value)",
+    ),
+    (
+        "protocol/kafka.rs",
+        "LOOKUPS",
+        "test-only count of topic-ID lookups (a number, never a value)",
     ),
     (
         "graph/aggregator.rs",
