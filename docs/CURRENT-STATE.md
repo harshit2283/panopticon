@@ -892,10 +892,10 @@ GATE RESULT and the gate fails.
 Results are committed as `docs/gate-results/<sha>-<kernel>.md`, one file per
 VM (`docs/gate-results/README.md`). The gate kernels are upstream 7.0, 6.8
 and 5.15 and Rocky Linux 9.8 (5.14) and 8.10 (4.18). Every dated lab result
-in this document before this script existed (up to and including the
-2026-11-28 runs) was a manual run of the same suites whose logs were not
-committed; those claims cannot be re-verified from the repository until a
-gate result for them is committed.
+in this document before this script existed was a manual run of the same
+suites whose logs were not committed; those claims cannot be re-verified
+from the repository until a gate result for them is committed. The first
+gate results are for be239c2 on all five kernels (2026-11-28).
 
 ## Not Done
 
