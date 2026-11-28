@@ -453,6 +453,9 @@ for kind in sorted({t["kind"] for t in scored}):
 
 for t in counts:
     n = sum(1 for e in records if e.get("method") == t["verb"] and e.get("direction") == "egress")
+    # Exact: mq_oracle.py counts each basic_ack it sends (one frame each,
+    # never `multiple`), and the broker's publisher-confirm Basic.Acks are
+    # not client-sent, so they are not counted here.
     want = views * t["count"]
     print(f"  {t['verb']} sent by the client: agent={n} truth={t['count']} x {views} view(s)")
     if min_recall is not None and not min_recall * want <= n <= want:

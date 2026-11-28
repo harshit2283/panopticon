@@ -1,7 +1,7 @@
 """Self-test of score_load.py's gates (negative controls): every request in
 both views passes; one view missing for every request (union recall still
-100%) fails on per-view recall; a request exported three times fails on
-duplicates; one view, VIEWS 1, passes.
+100%) fails on per-view recall; a request exported three times (a Go client
+replay) passes and is reported; one view, VIEWS 1, passes.
 
 Usage: python3 -I test_score_load.py [SCORER]
 """
@@ -30,7 +30,7 @@ def run(records, *args):
 CASES = [
     ("both_views", IDS * 2, ("0.99", "--views=2"), None),
     ("one_view_lost", IDS, ("0.99", "--views=2"), "per-view recall"),
-    ("duplicate", IDS * 2 + IDS[:1], ("0.99", "--views=2"), "exported more than 2"),
+    ("replayed_ok", IDS * 2 + IDS[:1], ("0.99", "--views=2"), None),
     ("single_view", IDS, ("0.99",), None),
 ]
 failed = 0

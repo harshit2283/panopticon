@@ -36,6 +36,19 @@ once per view, as itself.
 VIEWS times the truth requests (the bar for --withheld, where no record
 carries an id to match).
 `test_score.py` checks these gates on fixtures, each failing case included.
+
+Why duplicates are gated without a tolerance: no legitimate duplicate
+exists in these oracles. http_oracle.py's client (http.client) never
+resends a request; go_tls_oracle.go's Go client would replay an idempotent
+request only on a reused connection the server closed, and its server sets
+no idle or read timeout, so it never closes one; TCP retransmissions are
+merged by the agent's reassembly, not exported twice. A second record of
+one request in one view is a capture bug.
+
+Limitation of per-view recall: the views are told apart by count, not by
+socket (records carry none), so a request exported twice in one view and
+not at all in the other counts as a duplicate, not as a missing view; the
+duplicate gate fails it either way.
 """
 import collections
 import json

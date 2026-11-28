@@ -219,6 +219,13 @@ for leg in ("http", "tls", "proto"):
         print(f"  audit {leg} {cat}: {got} detections / {w} planted x views = {got / w:.1%}")
         if got < min_recall * w:
             failures.append(f"audit recall {leg} {cat} {got}/{w} below {min_recall:.0%}")
+        # Exact upper bound: no planted value is legitimately detected more
+        # than once per view. http_oracle.py and secrets_oracle.py never
+        # resend; the DNS client sends its one query once (no retry, 5 s
+        # timeout); dns_serve copies the question and points its A answer
+        # at it, and the DNS record carries the query name once (measured:
+        # 2 Ssn detections for 1 query x 2 views); TCP
+        # retransmissions are merged by the agent's reassembly.
         elif got > w:
             failures.append(f"audit {leg} {cat}: {got} detections for {w} planted x views "
                             f"(a value detected twice can hide one lost)")
