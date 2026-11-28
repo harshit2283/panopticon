@@ -60,7 +60,7 @@ current release report.
 | Capability | MVP Status | Notes |
 |---|---|---|
 | Linux x86_64 on upstream kernel 5.15+ | Supported | Validated by the lab gate on 5.15, 6.8 and 7.0 ([current state](docs/CURRENT-STATE.md), "The lab gate"). Every mode, restricted ones included. |
-| Linux x86_64 on upstream kernel 5.12-5.14 | Partial | Not validated: no lab gate kernel in this range, and these kernels lack attach cookies. 5.12 is the upstream floor: the capture programs use BPF atomic fetch instructions (`BPF_ADD\|BPF_FETCH`, upstream 5.12 from history), and every mode, restricted ones included, needs nothing newer (the restricted modes' tracing programs call `bpf_sk_storage_get` and `bpf_get_socket_cookie`, upstream 5.12 at the latest). 5.12 and 5.13 are expected to load, not measured. Upstream 5.14.21 loads and captures in the multi-kernel smoke under virtme-ng on the build VM (2026-11-28, with 5.15, 6.1 and 6.8); not yet run in CI. |
+| Linux x86_64 on upstream kernel 5.12-5.14 | Partial | Not validated: no lab gate kernel in this range, and these kernels lack attach cookies. 5.12 is the upstream floor: the capture programs use BPF atomic fetch instructions (`BPF_ADD\|BPF_FETCH`, upstream 5.12 from history), and every mode, restricted ones included, needs nothing newer (the restricted modes' tracing programs call `bpf_sk_storage_get` and `bpf_get_socket_cookie`, upstream 5.12 at the latest). 5.12 and 5.13 are expected to load, not measured. Upstream 5.14.21 loads and captures in the multi-kernel smoke under virtme-ng on the build VM (2026-11-28, with 5.15, 6.1 and 6.8), and in CI (2026-11-29). |
 | RHEL 8 / 9 (Rocky Linux 8.10 on 4.18, 9.8 on 5.14) | Supported | Red Hat backports the BPF ring buffer and the 5.5+ probe-read helpers. On 8.10 the messaging, protocol and TLS oracles pass at the default config (the 2026-11-28 lab gate, a manual run whose results are not committed; see "The lab gate" in [current state](docs/CURRENT-STATE.md); Kafka under the stricter past-body-cap rule with the deterministic Kafka workload), AMQP deliveries included (AMQP, Kafka and every protocol but HTTP/1.1 capture whole packets by default, `raise_packet_cap`). On 9.8 the eBPF program matrix (`scope_attach`) loads and the capture-scope oracle passes; the HTTP, HTTPS, protocol and messaging oracles (Kafka, AMQP, DNS 100%) pass in the 2026-11-28 lab gate. Kafka fetch records past the export body cap (`max_body_bytes`) are not exported by design and are reported apart by the messaging oracle when their place past the cut is proven, by the pads of the records before them or, when the run lost nothing, as the records after the cut (see [current state](docs/CURRENT-STATE.md)). |
 | Linux x86_64 on upstream kernel before 5.12 | Unsupported | The agent refuses to start. 5.8-5.11 have the BPF ring buffer but not the atomic fetch instructions: upstream 5.10.275 is measured to refuse (`refusing to start: capture needs cgroup_skb with sk_storage (BPF_F_CLONE), bpf_tcp_sock and BPF_ADD\|BPF_FETCH`; the verifier rejects `scope_skb_ingress`), 5.11 is not measured. Before 5.8 there is no ring buffer (5.4.293 measured to refuse); a PerfEventArray fallback path exists, but the eBPF object always creates a RingBuf map. |
 | Linux ARM64 | Partial | Build/runtime path exists, but validation coverage is still limited. |
@@ -162,7 +162,7 @@ For TLS or cleartext harnesses, see `tests/e2e/README.md` and
 - Lab gate (every kernel-level suite, scope rules included, on a lab VM):
   `tests/lab/gate.sh` (see "The lab gate" in `docs/CURRENT-STATE.md`)
 - Kubernetes: `tests/k8s/run_kind.sh` (`.github/workflows/k8s.yml`, three-node
-  dual-stack kind; passed on a VM, not yet run in CI)
+  dual-stack kind; passes in CI and on the build VM)
 - Parser robustness: `cd fuzz && cargo +nightly-2026-02-17 fuzz run parsers`
 - eBPF build correctness: `cargo xtask build-ebpf`
 - Cleartext integration smoke (no ground truth): `tests/integration/`
@@ -177,7 +177,8 @@ request. It checks no scope rule, TLS path or protocol beyond that request.
 Each leg boots the mainline image with its modules package (the guest mounts
 the host over 9p, a module in those configs). On the build VM (2026-11-28)
 5.4.293 and 5.10.275 refused to start and 5.14, 5.15, 6.1 and 6.8 loaded and
-captured (see `docs/CURRENT-STATE.md`); not yet run in CI.
+captured (see `docs/CURRENT-STATE.md`), and every leg passes in CI (PR #5,
+2026-11-29).
 
 ## Security Guidance
 

@@ -54,8 +54,8 @@ mutable per-release status table.
 - Service identity is DNS/IP based outside Kubernetes.
 - Kubernetes pod and service identity (`namespace/workload`) is implemented
   and validated against a fake API server and on a three-node kind cluster
-  (cross-node IPv4 attribution; `tests/k8s/run_kind.sh`, not yet run on
-  GitHub); IPv4 only.
+  (cross-node IPv4 attribution; `tests/k8s/run_kind.sh`, run in CI by
+  `k8s.yml`); IPv4 only.
 - Graph output should be read as network-observed identity, not cluster-aware
   service topology.
 

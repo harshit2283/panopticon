@@ -249,7 +249,7 @@ production-hardened compliance platform.
   `ProtocolFsmAdapter::new`). Fixed 2026-11-28: 30 s runs on the build VM
   (6.8) gave 1.4M `parsers` and 14.9M `detect` executions without a crash.
   `ci.yml` now runs each target for 120 s on every change, a regression
-  smoke rather than a campaign (added, not yet run in CI).
+  smoke rather than a campaign (passes in CI, 2026-11-29).
 
 ## Partial
 
@@ -280,7 +280,8 @@ production-hardened compliance platform.
     (BPF_F_CLONE), bpf_tcp_sock and BPF_ADD|BPF_FETCH`: `scope_skb_ingress`
     does not load, verifier "BPF_STX uses reserved fields", i.e. its
     atomic fetch instructions); 5.4.293 refused (no BPF ring buffer).
-    Upstream 5.11 is not measured. Not yet run in CI.
+    Upstream 5.11 is not measured. The same results in CI (`multi-kernel.yml`,
+    2026-11-29).
   - RHEL 8 and 9 are supported: their 4.18 and 5.14 kernels carry the BPF
     ring buffer, the 5.5+ probe-read helpers and the atomic fetch
     instructions (backports; the lab gate loads the capture on both). Measured on Rocky Linux 8.10
@@ -410,7 +411,7 @@ production-hardened compliance platform.
     but the object always creates a RingBuf map and uses 5.5+ helpers, so
     it fails to load or is refused. `multi-kernel.yml` checks that upstream
     5.4 and 5.10 are refused (both refused on the build VM 2026-11-28, 5.4
-    for its missing BPF ring buffer; not yet run in CI).
+    for its missing BPF ring buffer; both legs pass in CI, 2026-11-29).
   - ARM64 support exists but validation remains limited; no arm64 image yet.
 - TLS plaintext capture:
   - OpenSSL via a shared `libssl` (including the `_ex` API) is validated
@@ -847,7 +848,8 @@ production-hardened compliance platform.
     chart's DaemonSet in `redacted` mode) gates cross-node IPv4 attribution
     of both ends by workload on both nodes and fails if IPv6 starts being
     captured. Measured on the build VM (Ubuntu 24.04, 6.8, kind v0.24,
-    Kubernetes 1.31) 2026-11-28 (not yet run in CI): IPv4 200/200
+    Kubernetes 1.31) 2026-11-28, and the `k8s.yml` job passes in CI
+    (2026-11-29): IPv4 200/200
     requests named `k8sora/server` and `k8sora/client` on both nodes; IPv4
     to an AF_INET6 `[::]` listener (v4-mapped) 200/200 exported and named
     (reported, not gated); IPv6 0/200 (known gap). A new pod's first
@@ -870,8 +872,10 @@ production-hardened compliance platform.
     fetched the image alone, so every leg panicked at boot ("VFS: Unable
     to mount root fs") and the smoke never ran. On the build VM
     (2026-11-28) 5.4 and 5.10 refused to start and 5.14, 5.15, 6.1 and
-    6.8 loaded and captured (see "Linux kernel support" above). Not yet
-    run in CI.
+    6.8 loaded and captured (see "Linux kernel support" above), and every
+    leg passes in CI (2026-11-29; under TCG the guest may run the script on
+    the console, so the verdict is the script's exit status, written to a
+    `--rwdir`).
   - The scope, sampling, overlay and kernel-matrix suites run in the lab
     gate only (see "The lab gate"), not in any workflow.
 
