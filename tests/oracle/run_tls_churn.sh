@@ -22,6 +22,10 @@
 # Kernels without attach cookies (RHEL 8) cover the churn containers by
 # the long-running one's landed inode: there they attach nothing and the
 # checks hold trivially (printed).
+# The container runtime's own CLI is a Go binary on the host's root
+# filesystem (docker-ce): an attach to it is correct and never released.
+# A `docker events` runs from before the agent starts, so that attach is
+# in the baseline rather than counted as one made during the churn.
 #
 # Usage: sudo tests/oracle/run_tls_churn.sh [containers=40] [max_extra=4] [gone=20]
 # Needs: root, docker (or DOCKER=podman), a built agent
@@ -40,9 +44,11 @@ OUT=$(mktemp -d)
 IMG=panopticon-churn-oracle:$$
 LONG=
 AP=
+EV=
 
 cleanup() {
   [[ -n $AP ]] && { kill -INT "$AP" 2>/dev/null; wait "$AP" 2>/dev/null || true; }
+  [[ -n $EV ]] && { kill "$EV" 2>/dev/null; wait "$EV" 2>/dev/null || true; }
   [[ -n $LONG ]] && $DOCKER rm -f "$LONG" >/dev/null 2>&1 || true
   $DOCKER ps -aq --filter "ancestor=$IMG" | xargs -r $DOCKER rm -f >/dev/null 2>&1 || true
   $DOCKER rmi "$IMG" >/dev/null 2>&1 || true
@@ -117,6 +123,9 @@ probe_fds() {
 }
 
 LONG=$($DOCKER run -d --network host "$IMG" /o server 127.0.0.1:19555)
+# Host tooling in the baseline: the runtime CLI stays mapped for the run.
+$DOCKER events >/dev/null 2>&1 &
+EV=$!
 LONG_PID=$($DOCKER inspect -f '{{.State.Pid}}' "$LONG")
 "$AGENT" --config "$OUT/agent.toml" >"$OUT/agent.log" 2>&1 &
 AP=$!
