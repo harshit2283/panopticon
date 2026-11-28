@@ -24,21 +24,40 @@ const DEFAULT_MAX_CONNECTIONS: usize = 100_000;
 pub struct StreamBuffer {
     buf: BytesMut,
     max_size: usize,
+    /// Leading bytes a parser already searched for something not there
+    /// (an end of headers): it resumes after them instead of from byte 0,
+    /// so a message fed a byte at a time costs linear work, not quadratic
+    /// (audit M4). Moves with `consume`, cleared with the bytes.
+    scanned: usize,
 }
 
 impl StreamBuffer {
     pub fn new() -> Self {
-        Self {
-            buf: BytesMut::new(),
-            max_size: DEFAULT_MAX_SIZE,
-        }
+        Self::with_max_size(DEFAULT_MAX_SIZE)
     }
 
     pub fn with_max_size(max_size: usize) -> Self {
         Self {
             buf: BytesMut::new(),
             max_size,
+            scanned: 0,
         }
+    }
+
+    /// Bytes that still fit.
+    pub fn room(&self) -> usize {
+        self.max_size - self.buf.len()
+    }
+
+    /// See [`Self::set_scanned`].
+    pub fn scanned(&self) -> usize {
+        self.scanned.min(self.buf.len())
+    }
+
+    /// The first `n` bytes were searched and hold nothing the parser
+    /// waits for.
+    pub fn set_scanned(&mut self, n: usize) {
+        self.scanned = n;
     }
 
     pub fn extend(&mut self, data: &[u8]) -> Result<(), ()> {
@@ -60,10 +79,12 @@ impl StreamBuffer {
             self.buf.len()
         );
         let _ = self.buf.split_to(n);
+        self.scanned = self.scanned.saturating_sub(n);
     }
 
     pub fn clear(&mut self) {
         self.buf.clear();
+        self.scanned = 0;
     }
 
     pub fn len(&self) -> usize {
@@ -1260,7 +1281,7 @@ mod tests {
             SegmentVerdict::Drop
         );
         assert_eq!(
-            admit(&m, CLIENT, with_ack(1100, 10, 7_000_000 - 2 * TCP_WINDOW)),
+            admit(&m, CLIENT, with_ack(1100, 10, 7_000_000u32.wrapping_sub(2 * TCP_WINDOW))),
             SegmentVerdict::Drop
         );
         assert_eq!(admit(&m, CLIENT, with_ack(1100, 10, 7_000_000)), ACCEPT);

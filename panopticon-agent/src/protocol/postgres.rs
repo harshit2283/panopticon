@@ -91,6 +91,8 @@ enum Pending {
         sql: Arc<str>,
         ok: Arc<AtomicBool>,
         ts: u64,
+        /// Bytes of `sql` held of the parser-state budget.
+        held: usize,
     },
     /// Answered by BindComplete. Its statement, for an error.
     Bind {
@@ -109,6 +111,8 @@ enum Pending {
     Query {
         sql: String,
         ts: u64,
+        /// Bytes of `sql` held of the parser-state budget.
+        held: usize,
     },
     /// A FunctionCall (libpq PQfn, `lo_*`, the JDBC fastpath): answered
     /// by FunctionCallResponse or ErrorResponse, then ReadyForQuery. Not
@@ -203,7 +207,21 @@ pub struct PostgresParser {
     group_error: Option<PgError>,
     /// The simple Query being answered: its error and status.
     query_error: Option<PgError>,
+    /// Statement text, statements and bound values held of the
+    /// parser-state budget (audit M5).
+    budget: super::StateBudget,
+    /// Bytes still to drop of a message larger than the client (0) /
+    /// server (1) buffer, skipped by its length (audit M6).
+    skip_left: [usize; 2],
+    /// The next Parse read is a stand-in for a Parse whose SQL was not
+    /// kept: it is cancelled as it is read (nothing binds to its SQL).
+    cancel_next_parse: bool,
 }
+
+/// Longest statement text kept. A longer Query or Parse keeps its
+/// statement keyword only (a closed set of SQL verbs): no cut text is ever
+/// exported, whose literal a cut could leave unmasked.
+const MAX_SQL_TEXT: usize = 64 * 1024;
 
 /// Max named statements remembered per connection.
 const MAX_PREPARED_STATEMENTS: usize = 256;
@@ -299,7 +317,122 @@ impl PostgresParser {
             group_parse: None,
             group_error: None,
             query_error: None,
+            budget: Default::default(),
+            skip_left: [0; 2],
+            cancel_next_parse: false,
         }
+    }
+
+    /// Keep `sql` if it fits [`MAX_SQL_TEXT`] and the budget: (the text,
+    /// bytes held, kept). Otherwise only its statement keyword, holding
+    /// nothing.
+    fn keep_sql(&mut self, mut sql: String) -> (String, usize, bool) {
+        if sql.len() <= MAX_SQL_TEXT && self.budget.hold(sql.len()) {
+            let n = sql.len();
+            return (sql, n, true);
+        }
+        let verb = super::sql_verb(&sql).unwrap_or_default().to_string();
+        zeroize::Zeroize::zeroize(&mut sql);
+        (verb, 0, false)
+    }
+
+    fn prepare(&mut self, name: String, sql: Arc<str>) {
+        if !self.budget.hold(sql.len()) {
+            return; // not learned: a Bind against it shows EXECUTE
+        }
+        if let Some(old) = self.prepared.insert(name, sql) {
+            self.budget.release(old.len());
+        }
+    }
+
+    fn unprepare(&mut self, name: &str) {
+        if let Some(old) = self.prepared.remove(name) {
+            self.budget.release(old.len());
+        }
+    }
+
+    fn release_values(&mut self, n: usize) {
+        self.held_values -= n;
+        self.budget.release(n);
+    }
+
+    fn buf(&mut self, side: usize) -> &mut StreamBuffer {
+        if side == 0 {
+            &mut self.client_buf
+        } else {
+            &mut self.server_buf
+        }
+    }
+
+    /// `side`'s buffer is full and its front message is longer than the
+    /// buffer (audit M6): replace what is buffered of it with the same
+    /// message type and a stand-in payload, and drop the rest of its
+    /// bytes as they come ([`Self::skip_left`]). The framing is kept, so
+    /// the queue stays matched. Stand-ins: a Query its statement keyword
+    /// only; a Parse its name and keyword, cancelled (no Bind exports
+    /// values under it); a Bind its portal and statement, no values;
+    /// anything else (a DataRow, CopyData, an ErrorResponse) no payload.
+    /// False when the front message fits (the buffer is full of complete
+    /// messages the parser cannot read yet) or before the startup is done.
+    fn start_oversized(&mut self, side: usize) -> bool {
+        let buf = if side == 0 {
+            &self.client_buf
+        } else {
+            &self.server_buf
+        };
+        let max = buf.len() + buf.room();
+        let data = buf.data();
+        let buffered = data.len();
+        if self.state != State::Ready || data.len() < 5 {
+            return false;
+        }
+        let kind = data[0];
+        let total = 1 + u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
+        if total <= max {
+            return false;
+        }
+        let body = &data[5..];
+        let payload = match (side, kind) {
+            (0, b'Q') => {
+                let mut p = super::sql_verb(&extract_string(body))
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .to_vec();
+                p.push(0);
+                p
+            }
+            (0, b'P') => {
+                let mut p = extract_string(body).into_bytes();
+                p.push(0);
+                let sql = extract_second_string(body);
+                p.extend_from_slice(super::sql_verb(&sql).unwrap_or_default().as_bytes());
+                p.extend_from_slice(&[0, 0, 0]);
+                p
+            }
+            (0, b'B') => {
+                let mut p = extract_string(body).into_bytes();
+                p.push(0);
+                p.extend_from_slice(extract_second_string(body).as_bytes());
+                p.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+                p
+            }
+            _ => Vec::new(),
+        };
+        if side == 0 && matches!(kind, b'Q' | b'P') {
+            // Its text, which may PREPARE, DEALLOCATE or DISCARD any
+            // name, is not all seen.
+            self.forget_all();
+            self.cancel_next_parse = kind == b'P';
+        }
+        self.skip_left[side] = total - buffered;
+        let buf = self.buf(side);
+        buf.clear();
+        let mut stand_in = vec![kind];
+        stand_in.extend_from_slice(&(4 + payload.len() as u32).to_be_bytes());
+        stand_in.extend_from_slice(&payload);
+        let _ = buf.extend(&stand_in);
+        super::count_oversized();
+        true
     }
 
     /// Read a standard backend message: type(1) + length(4) + payload
@@ -474,17 +607,25 @@ impl PostgresParser {
                         // DISCARD any name: forget them all now.
                         self.forget_all();
                     }
-                    self.prepared.remove(&name);
+                    self.unprepare(&name);
                     self.next_parse += 1;
+                    let (sql, held, kept) = self.keep_sql(sql);
                     let (sql, ok): (Arc<str>, _) = (sql.into(), Arc::new(AtomicBool::new(false)));
                     self.latest_parse
                         .insert(name.clone(), (self.next_parse, sql.clone(), ok.clone()));
+                    // Its SQL was not kept (too long, the budget, a
+                    // stand-in for an oversized Parse): nothing may bind
+                    // values to the keyword left of it.
+                    if !kept || std::mem::take(&mut self.cancel_next_parse) {
+                        self.cut.insert(name.clone(), self.next_parse);
+                    }
                     Pending::Parse {
                         id: self.next_parse,
                         name,
                         sql,
                         ok,
                         ts,
+                        held,
                     }
                 }
                 b'B' => Pending::Bind {
@@ -537,7 +678,8 @@ impl PostgresParser {
                     if self.pending.back().is_some_and(|p| !p.ends_group()) {
                         self.enter_doubt();
                     }
-                    Pending::Query { sql, ts }
+                    let (sql, held, _) = self.keep_sql(sql);
+                    Pending::Query { sql, ts, held }
                 }
                 b'F' => {
                     if self.pending.back().is_some_and(|p| !p.ends_group()) {
@@ -600,6 +742,10 @@ impl PostgresParser {
         }
         self.drop_portal(&portal);
         if self.portals.len() < MAX_PORTALS {
+            let size = values.as_ref().map_or(0, |v| v.0.len());
+            if size > 0 && !self.budget.hold(size) {
+                values = None;
+            }
             self.held_values += values.as_ref().map_or(0, |v| v.0.len());
             self.portals.insert(
                 portal,
@@ -614,20 +760,22 @@ impl PostgresParser {
 
     fn drop_portal(&mut self, name: &str) {
         if let Some(p) = self.portals.remove(name) {
-            self.held_values -= p.values.as_ref().map_or(0, |v| v.0.len());
+            self.release_values(p.values.as_ref().map_or(0, |v| v.0.len()));
         }
     }
 
     /// Forget every statement: confirmed ones, and unanswered Parses
     /// (never committed).
     fn forget_all(&mut self) {
+        let held: usize = self.prepared.values().map(|s| s.len()).sum();
         self.prepared.clear();
+        self.budget.release(held);
         self.cut_all = self.next_parse;
     }
 
     /// Forget one statement, confirmed or unanswered.
     fn forget_name(&mut self, name: &str) {
-        self.prepared.remove(name);
+        self.unprepare(name);
         if self.latest_parse.contains_key(name) {
             self.cut.insert(name.to_string(), self.next_parse);
         }
@@ -637,6 +785,7 @@ impl PostgresParser {
     /// and forget the statements whose Parse was among it.
     fn drop_pending(&mut self) {
         while let Some(p) = self.pending.pop_front() {
+            self.release_pending(&p);
             self.retire(p, None, 0, false);
         }
         self.groups = 0;
@@ -651,15 +800,15 @@ impl PostgresParser {
         let (shown, start) = match &p {
             Pending::Parse { id, name, .. } => {
                 let (id, name) = (*id, name.clone());
-                self.prepared.remove(&name);
+                self.unprepare(&name);
                 self.parse_left(id, &name);
                 return;
             }
             Pending::Execute(exec) => {
-                self.held_values -= exec.values.as_ref().map_or(0, |v| v.0.len());
+                self.release_values(exec.values.as_ref().map_or(0, |v| v.0.len()));
                 (exec.bind.sql.clone(), exec.ts)
             }
-            Pending::Query { sql, ts } => (Some(Arc::from(sql.as_str())), *ts),
+            Pending::Query { sql, ts, .. } => (Some(Arc::from(sql.as_str())), *ts),
             _ => return,
         };
         if let Some(out) = out {
@@ -681,6 +830,7 @@ impl PostgresParser {
 
     fn pop(&mut self) -> Option<Pending> {
         let p = self.pending.pop_front()?;
+        self.release_pending(&p);
         if p.ends_group() {
             self.groups -= 1;
         }
@@ -688,6 +838,13 @@ impl PostgresParser {
             self.cut.clear();
         }
         Some(p)
+    }
+
+    /// A message left the queue: its statement text is no longer held.
+    fn release_pending(&mut self, p: &Pending) {
+        if let Pending::Parse { held, .. } | Pending::Query { held, .. } = p {
+            self.budget.release(*held);
+        }
     }
 
     /// The answers no longer match: drop server messages until a
@@ -813,7 +970,7 @@ impl PostgresParser {
         };
         match (front, kind) {
             (Front::Query, b'Z') => {
-                let Some(Pending::Query { sql, ts: start }) = self.pop() else {
+                let Some(Pending::Query { sql, ts: start, .. }) = self.pop() else {
                     unreachable!("front is a Query")
                 };
                 let error = self.query_error.take();
@@ -836,6 +993,7 @@ impl PostgresParser {
                     sql,
                     ok,
                     ts: start,
+                    ..
                 }) = self.pop()
                 else {
                     unreachable!("front is a Parse")
@@ -849,7 +1007,7 @@ impl PostgresParser {
                     && !self.untrusted
                     && (name.is_empty() || self.prepared.len() < MAX_PREPARED_STATEMENTS)
                 {
-                    self.prepared.insert(name, sql.clone());
+                    self.prepare(name, sql.clone());
                 }
                 self.group_parse = Some((sql, start));
             }
@@ -960,7 +1118,7 @@ impl PostgresParser {
             values,
             ts: start,
         } = exec;
-        self.held_values -= values.as_ref().map_or(0, |v| v.0.len());
+        self.release_values(values.as_ref().map_or(0, |v| v.0.len()));
         let confirmed = bind
             .parse
             .as_ref()
@@ -1169,23 +1327,59 @@ fn parse_error_response(data: &[u8]) -> PgError {
 }
 
 impl ProtocolParser for PostgresParser {
+    /// A message longer than the stream buffer is skipped by its length
+    /// ([`PostgresParser::start_oversized`]); a full buffer of messages
+    /// the parser cannot read yet is still an error.
     fn feed(&mut self, data: &[u8], direction: Direction, ts: u64) -> ParseResult {
         self.skip_accounted = false;
-        match direction {
-            Direction::Ingress => {
-                if self.server_buf.extend(data).is_err() {
-                    return ParseResult::Error("PG server buffer overflow".into());
-                }
+        let side = (direction == Direction::Ingress) as usize;
+        let mut data = data;
+        let mut out = Vec::new();
+        loop {
+            let n = self.skip_left[side].min(data.len());
+            self.skip_left[side] -= n;
+            data = &data[n..];
+            let take = self.buf(side).room().min(data.len());
+            let _ = self.buf(side).extend(&data[..take]);
+            data = &data[take..];
+            if let ParseResult::Messages(m) = self.process(ts) {
+                out.extend(m);
             }
-            Direction::Egress => {
-                if self.client_buf.extend(data).is_err() {
-                    return ParseResult::Error("PG client buffer overflow".into());
-                }
+            if data.is_empty() {
+                break;
+            }
+            if self.buf(side).room() == 0 && !self.start_oversized(side) {
+                return ParseResult::Error(
+                    if side == 0 {
+                        "PG client buffer overflow"
+                    } else {
+                        "PG server buffer overflow"
+                    }
+                    .into(),
+                );
             }
         }
-        self.process(ts)
+        if out.is_empty() {
+            ParseResult::NeedMoreData
+        } else {
+            ParseResult::Messages(out)
+        }
     }
-    fn skip(&mut self, direction: Direction, _n: usize, _timestamp_ns: u64) -> Option<ParseResult> {
+    fn skip(&mut self, direction: Direction, n: usize, timestamp_ns: u64) -> Option<ParseResult> {
+        // Lost bytes inside a message longer than the buffer (the capture
+        // cap cuts its packets): it is skipped by its length anyway
+        // (`start_oversized`), so the gap costs nothing more.
+        let side = (direction == Direction::Ingress) as usize;
+        if self.skip_left[side] == 0 {
+            self.start_oversized(side);
+        }
+        if n > 0 && self.skip_left[side] >= n {
+            self.skip_left[side] -= n;
+            self.skip_accounted = true;
+            return Some(self.process(timestamp_ns));
+        }
+        // The gap runs past that message: handled as any other gap.
+        self.skip_left[side] = 0;
         match (direction, &self.state) {
             // Lost server bytes (ring drops, or a result packet past
             // `max_packet_bytes`): the answers among them are unknown, so
@@ -3275,5 +3469,202 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod oversized_tests {
+    //! Audit M6: one message larger than the 256 KiB stream buffer.
+    use super::*;
+
+    fn msg(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut m = vec![kind];
+        m.extend_from_slice(&((4 + payload.len()) as u32).to_be_bytes());
+        m.extend_from_slice(payload);
+        m
+    }
+
+    fn ready() -> PostgresParser {
+        let mut p = PostgresParser::new();
+        let mut startup = 19u32.to_be_bytes().to_vec();
+        startup.extend_from_slice(&196608u32.to_be_bytes());
+        startup.extend_from_slice(b"user\0test\0\0");
+        p.feed(&startup, Direction::Egress, 0);
+        let mut auth = msg(b'R', &0u32.to_be_bytes());
+        auth.extend(msg(b'Z', b"I"));
+        p.feed(&auth, Direction::Ingress, 0);
+        p
+    }
+
+    /// Feed `data` in 16 KiB segments; every message completed.
+    fn feed(p: &mut PostgresParser, data: &[u8], dir: Direction, ts: u64) -> Vec<L7Message> {
+        let mut out = vec![];
+        for c in data.chunks(16 * 1024) {
+            match p.feed(c, dir, ts) {
+                ParseResult::Messages(m) => out.extend(m),
+                ParseResult::NeedMoreData => {}
+                ParseResult::Error(e) => panic!("error: {e}"),
+            }
+        }
+        out
+    }
+
+    fn done(tag: &str) -> Vec<u8> {
+        let mut r = msg(b'C', format!("{tag}\0").as_bytes());
+        r.extend(msg(b'Z', b"I"));
+        r
+    }
+
+    /// A 300 KB DataRow is skipped by its length: the query is still
+    /// recorded, and the connection is not latched, so the next exchange
+    /// exports its SQL and latency.
+    #[test]
+    fn oversized_data_row_is_skipped_and_the_connection_stays_synced() {
+        let mut p = ready();
+        feed(
+            &mut p,
+            &msg(b'Q', b"SELECT doc FROM t\0"),
+            Direction::Egress,
+            1000,
+        );
+        let mut row = vec![0, 1];
+        row.extend_from_slice(&(300_000i32).to_be_bytes());
+        row.extend(std::iter::repeat_n(b'x', 300_000));
+        let mut resp = msg(b'T', &[0, 1, b'c', 0]);
+        resp.extend(msg(b'D', &row));
+        resp.extend(done("SELECT 1"));
+        let out = feed(&mut p, &resp, Direction::Ingress, 2000);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].method.as_deref(), Some("SELECT"));
+        assert_eq!(out[0].latency_ns, Some(1000));
+        assert!(!format!("{out:?}").contains("xxxx"));
+        feed(&mut p, &msg(b'Q', b"SELECT 2\0"), Direction::Egress, 3000);
+        let out = feed(&mut p, &done("SELECT 1"), Direction::Ingress, 3500);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].payload_text.as_deref(), Some("SELECT 2"));
+        assert_eq!(out[0].latency_ns, Some(500));
+        assert!(!p.untrusted && !p.client_unproven);
+    }
+
+    /// A 300 KB simple Query: its record keeps the statement keyword
+    /// only (nothing cut from its text), and the next exchange is whole.
+    /// A 300 KB bound value: its record keeps the SQL, without values.
+    #[test]
+    fn oversized_client_messages_keep_the_keyword_or_drop_values() {
+        let mut p = ready();
+        let mut sql = b"SELECT '".to_vec();
+        sql.extend(std::iter::repeat_n(b'q', 300_000));
+        sql.extend_from_slice(b"'\0");
+        feed(&mut p, &msg(b'Q', &sql), Direction::Egress, 1000);
+        let out = feed(&mut p, &done("SELECT 1"), Direction::Ingress, 2000);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].method.as_deref(), Some("SELECT"));
+        assert!(!format!("{out:?}").contains("qqqq"), "{out:?}");
+
+        let big = "v".repeat(300_000);
+        let stmt = "INSERT INTO docs (body) VALUES ($1)";
+        let mut parse = format!("\0{stmt}\0").into_bytes();
+        parse.extend_from_slice(&0i16.to_be_bytes());
+        let mut bind = b"\0\0".to_vec();
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        bind.extend_from_slice(&1i16.to_be_bytes());
+        bind.extend_from_slice(&(big.len() as i32).to_be_bytes());
+        bind.extend_from_slice(big.as_bytes());
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        let mut c = msg(b'P', &parse);
+        c.extend(msg(b'B', &bind));
+        c.extend(msg(b'E', b"\0\0\0\0\0"));
+        c.extend(msg(b'S', b""));
+        feed(&mut p, &c, Direction::Egress, 3000);
+        let mut r = msg(b'1', b"");
+        r.extend(msg(b'2', b""));
+        r.extend(done("INSERT 0 1"));
+        let out = feed(&mut p, &r, Direction::Ingress, 4000);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].payload_text.as_deref(), Some(stmt));
+        assert_eq!(out[0].request_text, None);
+        assert!(!format!("{out:?}").contains("vvvv"));
+
+        feed(&mut p, &msg(b'Q', b"SELECT 3\0"), Direction::Egress, 5000);
+        let out = feed(&mut p, &done("SELECT 1"), Direction::Ingress, 5500);
+        assert_eq!(out[0].payload_text.as_deref(), Some("SELECT 3"));
+        assert!(!p.untrusted && !p.client_unproven);
+    }
+
+    /// The capture cap cuts the packets of a 300 KB DataRow: the bytes
+    /// lost inside it are part of what is skipped, so the gap does not
+    /// cost the connection's framing (no SQLSTATE lost, no doubt).
+    #[test]
+    fn gap_inside_an_oversized_message_is_absorbed() {
+        let mut p = ready();
+        feed(&mut p, &msg(b'Q', b"SELECT doc FROM t\0"), Direction::Egress, 1000);
+        let mut row = vec![0, 1];
+        row.extend_from_slice(&(300_000i32).to_be_bytes());
+        row.extend(std::iter::repeat_n(b'x', 300_000));
+        let mut resp = msg(b'T', &[0, 1, b'c', 0]);
+        resp.extend(msg(b'D', &row));
+        let cut = 9 + 5 + 64 * 1024; // one captured packet of the row
+        feed(&mut p, &resp[..cut], Direction::Ingress, 1500);
+        let lost = resp.len() - cut;
+        assert!(matches!(
+            crate::protocol::skip_as_manager(&mut p, Direction::Ingress, lost, 1600),
+            Some(ParseResult::NeedMoreData)
+        ));
+        let out = feed(&mut p, &done("SELECT 1"), Direction::Ingress, 2000);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].status, Some(0));
+        assert!(!p.untrusted && !p.server_unproven && !p.in_doubt);
+    }
+
+    /// Audit M5: statement text past `MAX_SQL_TEXT` keeps its keyword
+    /// only; a Parse whose SQL was not kept binds no values.
+    #[test]
+    fn long_statement_text_keeps_the_keyword_only() {
+        let mut p = ready();
+        let lit = "w".repeat(MAX_SQL_TEXT);
+        let sql = format!("UPDATE t SET a = '{lit}' WHERE b = $1");
+        let mut parse = format!("\0{sql}\0").into_bytes();
+        parse.extend_from_slice(&0i16.to_be_bytes());
+        let mut bind = b"\0\0".to_vec();
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        bind.extend_from_slice(&1i16.to_be_bytes());
+        bind.extend_from_slice(&5i32.to_be_bytes());
+        bind.extend_from_slice(b"v4lue");
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        let mut c = msg(b'P', &parse);
+        c.extend(msg(b'B', &bind));
+        c.extend(msg(b'E', b"\0\0\0\0\0"));
+        c.extend(msg(b'S', b""));
+        feed(&mut p, &c, Direction::Egress, 1000);
+        let mut r = msg(b'1', b"");
+        r.extend(msg(b'2', b""));
+        r.extend(done("UPDATE 1"));
+        let out = feed(&mut p, &r, Direction::Ingress, 2000);
+        let all = format!("{out:?}");
+        assert!(!all.contains("www") && !all.contains("v4lue"), "{all}");
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(p.prepared.is_empty(), "never learned");
+    }
+
+    /// Audit M5: what a connection's parser holds is charged to the
+    /// process's parser-state budget, refused past it (and counted), and
+    /// released when the parser goes.
+    #[test]
+    fn parser_state_is_charged_to_the_budget() {
+        let before = crate::protocol::state_held();
+        let drops = crate::protocol::parser_state_drops();
+        crate::protocol::STATE_BUDGET_LIMIT.with(|l| l.set(before + 1000));
+        let mut p = ready();
+        let sql = format!("SELECT '{}'", "z".repeat(2000));
+        feed(&mut p, &msg(b'Q', format!("{sql}\0").as_bytes()), Direction::Egress, 1);
+        assert!(crate::protocol::parser_state_drops() > drops);
+        let out = feed(&mut p, &done("SELECT 1"), Direction::Ingress, 2);
+        assert_eq!(out[0].method.as_deref(), Some("SELECT"));
+        assert!(!format!("{out:?}").contains("zzz"));
+        feed(&mut p, &msg(b'Q', b"SELECT 1\0"), Direction::Egress, 3);
+        assert_eq!(crate::protocol::state_held(), before + 8);
+        drop(p);
+        assert_eq!(crate::protocol::state_held(), before);
+        crate::protocol::STATE_BUDGET_LIMIT.with(|l| l.set(crate::protocol::PARSER_STATE_BUDGET));
     }
 }

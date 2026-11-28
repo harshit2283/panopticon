@@ -169,9 +169,10 @@ fn read_chunked(buf: &mut StreamBuffer, st: &mut Chunk, body: &mut Option<&mut B
                     .iter()
                     .position(|&b| b == b';' || b == b' ' || b == b'\t')
                     .map_or(line, |i| &line[..i]);
+                // 1*HEXDIG (RFC 9112 §7.1): no sign.
                 let Some(size) = std::str::from_utf8(digits)
                     .ok()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
                     .and_then(|s| usize::from_str_radix(s, 16).ok())
                 else {
                     return Step::Bad;
@@ -234,7 +235,13 @@ fn framing(headers: &[(String, String)], request: bool) -> Option<(Framing, bool
             "content-length" => {
                 // `Content-Length: 5, 5` is allowed; different values not.
                 for part in value.split(',') {
-                    let n: usize = part.trim().parse().ok()?;
+                    // 1*DIGIT (RFC 9110 §8.6): no sign, which Rust's
+                    // parser would take and servers do not.
+                    let part = part.trim_matches([' ', '\t']);
+                    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    let n: usize = part.parse().ok()?;
                     if length.is_some_and(|l| l != n) {
                         return None;
                     }
@@ -506,14 +513,18 @@ impl Http1Parser {
     }
 
     fn parse_request(&mut self, timestamp_ns: u64) -> bool {
-        if !self.locate(true) {
+        if !self.locate(true) || !line_ended(&mut self.client_buf) {
             return false;
         }
         let mut headers_buf = [httparse::EMPTY_HEADER; 64];
         let mut req = httparse::Request::new(&mut headers_buf);
         let header_len = match req.parse(self.client_buf.data()) {
             Ok(httparse::Status::Complete(n)) => n,
-            Ok(httparse::Status::Partial) => return false,
+            Ok(httparse::Status::Partial) => {
+                let n = self.client_buf.len();
+                self.client_buf.set_scanned(n);
+                return false;
+            }
             Err(_) => {
                 // Not a request line where one must be: drop a byte and
                 // look for the next plausible start, unsynced.
@@ -625,14 +636,18 @@ impl Http1Parser {
     }
 
     fn parse_response(&mut self, timestamp_ns: u64, out: &mut Vec<L7Message>) -> bool {
-        if !self.locate(false) {
+        if !self.locate(false) || !line_ended(&mut self.server_buf) {
             return false;
         }
         let mut headers_buf = [httparse::EMPTY_HEADER; 64];
         let mut resp = httparse::Response::new(&mut headers_buf);
         let header_len = match resp.parse(self.server_buf.data()) {
             Ok(httparse::Status::Complete(n)) => n,
-            Ok(httparse::Status::Partial) => return false,
+            Ok(httparse::Status::Partial) => {
+                let n = self.server_buf.len();
+                self.server_buf.set_scanned(n);
+                return false;
+            }
             Err(_) => {
                 self.lose_sync();
                 self.server_buf.consume(1);
@@ -965,6 +980,23 @@ fn tls_path(mut path: String) -> String {
         return super::FIELD_WITHHELD.to_string();
     }
     path
+}
+
+/// Whether a line of `buf` ended after the bytes already searched.
+/// `httparse` is stateless and re-reads a header block from its first
+/// byte on every call, so it runs only when a line ended: what it can
+/// newly decide (a complete block, a malformed line) needs one. A block
+/// fed a byte at a time is then parsed once per line (at most the 64
+/// headers httparse takes, plus the start line), not once per byte
+/// (audit M4).
+fn line_ended(buf: &mut StreamBuffer) -> bool {
+    let from = buf.scanned();
+    let found = buf.data()[from..].contains(&b'\n');
+    if !found {
+        let n = buf.len();
+        buf.set_scanned(n);
+    }
+    found
 }
 
 fn opposite(d: Direction) -> Direction {
@@ -1917,6 +1949,54 @@ mod tests {
         assert_eq!(summary(&out), vec![(Some("POST"), None, None)]);
     }
 
+    /// Audit L4: a framing number is 1*DIGIT (RFC 9110 §8.6, chunk sizes
+    /// 1*HEXDIG, RFC 9112 §7.1). `+3` or ` 3` parses in Rust but servers
+    /// reject it or read it otherwise: framing the parser cannot share
+    /// with the server stops parsing, as conflicting lengths do.
+    #[test]
+    fn framing_numbers_with_a_sign_are_not_framing() {
+        for req in [
+            &b"POST /a HTTP/1.1\r\nContent-Length: +3\r\n\r\nabc"[..],
+            b"POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n+3\r\nabc\r\n0\r\n\r\n",
+            b"POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n-0\r\n\r\n",
+        ] {
+            let mut p = Http1Parser::new();
+            let out = run(
+                &mut p,
+                &[
+                    (req, Direction::Egress),
+                    (
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na",
+                        Direction::Ingress,
+                    ),
+                ],
+            );
+            assert!(
+                out.iter().all(|m| m.path.is_none()),
+                "{}: {out:?}",
+                String::from_utf8_lossy(req)
+            );
+        }
+        // Optional whitespace around the value and a list of equal values
+        // stay valid.
+        let mut p = Http1Parser::new();
+        let out = run(
+            &mut p,
+            &[
+                (
+                    b"POST /a HTTP/1.1\r\nContent-Length:  3 , 3\r\n\r\nabc",
+                    Direction::Egress,
+                ),
+                (
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na",
+                    Direction::Ingress,
+                ),
+            ],
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].path.as_deref(), Some("/a"));
+    }
+
     /// A response with no request waiting answers one the parser did not
     /// see: every later exchange of the connection is withheld too (the
     /// queue may be one off).
@@ -2129,5 +2209,36 @@ mod tls_ruling {
         out.extend(feed(&m, 5, false, b"HTTP/1.1 204 No Content\r\n\r\n"));
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(!format!("{out:?}").contains("Zq8v"), "{out:?}");
+    }
+
+    /// Audit M4: a header block fed one byte per segment is searched for
+    /// its end once, not re-parsed from its first byte on every feed.
+    /// Time-boxed: linear work takes milliseconds, the re-parse minutes.
+    #[test]
+    fn one_byte_segments_cost_linear_work() {
+        let mut req = b"GET /a HTTP/1.1\r\nX-Big: ".to_vec();
+        req.extend(std::iter::repeat_n(b'v', 200_000));
+        req.extend_from_slice(b"\r\n\r\n");
+        let mut resp = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
+        resp.extend(std::iter::repeat_n(b'v', 200_000));
+        resp.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+        let mut p = Http1Parser::new();
+        let t = std::time::Instant::now();
+        let mut out = vec![];
+        for (data, dir) in [(&req, Direction::Egress), (&resp, Direction::Ingress)] {
+            for b in data.iter() {
+                if let ParseResult::Messages(m) = p.feed(std::slice::from_ref(b), dir, 1) {
+                    out.extend(m);
+                }
+            }
+        }
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].path.as_deref(), Some("/a"));
+        assert_eq!(out[0].status, Some(200));
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
+        );
     }
 }
