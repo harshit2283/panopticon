@@ -537,8 +537,8 @@ fn supervise_reader(
     stats: &EventStats,
     stop: &AtomicBool,
     first_backoff: Duration,
-    mut body: impl FnMut() -> Result<()>,
-) -> Result<()> {
+    mut body: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let mut backoff = first_backoff;
     loop {
         let started = Instant::now();

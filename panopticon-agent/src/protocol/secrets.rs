@@ -4503,20 +4503,33 @@ mod tests {
     }
 
     /// Many PEM headers with no END line are scanned in linear time
-    /// (review LOW-1).
+    /// (review LOW-1). Measured as a ratio, not a wall-clock budget (CI
+    /// runners and coverage builds are slower): four times the headers must
+    /// cost well under the sixteen times a quadratic scan would.
     #[test]
     fn many_pem_headers_scan_in_linear_time() {
+        fn best_of_3(text: &str) -> std::time::Duration {
+            (0..3)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    let _ = p(text);
+                    t.elapsed()
+                })
+                .min()
+                .unwrap()
+        }
         let unit = format!("-----BEGIN PRIVATE KEY-----{}\"", "x".repeat(8 * 1024));
-        let text = unit.repeat(64);
-        let t = std::time::Instant::now();
-        let out = p(&text);
-        let took = t.elapsed();
-        assert!(!out.contains("xxxx"));
-        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
-        let text = "-----BEGIN PRIVATE KEY----- ".repeat(4096);
-        let t = std::time::Instant::now();
-        let _ = p(&text);
-        assert!(t.elapsed() < std::time::Duration::from_millis(500));
+        assert!(!p(&unit.repeat(64)).contains("xxxx"));
+        for (small, large) in [
+            (unit.repeat(16), unit.repeat(64)),
+            (
+                "-----BEGIN PRIVATE KEY----- ".repeat(1024),
+                "-----BEGIN PRIVATE KEY----- ".repeat(4096),
+            ),
+        ] {
+            let (a, b) = (best_of_3(&small), best_of_3(&large));
+            assert!(b < a * 8, "4x the headers took {b:?} against {a:?}");
+        }
     }
 
     /// Audit M-8: a `#` in a URL password.

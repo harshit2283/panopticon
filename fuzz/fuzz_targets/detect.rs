@@ -7,6 +7,15 @@ use libfuzzer_sys::fuzz_target;
 #[path = "../../panopticon-agent/src/protocol/mod.rs"]
 mod protocol;
 
+// protocol/secrets.rs scans the decoded views of a field
+// (`crate::pii::decode`); the rest of `pii` is not needed here.
+#[allow(dead_code, unused_imports)]
+#[path = "../../panopticon-agent/src/pii/decode.rs"]
+mod pii_decode;
+mod pii {
+    pub(crate) use super::pii_decode as decode;
+}
+
 use protocol::Direction;
 use protocol::detect::detect_protocol;
 
