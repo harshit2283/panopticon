@@ -22,6 +22,9 @@ Record fields:
           so score_mq.py can place it in the Fetch response that carried it
   size    (Kafka fetch only) the record value's byte length: a Fetch
           response smaller than it cannot have carried the record
+  pad     (Kafka fetch only) the length of the value's "x" pad (0: none),
+          bytes the agent exports verbatim (no PII, nothing to redact), so
+          a lower bound on what the record adds to a Fetch response's text
 
 Kafka Fetch and the agent's body cap (max_body_bytes, 4096 by default): the
 producer waits after each operation until the consumer has every record
@@ -34,9 +37,12 @@ and multi-topic responses deliberately: the consumer is paused, a Fetch
 parked before the pause is let expire, the records are produced and
 acknowledged, then the consumer resumes, so the next Fetch request leaves
 after every acknowledgement:
-  cut     several 2000-byte records to one partition, one response larger
-          than the cap: the records past its cut are in the cut record's
-          partition, which score_mq.py proves (via "consume-cut")
+  cut     three or four records with a 3000-byte pad (CUT_PAD) to one
+          partition, one response larger than the cap: the records past
+          its cut are in the cut record's partition, which score_mq.py
+          proves (via "consume-cut"); after the first two, the pads before
+          a record alone pass the cap, which proves it past the cut
+          whatever the capture lost elsewhere on the node
   multi   one small record to each of several topics, one response of
           several topics below the cap (via "consume-multi")
 
@@ -84,6 +90,10 @@ def body(tok, i, pad=0, with_pii=True):
 KAFKA_TOPICS = ["orders", "user.events", "audit-log_v2", "payments.eu-west-1.settled"]
 SMALL_TOPIC = "o3.small"  # max.message.bytes=1024: larger records are rejected
 FETCH_WAIT_MS = 500  # the consumer's fetch.wait.max.ms
+# The held cut's pad: two pads alone (2 * 3000) pass the agent's default
+# max_body_bytes (4096), so every record after the first two of the cut
+# response is proven past the cap by size (score_mq.py).
+CUT_PAD = 3000
 
 
 def raw_metadata(sock, version, topic, cid):
@@ -201,7 +211,7 @@ def run_kafka():
     classic = KafkaProducer(bootstrap_servers=bootstrap, api_version=(2, 5), linger_ms=0,
                             acks="all")
     raw = socket.create_connection((HOST, 9092))
-    produced = {}  # token -> (topic, pii, value size)
+    produced = {}  # token -> (topic, pii, value size, pad length)
     fresh = []  # tokens produced since the last drain
     fetch_via = {}  # token -> truth `via` of its Fetch record, if not "consume"
 
@@ -245,7 +255,7 @@ def run_kafka():
         prod.flush(10)
         if errs and errs[0] is None:
             record(tok, "produce", "Produce", topic, pii=pii, via=via)
-            produced[tok] = (topic, pii, len(value))
+            produced[tok] = (topic, pii, len(value), pad)
             fresh.append(tok)
             return True
         return False
@@ -276,7 +286,7 @@ def run_kafka():
                              on_delivery=delivered(errs))
                 toks.append(t)
                 pii += p
-                each[t] = (topic, p, len(value))
+                each[t] = (topic, p, len(value), 0)
             prod.flush(10)
             if all(e is None for e in errs):
                 record(toks[0], "produce", "Produce", topic, tokens=toks, pii=pii, via="batch")
@@ -301,19 +311,22 @@ def run_kafka():
             value, pii = body(tok, i, with_pii=True)
             classic.send(topic, key=f"k-{tok}".encode(), value=value).get(timeout=10)
             record(tok, "produce", "Produce", topic, pii=pii, via="classic")
-            produced[tok] = (topic, pii, len(value))
+            produced[tok] = (topic, pii, len(value), 0)
             fresh.append(tok)
             drain()
             i += 1
         elif r < 0.88 and N - i >= 3:
-            # Held cut: 2000-byte records, each its own Produce (each below
-            # the cap), to one partition; one Fetch response carries them all.
+            # Held cut: records of a CUT_PAD-byte pad, each its own Produce
+            # (each below the cap), to one partition; one Fetch response
+            # carries them all, and the pads of the first two alone pass the
+            # cap (module docstring).
             k = rnd.randint(3, min(4, N - i))
             topic, part = rnd.choice(KAFKA_TOPICS), rnd.randint(0, 1)
 
             def cut(i=i, k=k, topic=topic, part=part):
                 for j in range(i, i + k):
-                    if single(f"tok_{j}_", j, topic, 2000, rnd.random() < 0.7, partition=part):
+                    if single(f"tok_{j}_", j, topic, CUT_PAD, rnd.random() < 0.7,
+                              partition=part):
                         fetch_via[f"tok_{j}_"] = "consume-cut"
             held(cut)
             i += k
@@ -347,11 +360,12 @@ def run_kafka():
     stop.set()
     consumer.join()
     cons.close()
-    for tok, (topic, pii, size) in produced.items():
+    for tok, (topic, pii, size, pad) in produced.items():
         if tok in consumed:
             part, offset = consumed[tok]
             record(f"fetch:{tok}", "fetch", "Fetch", topic, tokens=[tok], pii=pii,
-                   via=fetch_via.get(tok, "consume"), partition=part, offset=offset, size=size)
+                   via=fetch_via.get(tok, "consume"), partition=part, offset=offset, size=size,
+                   pad=pad)
 
 
 # ── AMQP 0-9-1 ───────────────────────────────────────────────────────────

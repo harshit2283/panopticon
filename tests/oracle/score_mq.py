@@ -67,14 +67,31 @@ partition (its docstring), so the strict rule does not fail runs on timing.
 Recall is found / (operations - past body cap); the past-cap count is
 printed beside it.
 
-That exclusion assumes the capture lost nothing: a record lost to the
-capture can look like one past the cut. It is made only when the leg's
-/metrics (`--metrics PATH`, the file run_messaging.sh saves) shows every
-loss counter at zero: kernel ring drops, TCP reorder gaps, truncated
-captures, parser errors, and events dropped at the worker channel, the
-export queue or the rate limit (`LOSS_COUNTERS`, summed over labels). With no
-metrics file, an unreadable or absent counter, or any of them non-zero,
-nothing is excluded and every missing record counts as lost.
+That exclusion (the last-record rule) assumes the capture lost nothing: a
+record lost to the capture can look like one past the cut. It is made only
+when the leg's /metrics (`--metrics PATH`, the file run_messaging.sh saves)
+shows every loss counter at zero: kernel ring drops, TCP reorder gaps,
+truncated captures, parser errors, and events dropped at the worker
+channel, the export queue or the rate limit (`LOSS_COUNTERS`, summed over
+labels). The counters are the node's, not the leg's: the agent captures
+every socket on the node, so traffic of other connections (an SSH session,
+another test) can make them non-zero while the Kafka connections lost
+nothing. With no metrics file, an unreadable or absent counter, or any of
+them non-zero, the last-record rule excludes nothing.
+
+One exclusion does not rest on the counters: a record proven in the cut
+response as above (its partition, a later offset, acknowledged before the
+request left, the response under 1 MiB, the window checks) whose start in
+that response's text is past the cap by size alone. The records of its
+partition from the first one the response shows up to it all come before
+it in that text, each adding at least its value's pad (truth `pad`: "x"
+bytes, no PII, exported verbatim), and the export holds at most the cap.
+When those pads add up to the cap or more, the record starts past it in
+the text the broker sent; lost bytes cannot move it earlier, so a capture
+that lost nothing would not export it either. A record without `pad` in
+its truth, or with a smaller sum, falls to the last-record rule. mq_oracle.py's
+held cut pads its records so that, at the default cap (4096), every record
+after the cut response's first two is proven this way.
 
 The cap is `max_body_bytes` from the agent config (`--agent-config PATH`,
 the file run_messaging.sh passes the agent), else the agent's default
@@ -121,7 +138,8 @@ if "--metrics" in args:
 # the broker saw.
 PARTITION_MAX_BYTES = 1 << 20
 # Loss counters that must all be zero before a missing Fetch record may be
-# counted past the body cap rather than lost.
+# counted past the body cap by the last-record rule rather than lost (the
+# size rule needs none of them).
 LOSS_COUNTERS = ("kernel_ringbuf_drops_total", "tcp_reorder_gaps_total",
                  "capture_truncated_total", "drops_parser_error_total",
                  "events_dropped_total", "drops_channel_full_total",
@@ -218,9 +236,10 @@ def complete_value(line):
         return False
 
 
-def past_body_cap(ops, cap):
+def past_body_cap(ops, cap, lossless):
     """Ids of Kafka fetch operations no Fetch record carries that lie past the
-    body cap of the response that carried them (see the module docstring)."""
+    body cap of the response that carried them (see the module docstring):
+    (by the last-record rule, applied only when `lossless`; by size)."""
     fetches = sorted((e for e in records if e.get("method") == "Fetch"),
                      key=lambda e: e.get("timestamp_ns") or 0)
     # One response can be exported twice (one copy per capture point): a
@@ -256,7 +275,9 @@ def past_body_cap(ops, cap):
     def place(t):
         return (t["path"], t.get("partition"))
 
-    cut = []  # (response time, path topics, cut operation, request start)
+    # (response time, path topics, cut operation, request start, the
+    # operations it shows)
+    cut = []
     # (response time, topics its path names but none of whose records it
     # shows, response size): an uncut response that may have lost records
     # of those topics. An empty response (a long poll that expired) names
@@ -280,7 +301,7 @@ def past_body_cap(ops, cap):
                 start = float("-inf")
                 if e.get("latency_ns") and e["response_size_bytes"] < PARTITION_MAX_BYTES:
                     start = e["timestamp_ns"] - e["latency_ns"]
-                cut.append((e["_resp_ts"], topics, c, start))
+                cut.append((e["_resp_ts"], topics, c, start, inside))
                 continue
         short.append((e["_resp_ts"], set(topics) - {o["path"] for o in inside},
                       e.get("response_size_bytes") or 0))
@@ -307,9 +328,26 @@ def past_body_cap(ops, cap):
         return (place(t) == place(c) and t["offset"] > c["offset"]
                 and acked_at.get(t["tokens"][0], float("inf")) < start)
 
+    def starts_past_cap(t, inside):
+        """Whether `t`, proven in the cut response showing `inside`, starts
+        past the cap in that response's text, by size alone: the records
+        of its partition from the first one the response shows up to `t`
+        all come before it there, each adding at least its pad (truth
+        `pad`, exported verbatim), and the export holds at most `cap`
+        bytes. True whatever the capture lost: lost bytes cannot move `t`
+        earlier in the text the broker sent."""
+        first = min((o["offset"] for o in inside
+                     if place(o) == place(t) and o.get("offset") is not None
+                     and o["offset"] < t["offset"]), default=None)
+        if first is None:
+            return False
+        before = sum(o.get("pad", 0) for o in ops if place(o) == place(t)
+                     and o.get("offset") is not None and first <= o["offset"] < t["offset"])
+        return before >= cap
+
     shown_ops = sorted((t for t in ops if shown.get(t["tokens"][0])),
                        key=lambda t: seq(t["tokens"][0]))
-    out = set()
+    by_last, by_size = set(), set()
     for t in ops:
         tok = t["tokens"][0]
         if shown.get(tok) or tok not in produced_at:
@@ -331,10 +369,13 @@ def past_body_cap(ops, cap):
         if any(lower <= ts <= upper and t["path"] in missing and rsize >= t.get("size", 0)
                for ts, missing, rsize in short):
             continue
-        if any(lower <= ts <= upper and after_cut(t, topics, c, start)
-               for ts, topics, c, start in cut):
-            out.add(t["id"])
-    return out
+        within = [inside for ts, topics, c, start, inside in cut
+                  if lower <= ts <= upper and after_cut(t, topics, c, start)]
+        if any(starts_past_cap(t, inside) for inside in within):
+            by_size.add(t["id"])
+        elif within and lossless:
+            by_last.add(t["id"])
+    return by_last, by_size
 
 
 def path_ok(t, e):
@@ -358,10 +399,14 @@ for kind in sorted({t["kind"] for t in scored}):
         cap, cap_from = body_cap(agent_config)
         print(f"  fetch body cap: max_body_bytes={cap} ({cap_from})")
         lossless, why = capture_lossless(metrics_path)
-        if lossless:
-            past = past_body_cap(ops, cap)
-        else:
-            print(f"    no past-body-cap exclusion ({why}): every missing record is lost")
+        by_last, by_size = past_body_cap(ops, cap, lossless)
+        past = by_last | by_size
+        if not lossless:
+            print(f"    no last-record past-body-cap exclusion ({why}): only records "
+                  f"proven past the cap by size are excluded ({len(by_size)})")
+        elif past:
+            print(f"    past body cap by size: {len(by_size)}, by the last-record rule: "
+                  f"{len(by_last)}")
     ops_n = len(ops) - len(past)
     total += ops_n
     total_past += len(past)
