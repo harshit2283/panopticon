@@ -3,7 +3,7 @@
 # multi-kernel.yml (or on any host): does the agent load on this kernel,
 # and does it capture a known request?
 #
-# Usage: kernel-smoke.sh AGENT load|refuse
+# Usage: kernel-smoke.sh AGENT load|refuse [RESULT]
 #   load    the agent must reach /readyz, and an HTTP/1.1 request carrying a
 #           unique id over loopback (capture_loopback = true) must be in its
 #           JSON export with its method, path and status
@@ -19,11 +19,28 @@
 #                               with sk_storage ..."
 #   scope_loader.rs            "kernel BTF (/sys/kernel/btf/vmlinux) is not
 #                               available"
+# RESULT (optional): a file this script writes "exit N" to as it exits,
+#   N its exit status. multi-kernel.yml reads it from a --rwdir: vng's own
+#   exit status is lost when the guest falls back to running the script on
+#   the console (virtio-serial not up in time, as on 5.15 under TCG).
 # READY_SECS (env, default 600): how long the agent may take to become ready
 # or to refuse. Under virtme-ng without KVM, startup is emulated and slow.
 set -uo pipefail
-AGENT=${1:?usage: kernel-smoke.sh AGENT load|refuse}
-EXPECT=${2:?usage: kernel-smoke.sh AGENT load|refuse}
+AGENT=${1:?usage: kernel-smoke.sh AGENT load|refuse [RESULT]}
+EXPECT=${2:?usage: kernel-smoke.sh AGENT load|refuse [RESULT]}
+RESULT=${3:-}
+cleanup() {
+  [[ -n ${AP:-} ]] && kill -INT "$AP" 2>/dev/null
+  [[ -n ${SP:-} ]] && kill "$SP" 2>/dev/null
+  true
+}
+finish() {
+  local rc=$?
+  cleanup
+  [[ -z $RESULT ]] || echo "exit $rc" >"$RESULT"
+  exit "$rc"
+}
+trap finish EXIT
 REFUSE_RE=${REFUSE_RE:-'kernel [0-9]+\.[0-9]+\.[0-9]+ has no BPF ring buffer: the agent needs it|refusing to start: capture needs cgroup_skb with sk_storage|kernel BTF \(/sys/kernel/btf/vmlinux\) is not available'}
 READY_SECS=${READY_SECS:-600}
 PORT=18970
@@ -41,12 +58,6 @@ printf 'capture_loopback = true\n' >"$T/agent.toml"
 "$AGENT" --config "$T/agent.toml" --json-export "$T/agent.jsonl" \
   --metrics-bind "127.0.0.1:$MPORT" >"$T/agent.log" 2>&1 &
 AP=$!
-cleanup() {
-  kill -INT "$AP" 2>/dev/null
-  [[ -n ${SP:-} ]] && kill "$SP" 2>/dev/null
-  true
-}
-trap cleanup EXIT
 
 ready=0
 for _ in $(seq $((READY_SECS * 2))); do

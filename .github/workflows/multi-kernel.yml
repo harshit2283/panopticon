@@ -96,21 +96,32 @@ jobs:
       - name: Build agent
         run: cargo build -p panopticon-agent --release
 
-      # The step fails unless kernel-smoke.sh prints PASS for the expected
-      # outcome: a vng or guest failure is a failure, never a pass.
+      # The step fails unless kernel-smoke.sh exits 0 and prints PASS for the
+      # expected outcome.
       - name: Load-and-capture smoke under the target kernel
         env:
           EXPECT: ${{ matrix.expect }}
+        # The verdict is the script's own exit status, written to a file in a
+        # --rwdir as it exits: vng's exit status is lost when the guest runs
+        # the script on the console (virtio-serial not up in time). No
+        # result file, or any status but 0, fails the step.
         run: |
-          set -o pipefail
+          R=$(mktemp -d)
+          set +e
           vng --run "$KERNEL_IMAGE" \
             --disable-kvm \
             --disable-microvm \
             --user root \
             --verbose \
+            --rwdir "$R" \
             --exec \
-            "bash .github/scripts/kernel-smoke.sh ./target/release/panopticon-agent $EXPECT" \
+            "bash .github/scripts/kernel-smoke.sh ./target/release/panopticon-agent $EXPECT $R/result" \
             2>&1 | tee /tmp/kernel-smoke.log
+          echo "vng exit ${PIPESTATUS[0]}"
+          set -e
+          [ -f "$R/result" ] || { echo "::error::kernel-smoke.sh wrote no result (the guest did not run it to the end)"; exit 1; }
+          echo "kernel-smoke.sh: $(cat "$R/result")"
+          [ "$(cat "$R/result")" = "exit 0" ] || { echo "::error::kernel-smoke.sh failed: $(cat "$R/result")"; exit 1; }
           grep -q '^PASS: ' /tmp/kernel-smoke.log || { echo "::error::no PASS line from kernel-smoke.sh"; exit 1; }
           if [ "$EXPECT" = refuse ]; then
             grep -q '^PASS: refused' /tmp/kernel-smoke.log
