@@ -513,7 +513,9 @@ below).
   10-digit); credit card (Luhn-valid, real issuer prefixes, RuPay
   included); US SSN; Aadhaar (Verhoeff-valid, first digit 2–9); PAN; UPI ID;
   GSTIN (valid check character); Indian passport; IBAN (valid mod-97);
-  IPv4; JWT; API key; AWS access key.
+  IPv4; JWT; API key; AWS access key. IFSC and Indian bank account
+  numbers have no labels in this corpus (their gate entries require no
+  false positive); the audit cases below label them.
 - **Hard negatives**: most clean payloads are full of values that look like
   PII: order and transaction IDs, UUIDs, ISO timestamps, Unix epochs in
   seconds and milliseconds, 12-digit numbers that fail Verhoeff, 16-digit
@@ -557,11 +559,27 @@ below).
 
 | Payload-level | Before | After |
 |---|---|---|
-| Clean payloads with any finding | 1,908 / 3,508 (54.4%) | 39 / 3,508 (1.11%) |
-| Labelled values surviving redaction | 461 / 2,101 | 57 / 2,101 |
+| Clean payloads with any finding | 1,908 / 3,508 (54.4%) | 39 / 3,419 (1.14%) |
+| Labelled values surviving redaction | 461 / 2,101 | 41 / 2,101 |
 
 "—": nothing detected. GSTIN, IBAN, passport and UPI had no pattern before.
-"Before" is commit `5d7194b`.
+"Before" is commit `5d7194b`. The "after" payload-level rows are re-measured
+at `287cb12` and are unchanged by the encoded-text, grouped-number, Indian
+format and glued-value changes below (the per-type rows too). Clean
+payloads now exclude credential-header samples, which count for the
+redaction check only (3,419, not 3,508).
+
+**Audit cases** (`tests/pii/audit_cases.jsonl`, written by hand, scored by
+`pii::accuracy::pii_accuracy_audit_cases`): the leak inputs of the
+2026-11-28 privacy audit and their hard negatives. 24 labelled values in 18
+samples, 6 clean samples: a form body with `%40` and `%2B`, a `Referer`
+and a double-encoded `Location`, JSON `\u` escapes, HTML `&#64;` and
+`&commat;`, cards and an IBAN next to another number, lower-case PAN and
+GSTIN, `91`-prefixed and glued phones, upper-case UPI handles, IFSC codes
+and account numbers after their words, a glued card and SSN; negatives such
+as `account_id`, `company` before a PAN shape, an IFSC shape without the
+word, glued ids and epochs. All 24 are found with their type and redacted,
+and no clean sample has a finding (the test requires it).
 
 What changed (`panopticon-agent/src/pii/regex_prefilter.rs`, `validate` and
 `RegexPrefilter::scan`):
@@ -613,9 +631,10 @@ before → after): 4 KB with no PII 6.01 → 5.87 µs, 4 KB with PII 9.25 →
   1.19.2+ (`ORT_LIB_LOCATION`), download the ~265 MB DistilBERT-NER model
   (`scripts/download_model.sh`) and set `pii.mode` to in-agent with its
   `model_path`. The corpus has no name or address labels yet.
-- **Past `max_body_bytes`** (4 KB by default) nothing is scanned or exported.
-  A value cut in half at the boundary is exported in part and not
-  recognised.
+- **Past `max_body_bytes`** (4 KB by default) nothing is exported, and
+  nothing past it plus 256 bytes is scanned. A value cut at either
+  boundary is dropped with the token it ends and, for a spaced number,
+  the groups before it (`4111 1111 111`), never exported in part.
 
 ## 4. Overhead
 

@@ -527,9 +527,10 @@ production-hardened compliance platform.
     HTTP/1.1, MySQL, PostgreSQL and Kafka. gRPC/HTTP/2
     pair by stream ID.
 - PII detection:
-  - Regex-first scanning is the stable baseline: 16 validated patterns
+  - Regex-first scanning is the stable baseline: 18 validated patterns
     (checksums, issuer prefixes, context keywords), including Indian
-    identifiers. On the labelled corpus (`tests/pii/`), 1.1% of clean
+    identifiers, run on every field as captured and decoded
+    (percent-encoding, JSON escapes, HTML character references). On the labelled corpus (`tests/pii/`), 1.1% of clean
     payloads produce a finding, down from 54%. Remaining misses are numbers
     with no context; see `BENCHMARKS.md` §3.
   - ONNX-backed ML inference is optional and throughput-sensitive.
