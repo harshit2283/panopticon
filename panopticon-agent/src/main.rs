@@ -115,7 +115,8 @@ struct Args {
     /// Relay and record TCP through a userspace proxy. Use IPv4 address:port on each side.
     /// Needs --privacy-mode full. Loads no eBPF.
     #[arg(long, value_name = "LISTEN=UPSTREAM", requires = "record_out",
-          conflicts_with_all = ["capture_raw", "decode_capture", "replay_bench", "smoke_test"])]
+          conflicts_with_all = ["capture_raw", "decode_capture", "replay_bench", "smoke_test",
+                                "json_export", "pii_audit_log", "metrics_bind", "log_events"])]
     record_proxy: Option<replay::record_proxy::ProxyAddresses>,
 
     /// Write unredacted proxy traffic to this owner-only PNCAP file.
@@ -1102,6 +1103,29 @@ mod tests {
         );
         for flag in ["--record-wait", "--record-connections"] {
             assert!(Args::try_parse_from(["panopticon-agent", flag, "2"]).is_err());
+        }
+    }
+
+    #[test]
+    fn test_cli_record_proxy_rejects_live_export_switches() {
+        let base = [
+            "panopticon-agent",
+            "--record-proxy",
+            "127.0.0.1:8081=127.0.0.1:8080",
+            "--record-out",
+            "out.pncap",
+            "--privacy-mode",
+            "full",
+        ];
+        for options in [
+            &["--json-export", "out.jsonl"][..],
+            &["--pii-audit-log", "audit.jsonl"],
+            &["--metrics-bind", "127.0.0.1:9090"],
+            &["--log-events"],
+        ] {
+            let err = Args::try_parse_from(base.into_iter().chain(options.iter().copied()))
+                .expect_err(options[0]);
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
     }
 

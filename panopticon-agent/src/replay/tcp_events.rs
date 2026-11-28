@@ -2,7 +2,7 @@
 
 use panopticon_common::scope::{ROLE_CLIENT, STREAM_OFF_UNKNOWN};
 use panopticon_common::{
-    DataEvent, Direction, EventType, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_SYN,
+    DataEvent, Direction, EventType, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN,
 };
 
 pub(super) type Endpoint = (u32, u16);
@@ -66,12 +66,24 @@ impl TcpEvents {
         ]
     }
 
+    pub(super) fn rejected_handshake(&mut self) -> [DataEvent; 2] {
+        let syn = self.segment(true, TCP_FLAG_SYN, b"");
+        let mut reset = self.reset(false);
+        // A reset answering an initial SYN acknowledges it without a server sequence.
+        reset.tcp_seq = 0;
+        [syn, reset]
+    }
+
     pub(super) fn data(&mut self, client: bool, data: &[u8]) -> DataEvent {
         self.segment(client, TCP_FLAG_PSH | TCP_FLAG_ACK, data)
     }
 
     pub(super) fn fin(&mut self, client: bool) -> DataEvent {
         self.segment(client, TCP_FLAG_FIN | TCP_FLAG_ACK, b"")
+    }
+
+    pub(super) fn reset(&mut self, client: bool) -> DataEvent {
+        self.segment(client, TCP_FLAG_RST | TCP_FLAG_ACK, b"")
     }
 
     pub(super) fn ack(&mut self, client: bool) -> DataEvent {

@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use panopticon_common::{DataEvent, MAX_PAYLOAD_SIZE};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use super::CaptureWriter;
@@ -50,10 +51,29 @@ pub(crate) async fn run(
     connections: u32,
     wait: Duration,
 ) -> Result<()> {
+    let mut sigint =
+        signal(SignalKind::interrupt()).context("failed to register SIGINT handler")?;
+    let mut sigterm =
+        signal(SignalKind::terminate()).context("failed to register SIGTERM handler")?;
+    let shutdown = async {
+        let name = tokio::select! {
+            _ = sigint.recv() => "SIGINT",
+            _ = sigterm.recv() => "SIGTERM",
+        };
+        eprintln!("panopticon: {name} received, shutting down...");
+    };
     let listener = TcpListener::bind(addresses.listen)
         .await
         .with_context(|| format!("cannot listen on {}", addresses.listen))?;
-    record(listener, addresses.upstream, out, connections, wait).await
+    record(
+        listener,
+        addresses.upstream,
+        out,
+        connections,
+        wait,
+        shutdown,
+    )
+    .await
 }
 
 async fn record(
@@ -62,25 +82,56 @@ async fn record(
     out: &str,
     connections: u32,
     wait: Duration,
+    shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let mut capture = CaptureWriter::new(open_private(out, false)?, monotonic_now_ns())?;
-    let result = async {
+    let sessions = async {
         for n in 0..connections {
             let (client, peer) = timeout(wait, listener.accept())
                 .await
                 .with_context(|| format!("no client connected within --record-wait ({} s), after {n}/{connections} connections", wait.as_secs()))?
                 .context("accepting proxy client")?;
-            let server = timeout(IDLE, TcpStream::connect(upstream))
+            let events = TcpEvents::new(
+                u64::from(n) + 1,
+                endpoint(peer)?,
+                endpoint(upstream.into())?,
+            );
+            let mut connection = ConnectionCapture {
+                writer: &mut capture,
+                events,
+                closed: [false; 2],
+                last_fin_client: false,
+            };
+            let connected = timeout(IDLE, TcpStream::connect(upstream))
                 .await
-                .with_context(|| format!("timed out connecting to upstream {upstream}"))?
-                .with_context(|| format!("cannot connect to upstream {upstream}"))?;
-            let events = TcpEvents::new(u64::from(n) + 1, endpoint(peer)?, endpoint(server.peer_addr()?)?);
-            relay(client, server, &mut capture, events)
-                .await
-                .with_context(|| format!("recording proxy connection {peer} to {upstream}"))?;
+                .context("upstream connect timed out")
+                .and_then(|result| result.context("connecting to upstream"));
+            let transport_error = match connected {
+                Ok(server) => relay(client, server, connection)
+                    .await
+                    .context("writing proxy capture")?
+                    .map(anyhow::Error::new),
+                Err(error) => {
+                    for event in connection.events.rejected_handshake() {
+                        connection.write(event).context("writing proxy capture")?;
+                    }
+                    Some(error)
+                }
+            };
+            if let Some(error) = transport_error {
+                eprintln!("panopticon: proxy connection {peer} to {upstream}: {error:#}");
+            }
+            capture
+                .flush()
+                .with_context(|| format!("flushing capture {out}"))?;
         }
         Ok::<_, anyhow::Error>(())
-    }.await;
+    };
+    let result = tokio::select! {
+        biased;
+        () = shutdown => Ok(()),
+        result = sessions => result,
+    };
     let finish = capture
         .finish()
         .with_context(|| format!("finishing capture {out}"));
@@ -124,17 +175,9 @@ impl ConnectionCapture<'_> {
 async fn relay(
     mut client: TcpStream,
     mut server: TcpStream,
-    writer: &mut CaptureWriter<File>,
-    mut events: TcpEvents,
-) -> io::Result<()> {
-    let handshake = events.handshake();
-    let mut capture = ConnectionCapture {
-        writer,
-        events,
-        closed: [false; 2],
-        last_fin_client: false,
-    };
-    for event in handshake {
+    mut capture: ConnectionCapture<'_>,
+) -> io::Result<Option<io::Error>> {
+    for event in capture.events.handshake() {
         capture.write(event)?;
     }
 
@@ -148,8 +191,10 @@ async fn relay(
     };
     let transfer = async {
         tokio::try_join!(
-            copy_direction(client_read, server_write, |payload| progress(true, payload)),
-            copy_direction(server_read, client_write, |payload| progress(
+            copy_direction(client_read, server_write, true, |payload| progress(
+                true, payload
+            )),
+            copy_direction(server_read, client_write, false, |payload| progress(
                 false, payload
             )),
         )
@@ -163,41 +208,66 @@ async fn relay(
             }
         }
     };
-    tokio::select! {
-        result = transfer => { result?; }
-        _ = idle => {}
+    let result = tokio::select! {
+        result = transfer => result.map(|_| ()),
+        _ = idle => Ok(()),
+    };
+
+    let mut capture = capture.into_inner();
+    match result {
+        Err(CopyError::Capture(error)) => return Err(error),
+        Err(CopyError::Transport { client, error }) => {
+            let reset = capture.events.reset(client);
+            capture.write(reset)?;
+            return Ok(Some(error));
+        }
+        Ok(()) => {}
     }
 
     // On idle, cancel both copies and close any half still open in the transcript.
-    let mut capture = capture.into_inner();
     for client in [true, false] {
         if !capture.closed[usize::from(client)] {
             capture.progress(client, None)?;
         }
     }
     let ack = capture.events.ack(!capture.last_fin_client);
-    capture.write(ack)
+    capture.write(ack)?;
+    Ok(None)
+}
+
+enum CopyError {
+    Capture(io::Error),
+    Transport { client: bool, error: io::Error },
 }
 
 async fn copy_direction(
     mut from: impl AsyncRead + Unpin,
     mut to: impl AsyncWrite + Unpin,
+    from_client: bool,
     progress: impl Fn(Option<&[u8]>) -> io::Result<()>,
-) -> io::Result<()> {
+) -> Result<(), CopyError> {
+    let read_error = |error| CopyError::Transport {
+        client: from_client,
+        error,
+    };
+    let write_error = |error| CopyError::Transport {
+        client: !from_client,
+        error,
+    };
     let mut buffer = [0; MAX_PAYLOAD_SIZE];
     loop {
-        let n = from.read(&mut buffer).await?;
+        let n = from.read(&mut buffer).await.map_err(read_error)?;
         if n == 0 {
-            to.shutdown().await?;
-            return progress(None);
+            to.shutdown().await.map_err(write_error)?;
+            return progress(None).map_err(CopyError::Capture);
         }
         let mut pending = &buffer[..n];
         while !pending.is_empty() {
-            let written = to.write(pending).await?;
+            let written = to.write(pending).await.map_err(write_error)?;
             if written == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
+                return Err(write_error(io::ErrorKind::WriteZero.into()));
             }
-            progress(Some(&pending[..written]))?;
+            progress(Some(&pending[..written])).map_err(CopyError::Capture)?;
             pending = &pending[written..];
         }
     }

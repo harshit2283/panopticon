@@ -1,5 +1,10 @@
+use std::future::pending;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use panopticon_common::{TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN};
+use socket2::SockRef;
+use tokio::net::TcpSocket;
 
 use super::*;
 use crate::config::{AgentConfig, PrivacyGate, PrivacyMode};
@@ -119,7 +124,8 @@ async fn records_loopback_post_and_replays_redacted() {
                 upstream_v4,
                 out.to_str().unwrap(),
                 1,
-                Duration::from_secs(5)
+                Duration::from_secs(5),
+                pending(),
             )
         )
     })
@@ -151,5 +157,85 @@ async fn records_loopback_post_and_replays_redacted() {
             .all(|pair| pair[0].timestamp_ns <= pair[1].timestamp_ns)
     );
     assert_redacted_post(&events, &dir).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn transport_failures_end_only_the_current_connection() {
+    let dir = test_dir("transport-failures");
+    let out = dir.join("proxy.pncap");
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    // Reserve an upstream port without listening until the first connect fails.
+    let upstream = TcpSocket::new_v4().unwrap();
+    upstream.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let SocketAddr::V4(upstream_addr) = upstream.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let exercise = async {
+        let mut refused = TcpStream::connect(proxy_addr).await.unwrap();
+        assert_eq!(refused.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+        let (_, events) = read_capture_file(&out).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].tcp_flags, TCP_FLAG_SYN);
+        assert_eq!(events[1].tcp_flags, TCP_FLAG_RST | TCP_FLAG_ACK);
+        assert_eq!(events[1].src_port, upstream_addr.port());
+        assert_eq!(events[1].tcp_seq, 0);
+        assert_eq!(events[1].tcp_ack, events[0].tcp_seq + 1);
+
+        let upstream = upstream.listen(1).unwrap();
+        let mut reset = TcpStream::connect(proxy_addr).await.unwrap();
+        let reset_addr = reset.local_addr().unwrap();
+        let (mut server, _) = upstream.accept().await.unwrap();
+        reset.write_all(b"x").await.unwrap();
+        assert_eq!(server.read_u8().await.unwrap(), b'x');
+        SockRef::from(&reset)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(reset);
+        assert_eq!(server.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+        let (_, events) = read_capture_file(&out).unwrap();
+        let last = events.last().unwrap();
+        assert_eq!(last.socket_cookie, 2);
+        assert_eq!(last.tcp_flags, TCP_FLAG_RST | TCP_FLAG_ACK);
+        assert_eq!(last.src_port, reset_addr.port());
+        assert_eq!(last.tcp_seq, 101);
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let (mut server, _) = upstream.accept().await.unwrap();
+        client.shutdown().await.unwrap();
+        assert_eq!(server.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+        server.write_all(b"ok").await.unwrap();
+        server.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, b"ok");
+    };
+    let ((), recording) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            exercise,
+            record(
+                proxy,
+                upstream_addr,
+                out.to_str().unwrap(),
+                3,
+                Duration::from_secs(5),
+                pending()
+            )
+        )
+    })
+    .await
+    .expect("relay all three connections");
+    recording.unwrap();
+    let (_, events) = read_capture_file(&out).unwrap();
+    let third = events.iter().filter(|event| event.socket_cookie == 3);
+    assert_eq!(
+        third
+            .clone()
+            .filter(|event| event.tcp_flags & TCP_FLAG_FIN != 0)
+            .count(),
+        2
+    );
+    assert_eq!(third.last().unwrap().tcp_flags, TCP_FLAG_ACK);
     std::fs::remove_dir_all(dir).unwrap();
 }

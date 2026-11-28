@@ -98,7 +98,7 @@ Settings come from, in increasing priority: built-in defaults, a TOML file
 | `--capture-raw <FILE>` | Write every captured payload, unredacted and with TLS decrypted, to a binary capture file (§5.5). Needs `--privacy-mode full`. |
 | `--record-proxy <LISTEN=UPSTREAM>` | Relay and record TCP in a userspace proxy (§5.5). Takes two numeric IPv4 `address:port` endpoints and requires `--record-out` and privacy mode `full`. |
 | `--record-out <FILE>` | Write the unredacted proxy capture to an owner-only PNCAP file. Replaces an existing file when recording starts. |
-| `--record-connections <N>` | Record this many client connections before exiting (default `1`). |
+| `--record-connections <N>` | Exit after accepting this many client connections, including any failed sessions (default `1`). |
 | `--record-wait <SECS>` | Exit with an error if no client arrives while waiting for a connection (default `60` seconds). |
 | `--decode-capture <FILE>` | Print a raw capture file as JSON lines and exit. Needs no root, but needs `--privacy-mode full` (or `full` in the config file): the output is unredacted. |
 | `--decode-capture <FILE> --pcap <OUT>` | Convert a raw capture to a pcap file for Wireshark / tshark (§5.5) and exit. Also needs `--privacy-mode full`. |
@@ -1637,6 +1637,8 @@ reported, capture the raw bytes. This needs privacy mode `full` (§4.3):
 > plaintext. Anyone who can read the file, or the pcap made from it, can
 > read that traffic. The agent warns at startup whenever mode `full` is on,
 > and decoding a capture needs `--privacy-mode full` too.
+> On macOS, inherited directory ACLs can grant additional access to capture
+> and pcap files created with mode `0600`.
 
 ```bash
 sudo panopticon-agent --privacy-mode full --capture-raw /var/lib/panopticon/raw.pncap
@@ -1649,10 +1651,19 @@ panopticon-agent --privacy-mode full --decode-capture /var/lib/panopticon/raw.pn
 To capture traffic through a userspace TCP proxy, start the upstream service
 on `127.0.0.1:8080`, run the recorder, and point the client at `127.0.0.1:8081`.
 This mode loads no eBPF and needs no elevated privileges on these ports.
-It handles one connection at a time and closes it after 30 seconds without
-relay progress. The PNCAP holds the bytes forwarded between the client and
-upstream with generated TCP headers. TLS traffic remains encrypted. Replay
-on Linux in privacy mode `redacted` to write masked JSONL.
+It handles one connection at a time. With a responsive capture file, it
+closes the connection after 30 seconds without relay progress. An upstream
+connect failure or relay I/O error is logged and recorded as a generated
+reset before the proxy moves to the next connection.
+An accept timeout or capture-write error ends the run with an error. The
+recorder flushes the capture after each session. Ctrl-C or `SIGTERM` stops
+recording and exits successfully if the capture can be finished.
+
+The PNCAP holds the bytes forwarded between the client and upstream with
+generated TCP headers. TLS traffic remains encrypted. `--record-proxy`
+rejects `--json-export`, `--pii-audit-log`, `--metrics-bind`, and
+`--log-events`. Replay on Linux in privacy mode `redacted` to write masked
+JSONL.
 
 ```bash
 panopticon-agent --privacy-mode full --record-proxy 127.0.0.1:8081=127.0.0.1:8080 --record-out proxy.pncap
