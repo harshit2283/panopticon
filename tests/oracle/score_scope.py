@@ -41,8 +41,8 @@ Checks:
   tuples:TAG          the raw dump's tuples of TAG's connections, per view
                       (client: a local address in expect.json's
                       comma-separated client_ip) and direction,
-                      are exactly DIR/expect.json's (E: any port it does
-                      not name: the client's, possibly NAT-remapped)
+                      are exactly DIR/expect.json's (E: any port in that
+                      position: the client's, possibly NAT-remapped)
   drvok:TAG           DIR/TAG.out says the fixture finished ("OK")
   exit:nonzero        the agent did not start (DIR/agent.exit)
   info:TAG            report (never fails) how many TAG markers were exported
@@ -189,9 +189,13 @@ for c in sys.argv[2:]:
     elif kind == "tuples":
         want = json.loads(read("expect.json"))[arg]
         client = want.pop("client_ip").split(",")
-        # Every port the expectation does not name is the client's own, as
-        # bound or as NAT remapped it on a conntrack clash (ingress is seen
-        # after every translation, §2.3).
+        # An E in the expectation is the client's own port, as bound or as
+        # NAT remapped it (ingress is seen after every translation, §2.3).
+        # E is positional: a remapped port can be any number, a fixed one
+        # included (MASQUERADE --random-fully drew 8080 for a NodePort
+        # client), so a view's tuple keeps its port only where its
+        # expectation names one. A view the expectation lacks keeps every
+        # port the expectation names anywhere.
         fixed = {int(p) for v in want.values() for p in re.findall(r":(\d+)", v)}
         mark = ("B2M-%s-" % arg).encode()
         seen = {}
@@ -200,8 +204,12 @@ for c in sys.argv[2:]:
                 continue
             local = e["src"] if e["direction"] == "Egress" else e["dst"]
             view = "%s %s" % ("client" if local in client else "server", e["direction"])
-            fmt = lambda a, p: "%s:%s" % (a, p if p in fixed else "E")
-            seen.setdefault(view, set()).add(fmt(e["src"], e["src_port"]) + ">" + fmt(e["dst"], e["dst_port"]))
+            if view in want:
+                ends = [x.rsplit(":", 1)[1] for x in want[view].split(">")]
+                ports = [p if w != "E" else "E" for p, w in zip((e["src_port"], e["dst_port"]), ends)]
+            else:
+                ports = [p if p in fixed else "E" for p in (e["src_port"], e["dst_port"])]
+            seen.setdefault(view, set()).add("%s:%s>%s:%s" % (e["src"], ports[0], e["dst"], ports[1]))
         for view, t in sorted(want.items()):
             got = seen.pop(view, set())
             check(got == {t}, "%s %s: %s (want %s)" % (arg, view, sorted(got), t))
