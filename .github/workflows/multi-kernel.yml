@@ -60,7 +60,7 @@ jobs:
             note: "upstream 6.8 (Ubuntu 24.04 base)"
 
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     name: "Kernel ${{ matrix.kernel }} (${{ matrix.note }})"
 
     steps:

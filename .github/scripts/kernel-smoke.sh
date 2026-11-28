@@ -11,12 +11,22 @@
 #           matching REFUSE_RE (an unsupported kernel, e.g. 5.4), and must
 #           never report ready or export a record
 #
-# REFUSE_RE (env) is the refusal message the agent prints. Keep it in sync
-# with the agent's kernel-version check (scope_loader.rs / loader.rs).
+# REFUSE_RE (env): the refusals the agent prints on a kernel it cannot run
+# on, matched exactly. Each has the same text on main and on the
+# kernel-boundary fix branch; keep them in sync with:
+#   loader.rs `load_programs`  "kernel X.Y.Z has no BPF ring buffer: the agent
+#                               needs it ..."
+#   scope_loader.rs            "refusing to start: capture needs cgroup_skb
+#                               with sk_storage ..."
+#   scope_loader.rs            "kernel BTF (/sys/kernel/btf/vmlinux) is not
+#                               available"
+# READY_SECS (env, default 600): how long the agent may take to become ready
+# or to refuse. Under virtme-ng without KVM, startup is emulated and slow.
 set -uo pipefail
 AGENT=${1:?usage: kernel-smoke.sh AGENT load|refuse}
 EXPECT=${2:?usage: kernel-smoke.sh AGENT load|refuse}
-REFUSE_RE=${REFUSE_RE:-'kernel|verifier|BTF|not supported|unsupported|failed to load|program .* load'}
+REFUSE_RE=${REFUSE_RE:-'kernel [0-9]+\.[0-9]+\.[0-9]+ has no BPF ring buffer: the agent needs it|refusing to start: capture needs cgroup_skb with sk_storage|kernel BTF \(/sys/kernel/btf/vmlinux\) is not available'}
+READY_SECS=${READY_SECS:-600}
 PORT=18970
 MPORT=19970
 T=$(mktemp -d)
@@ -40,7 +50,7 @@ cleanup() {
 trap cleanup EXIT
 
 ready=0
-for _ in $(seq 240); do
+for _ in $(seq $((READY_SECS * 2))); do
   kill -0 "$AP" 2>/dev/null || break
   if curl -sf -o /dev/null "http://127.0.0.1:$MPORT/readyz"; then ready=1; break; fi
   sleep 0.5
@@ -51,14 +61,14 @@ if [[ $EXPECT == refuse ]]; then
     echo "FAIL: the agent reported ready on a kernel it must refuse"
     tail -20 "$T/agent.log"; exit 1
   fi
-  for _ in $(seq 60); do kill -0 "$AP" 2>/dev/null || break; sleep 0.5; done
+  for _ in $(seq $((READY_SECS * 2))); do kill -0 "$AP" 2>/dev/null || break; sleep 0.5; done
   if kill -0 "$AP" 2>/dev/null; then
     echo "FAIL: the agent neither became ready nor exited"; tail -20 "$T/agent.log"; exit 1
   fi
   wait "$AP"; rc=$?
   tail -20 "$T/agent.log"
   [[ $rc != 0 ]] || { echo "FAIL: the agent exited 0 on a kernel it must refuse"; exit 1; }
-  grep -Eiq "$REFUSE_RE" "$T/agent.log" || {
+  grep -Eq "$REFUSE_RE" "$T/agent.log" || {
     echo "FAIL: exit $rc, but no log line matches REFUSE_RE='$REFUSE_RE'"; exit 1; }
   [[ ! -s $T/agent.jsonl ]] || { echo "FAIL: records exported before the refusal"; exit 1; }
   echo "PASS: refused (exit $rc)"
