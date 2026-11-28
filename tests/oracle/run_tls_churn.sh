@@ -143,7 +143,14 @@ done
 KILLED=0
 for i in $(seq 1 "$N_GONE"); do
   C=$($DOCKER run --rm -d --network host "$IMG" /o server "127.0.0.1:$((21000 + i))")
-  [[ $("$OUT/killer/killer" "$AP" "$($DOCKER inspect -f '{{.State.Pid}}' "$C")") == killed ]] && KILLED=$((KILLED + 1))
+  # No attach began within the killer's 15 s (RHEL 8: the long-running
+  # container's landed inode covers this one): the server lives on, so
+  # end it here or the wait below never returns.
+  if [[ $("$OUT/killer/killer" "$AP" "$($DOCKER inspect -f '{{.State.Pid}}' "$C")") == killed ]]; then
+    KILLED=$((KILLED + 1))
+  else
+    $DOCKER kill "$C" >/dev/null 2>&1 || true
+  fi
   $DOCKER wait "$C" >/dev/null 2>&1 || true
   a=$(metric panopticon_tls_attached_files)
   ((a > MAX)) && MAX=$a
