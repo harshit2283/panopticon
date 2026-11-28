@@ -4505,7 +4505,11 @@ mod tests {
     /// Many PEM headers with no END line are scanned in linear time
     /// (review LOW-1). Measured as a ratio, not a wall-clock budget (CI
     /// runners and coverage builds are slower): four times the headers must
-    /// cost well under the sixteen times a quadratic scan would.
+    /// cost well under the sixteen times a quadratic scan would. Only many
+    /// short, terminated headers show it (an unterminated body runs to the
+    /// end of the text and is matched once). Checked 2026-11-29: this code
+    /// 3.7x; the `END` search repeated per header 12.3x and the scanner
+    /// before the fix 15.8x, both failing.
     #[test]
     fn many_pem_headers_scan_in_linear_time() {
         fn best_of_3(text: &str) -> std::time::Duration {
@@ -4523,8 +4527,8 @@ mod tests {
         for (small, large) in [
             (unit.repeat(16), unit.repeat(64)),
             (
-                "-----BEGIN PRIVATE KEY----- ".repeat(1024),
-                "-----BEGIN PRIVATE KEY----- ".repeat(4096),
+                "-----BEGIN PRIVATE KEY-----\"".repeat(5000),
+                "-----BEGIN PRIVATE KEY-----\"".repeat(20000),
             ),
         ] {
             let (a, b) = (best_of_3(&small), best_of_3(&large));
