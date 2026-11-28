@@ -18,7 +18,8 @@ Gates (MIN_RECALL):
             passing; zero is reported as KNOWN-NOT-CAPTURED
   v4mapped  IPv4 to an AF_INET6 listener (v4-mapped addresses): reported
             only (not gated); its expectation is not settled
-`test_score_k8s.py` checks these gates.
+A truncated final export line is tolerated and reported; any other line
+that is not JSON fails. `test_score_k8s.py` checks these gates.
 
 Usage: score_k8s.py TRUTH MIN_RECALL NS NODE=EXPORT NODE=EXPORT
 """
@@ -49,8 +50,17 @@ for node, path in nodes.items():
     except OSError as e:
         failures.append(f"{node}: no export ({e})")
         continue
-    for line in lines:
-        e = json.loads(line)
+    for i, line in enumerate(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            # Only a cut final line (an export stopped mid-write) is
+            # tolerated, and counted; anything else is a broken export.
+            if i == len(lines) - 1:
+                print(f"  {node}: final line truncated (ignored)")
+                continue
+            failures.append(f"{node}: line {i + 1} of {len(lines)} is not JSON")
+            break
         m = ID.search(e.get("path") or "")
         if m and m.group(1) in truth and e.get("protocol") == "http1":
             seen[m.group(1)].append(e)

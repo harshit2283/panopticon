@@ -2,7 +2,8 @@
 nodes, IPv6 absent, passes (IPv6 reported KNOWN-NOT-CAPTURED); one node's
 export missing its records fails; a record naming the wrong workload fails;
 a record with no workload names fails; an IPv6 record in an export fails
-("IPv6 is now captured"); a truth with no IPv4 request fails.
+("IPv6 is now captured"); a truth with no IPv4 request fails; a truncated
+final export line passes (reported), a broken line before the end fails.
 
 Usage: python3 -I test_score_k8s.py [SCORER]
 """
@@ -34,7 +35,7 @@ def run(truth, a, b):
         f.writelines("TRUTH " + json.dumps(t) + "\n" for t in truth)
     for name, recs in (("a", a), ("b", b)):
         with open(f"{d}/{name}.jsonl", "w") as f:
-            f.writelines(json.dumps(e) + "\n" for e in recs)
+            f.writelines((e if isinstance(e, str) else json.dumps(e)) + "\n" for e in recs)
     p = subprocess.run([sys.executable, "-I", SCORER, f"{d}/truth.log", "0.99", "k8sora",
                         f"node-a={d}/a.jsonl", f"node-b={d}/b.jsonl"], capture_output=True, text=True)
     return p.returncode, p.stdout + p.stderr
@@ -49,6 +50,8 @@ CASES = [
     ("no_names", TRUTH, v4, [rec(t, src=None, dst=None) for t in TRUTH if t["family"] == "ipv4"],
      "node-b: IPv4 attributed 0/50"),
     ("ipv6_captured", TRUTH, v4 + [rec(TRUTH[N])], v4, "IPv6 is now captured"),
+    ("truncated_last_line", TRUTH, v4 + ['{"protocol": "http1", "pa'], v4, None),
+    ("broken_middle_line", TRUTH, v4[:10] + ['{"protocol"'] + v4[10:], v4, "is not JSON"),
     ("no_ipv4_truth", [t for t in TRUTH if t["family"] != "ipv4"], [], [], "no IPv4 request"),
 ]
 failed = 0

@@ -59,14 +59,20 @@ helm --kube-context "$CTX" install panopticon "$ROOT/helm/panopticon" -n panopti
   --set image.repository=panopticon --set image.tag=kind-ci --set image.pullPolicy=Never \
   --set export.hostPath=/var/lib/panopticon --set privacy.mode=redacted --wait --timeout 300s
 k -n panopticon rollout status ds/panopticon --timeout 300s
-# Wait until every agent is ready (probes attached).
+# Every agent must be ready (probes attached) before traffic.
+ready=0
 for _ in $(seq 120); do
   ready=$(k -n panopticon get ds panopticon -o jsonpath='{.status.numberReady}')
   want=$(k -n panopticon get ds panopticon -o jsonpath='{.status.desiredNumberScheduled}')
   [[ $ready == "$want" && $ready -ge 3 ]] && break
+  ready=0
   sleep 2
 done
 k -n panopticon get pods -o wide
+if [[ $ready == 0 ]]; then
+  for p in $(k -n panopticon get pods -o name); do k -n panopticon logs "$p" --tail 20 || true; done
+  echo "FAIL: the agents did not all become ready within 240 s"; exit 1
+fi
 
 sed -e "s/SERVER_NODE/$SERVER_NODE/" -e "s/CLIENT_NODE/$CLIENT_NODE/" -e "s#IMAGE#$PY_IMAGE#" \
   "$HERE/workload.yaml" | k apply -f -
@@ -82,12 +88,18 @@ sed -e "s/SERVER_NODE/$SERVER_NODE/" -e "s/CLIENT_NODE/$CLIENT_NODE/" -e "s#IMAG
 k -n k8sora wait --for=condition=complete job/client --timeout 600s ||
   { k -n k8sora logs job/client | tail -20; echo "FAIL: the client job did not complete"; exit 1; }
 k -n k8sora logs job/client >"$OUT/truth.log"
-sleep 5 # the agents' export flushes
-for n in "$SERVER_NODE" "$CLIENT_NODE"; do
-  docker exec "$n" cat /var/lib/panopticon/events.jsonl >"$OUT/$n.jsonl" 2>/dev/null || : >"$OUT/$n.jsonl"
-done
+sleep 5
 for p in $(k -n panopticon get pods -o name); do
   k -n panopticon logs "$p" >"$OUT/$(basename "$p").log" 2>&1 || true
+done
+# Stop the agents (SIGTERM: each flushes and closes its export) before
+# reading the exports, so no file is read mid-write.
+k -n panopticon delete ds panopticon --wait=true --timeout 120s
+k -n panopticon wait --for=delete pod -l app.kubernetes.io/name=panopticon --timeout 120s ||
+  { echo "FAIL: the agents did not stop"; exit 1; }
+for n in "$SERVER_NODE" "$CLIENT_NODE"; do
+  docker exec "$n" cat /var/lib/panopticon/events.jsonl >"$OUT/$n.jsonl" ||
+    { echo "FAIL: no export on $n"; exit 1; }
 done
 echo "artifacts: $OUT"
 python3 -I "$HERE/score_k8s.py" "$OUT/truth.log" "$MIN_RECALL" k8sora \
