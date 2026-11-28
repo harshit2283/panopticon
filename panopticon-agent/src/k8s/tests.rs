@@ -860,3 +860,27 @@ fn test_ipv6_only_pods_are_counted() {
     assert_eq!(meta.ipv6_only_pods(), 1);
     assert_eq!(meta.pods().len(), 2);
 }
+
+/// L6: a list keeps at most `cap` objects plus the ones `keep_past_cap`
+/// selects past it, and counts the rest, across pages.
+#[tokio::test]
+async fn test_list_all_is_bounded_and_keeps_selected_past_the_cap() {
+    let (base, _state) = start_fake(fake_with_defaults()).await;
+    let client = ApiClient::plain_http(&base, None);
+    let (all, _, overflow) = client
+        .list_all::<model::Pod>("/api/v1/pods", None, usize::MAX, |_| false)
+        .await
+        .unwrap();
+    assert_eq!(overflow, 0);
+    let on = |p: &model::Pod, n: &str| p.spec.node_name.as_deref() == Some(n);
+    let w2 = all.iter().filter(|p| on(p, "worker-2")).count();
+    let (items, _, overflow) = client
+        .list_all::<model::Pod>("/api/v1/pods", None, 2, |p| on(p, "worker-2"))
+        .await
+        .unwrap();
+    let kept_past = items[2..].iter().filter(|p| on(p, "worker-2")).count();
+    assert_eq!(items.len(), 2 + kept_past);
+    assert!(items[2..].iter().all(|p| on(p, "worker-2")));
+    assert_eq!(items.len() as u64 + overflow, all.len() as u64);
+    assert_eq!(items.iter().filter(|p| on(p, "worker-2")).count(), w2);
+}

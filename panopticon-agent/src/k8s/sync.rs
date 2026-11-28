@@ -284,7 +284,8 @@ impl K8sMetadata {
                 let key = pod.key();
                 match pod.to_record().filter(|_| !deleted) {
                     Some(rec) => {
-                        store.upsert_pod(key, rec);
+                        let node = self.node.get().map(|n| &**n);
+                        store.upsert_pod_preferring(key, rec, node);
                     }
                     None => {
                         store.pods.remove(&key);

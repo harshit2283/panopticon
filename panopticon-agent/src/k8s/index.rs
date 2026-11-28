@@ -245,6 +245,34 @@ impl Store {
         true
     }
 
+    /// [`Self::upsert_pod`], except that at the cap a new pod of `node`
+    /// (this agent's) takes the place of another node's pod, the greatest
+    /// `namespace/name` (counted in `dropped`): `pod_filter` selects among
+    /// this node's pods, so a watch event must not lose one until the next
+    /// re-list.
+    pub fn upsert_pod_preferring(
+        &mut self,
+        key: String,
+        rec: PodRecord,
+        node: Option<&str>,
+    ) -> bool {
+        let local = node.is_some() && rec.node.as_deref() == node;
+        if local && self.pods.len() >= MAX_PODS && !self.pods.contains_key(&key) {
+            let victim = self
+                .pods
+                .iter()
+                .filter(|(_, p)| p.node.as_deref() != node)
+                .map(|(k, _)| k)
+                .max()
+                .cloned();
+            if let Some(v) = victim {
+                self.pods.remove(&v);
+                self.dropped += 1;
+            }
+        }
+        self.upsert_pod(key, rec)
+    }
+
     pub fn upsert_service(&mut self, key: String, rec: ServiceRecord) -> bool {
         if self.services.len() >= MAX_SERVICES && !self.services.contains_key(&key) {
             self.dropped += 1;
@@ -417,5 +445,27 @@ mod tests {
         }
         let mut under = vec![mk("a/x", "other")];
         assert_eq!(cap_order(&mut under, Some("me"), 2), 0);
+    }
+
+    /// L6: at the cap, a watch event for a new pod of this node replaces
+    /// another node's pod instead of being refused until the next re-list.
+    #[test]
+    fn test_store_cap_admits_local_pods_from_watch_events() {
+        let mut store = Store::default();
+        for i in 0..MAX_PODS {
+            let mut p = pod("ns", "p", "w", &[]);
+            p.node = Some(Arc::from("other"));
+            store.pods.insert(format!("ns/p{i:06}"), p);
+        }
+        let mut local = pod("ns", "mine", "w", &[]);
+        local.node = Some(Arc::from("me"));
+        let mut remote = local.clone();
+        remote.node = Some(Arc::from("other"));
+        assert!(!store.upsert_pod_preferring("ns/remote".into(), remote, Some("me")));
+        assert!(store.upsert_pod_preferring("ns/mine".into(), local, Some("me")));
+        assert_eq!(store.pods.len(), MAX_PODS);
+        assert!(store.pods.contains_key("ns/mine"));
+        assert!(!store.pods.contains_key(&format!("ns/p{:06}", MAX_PODS - 1)));
+        assert_eq!(store.dropped, 2);
     }
 }
