@@ -33,7 +33,8 @@ fuzz_target!(|data: &[u8]| {
     let Some((&sel, mut rest)) = data.split_first() else {
         return;
     };
-    let mut fsm = ProtocolFsmAdapter::new(PROTOCOLS[sel as usize % PROTOCOLS.len()]);
+    let topics = protocol::kafka::KafkaTopics::default();
+    let mut fsm = ProtocolFsmAdapter::new(PROTOCOLS[sel as usize % PROTOCOLS.len()], &topics);
     let mut ts = 1_000u64;
     while rest.len() >= 2 {
         let dir = if rest[0] & 1 == 0 {
