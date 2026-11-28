@@ -815,6 +815,13 @@ data. Known limits:
   credential name) is now exported with the rest of the field;
 - JWTs and AWS access key IDs are PII categories (§5.2), not credential
   forms: `full` mode exports them;
+- characters that only look like a credential name's letters
+  (homoglyphs: a Cyrillic `а` in `pаssword`, mathematical letters) are
+  not folded: only fullwidth forms, Latin diacritics and the scripts
+  listed below are;
+- encodings nested more than three deep (`%25252540`): both the
+  credential view and PII scanning decode at most three rounds of JSON
+  escapes, HTML references and percent-encoding;
 - encodings the agent does not decode: compressed bodies (gzip, deflate,
   compressed gRPC and Kafka batches), UTF-16 or UTF-32 text beyond plain
   ASCII, HTML named entities other than `&amp;` `&quot;` `&apos;` `&lt;`
@@ -859,11 +866,8 @@ also beside a credential that was masked before
   or ending in `_pass` or `_auth` (names of any length), or `IDENTIFIED`
   followed by `BY`, `WITH`, `VIA`, `AS` or `USING`;
 - one of the names `auth`, `pass`, `key`, `sig`, `session`,
-  `sessionid`, `session_id`, `sid`, `cookie`, `jwt`, `masteruser`, `otp`,
-  `pin`, `pw`, `psw`, `pswd`, a card's security code (`cvv`, `cvv2`, `cvc`,
-  `cvc2`, `csc`), or "password" where the word is short or common inside
-  other words (`senha`, `clave`, `parola`, `sifre`, `heslo`, `haslo`,
-  `jelszo`, `lozinka`) (`pwd` is in the first list: context anywhere), as the whole
+  `sessionid`, `session_id`, `sid`, `cookie`, `jwt`, `masteruser`, `otp`
+  or `pin` (`pwd` is in the first list: context anywhere), as the whole
   word or as one of its segments, used as a name: followed by `=` or
   `:`, a form or HTML field name (`name="pin"`, as in multipart form
   data), or an XML element (`<pin>`); in SQL also a column in a list or
@@ -919,8 +923,23 @@ also beside a credential that was masked before
   password, and a `#`, invalid there but pasted into connection strings,
   is read as part of it: `redis://:p#ss@cache` is masked), whatever
   follows the `@` (`postgres://user:pw@/db`, a Unix socket, is masked).
-  Userinfo is also looked for in the field as captured, where a `#` is
-  not a SQL comment marker (`admin:p#ss@db` is withheld).
+  Userinfo is also looked for in the field decoded with its `#` kept,
+  which is not a SQL comment marker there (`admin:p#ss@db` is withheld). A
+  `#` after a host with no `:` before it starts a fragment, not a
+  password (`https://docs.example.com#mailto:bob@example.com` is exported
+  as it is).
+
+Some names only mark a value, never a field: short forms of "password"
+(`pw`, `psw`, `pswd`), a card's security code (`cvv`, `cvv2`, `cvc`,
+`cvc2`, `csc`), and "password" where the word is short or common inside
+other words and names (`senha`, `clave`, `parola`, `sifre`, `heslo`,
+`haslo`, `jelszo`, `lozinka`). As the whole name of a query or form
+parameter or of a JSON member with a string, number, `true`, `false` or
+`null` value, or as its last segment after `_`, `-` or `.` or in brackets
+(`card_cvv`, `user[pw]`), its value becomes `<REDACTED>`
+(`{"cvv":"<REDACTED>"}`). Anywhere else they are not context: a field is
+never withheld for one (`<c ClaveProdServ="01010101"/>`,
+`{"pw":{"min":8}}` and `{"csc":["a"]}` are exported as they are).
 
 Names written in other characters are read folded too: fullwidth forms
 (`ｐａｓｓｗｏｒｄ`), Latin letters with diacritics (`contraseña`,
@@ -934,8 +953,9 @@ Some secrets are recognised by their shape alone, under any name or none,
 and masked wherever they are (a certain structure, as below, so also under
 `builtin = "names_only"`): the body of a PEM private key (`-----BEGIN …
 PRIVATE KEY-----`, also form-encoded, to its `END` line, which stays
-readable with the `BEGIN` line; cut off before it, to the end of the field
-or of the JSON string), and tokens with a vendor's fixed prefix: GitHub
+readable with the `BEGIN` line, whatever is between, such as PGP headers;
+cut off before it, to the end of the field or of the JSON string), and
+tokens with a vendor's fixed prefix: GitHub
 (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), GitLab
 (`glpat-`), Slack (`xoxb-`, `xoxp-`, …), Stripe secret and restricted keys
 and webhook secrets (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`,
@@ -943,8 +963,9 @@ and webhook secrets (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`,
 (`sk-proj-`, `sk-svcacct-`, `sk-admin-`, and `sk-` with 48 letters and
 digits) keys, npm (`npm_`), Hugging Face (`hf_`), SendGrid (`SG.`),
 Shopify (`shpat_`, …) and PyPI upload tokens. A token must stand alone (no
-letter, digit, `_` or `-` just before or after it); it becomes
-`<REDACTED>`.
+letter, digit, `_` or `-` just before or after it, in the field as
+captured or decoded: `%22ghp_…`, `\nghp_…` and `&#34;ghp_…` stand alone);
+it becomes `<REDACTED>`.
 
 A word from the first list is not context when it is a *bare name*: in
 one of the two allowlisted positions below, each only in a field of its

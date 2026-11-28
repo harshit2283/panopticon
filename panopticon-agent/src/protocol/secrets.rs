@@ -200,30 +200,31 @@ const NAMES: &[&str] = &[
     "masteruser",
     "otp",
     "pin",
-    // Short forms of "password".
-    "pw",
-    "psw",
-    "pswd",
-    // A card's security code.
-    "cvv",
-    "cvv2",
-    "cvc",
-    "cvc2",
-    "csc",
-    // "Password" in other languages, too short or too common inside other
-    // words to be a part: Portuguese (`senha`, inside `desenhar`),
-    // Spanish `clave`, Italian and Turkish `parola` / `sifre` (`şifre`
-    // folded), Czech and Polish (`hasło` folded), Hungarian (`jelszó`
-    // folded), Croatian and Serbian.
-    "senha",
-    "clave",
-    "parola",
-    "sifre",
-    "heslo",
-    "haslo",
-    "jelszo",
-    "lozinka",
 ];
+
+/// Names whose scalar value is masked in a certain structure (a form
+/// parameter, a scalar JSON member), and nothing more: too short or too
+/// common in other words and names to be context (`ClaveProdServ`, a CFDI
+/// attribute; `{"pw":{"min":8}}`, a password policy), so a field is never
+/// withheld for one. Matched as the whole name, case folded, or as its last
+/// segment after `_`, `-` or `.`, or in brackets (`card_cvv`, `user[pw]`).
+/// Short forms of "password", a card's security code (CVV, CVC, CSC: PCI
+/// sensitive data), and "password" in Portuguese (`senha`, inside
+/// `desenhar`), Spanish (`clave`), Italian (`parola`), Turkish (`sifre`,
+/// `şifre` folded), Czech and Polish (`heslo`, `hasło` folded), Hungarian
+/// (`jelszó` folded), Croatian and Serbian (`lozinka`).
+const VALUE_NAMES: &[&str] = &[
+    "pw", "psw", "pswd", "cvv", "cvv2", "cvc", "cvc2", "csc", "senha", "clave", "parola", "sifre",
+    "heslo", "haslo", "jelszo", "lozinka",
+];
+
+/// Whether the name `n` (normalised: decoded, case folded, `-` and `.`
+/// read as `_`) is a name of [`VALUE_NAMES`]: whole, or its last segment.
+fn names_a_value(n: &str) -> bool {
+    let n = n.strip_suffix(']').unwrap_or(n);
+    let last = n.rsplit(['_', '[']).next().unwrap_or_default();
+    VALUE_NAMES.contains(&last)
+}
 
 /// Whether a string read as segments (a Redis argument: no free text
 /// around it to show a short name is used as a name) names a credential.
@@ -457,8 +458,8 @@ fn strong_word(w: &str) -> bool {
 /// none of them (lowercase) has no word-based context.
 const HINTS: &[&str] = &[
     "pass", "pwd", "secret", "token", "key", "auth", "cred", "sig", "sess", "sid", "cookie", "jwt",
-    "csrf", "xsrf", "bearer", "assert", "master", "otp", "pin", "identif", "pw", "psw", "cvv",
-    "cvc", "csc", "securit", "kennw", "wachtw", "contrase", "losen", "salasana", "adgang", "senha",
+    "csrf", "xsrf", "bearer", "assert", "master", "otp", "pin", "identif", "securit", "kennw",
+    "wachtw", "contrase", "losen", "salasana", "adgang", "pw", "psw", "cvv", "cvc", "csc", "senha",
     "clave", "parola", "sifre", "heslo", "haslo", "jelszo", "lozinka",
 ];
 
@@ -1932,13 +1933,7 @@ fn authority_userinfo(b: &[u8]) -> bool {
     while let Some(o) = b[from..].windows(2).position(|w| w == b"//") {
         let a = from + o + 2;
         from = a;
-        let e = b[a..]
-            .iter()
-            .position(|&c| {
-                c.is_ascii_whitespace()
-                    || matches!(c, b'/' | b'?' | b'"' | b'\'' | b'`' | b'<' | b'>' | b'\\')
-            })
-            .map_or(b.len(), |p| a + p);
+        let e = authority_end(b, a);
         // No host needed: `postgres://u:pw@/db` (a Unix socket) has a
         // password too, and [`authorities`] masks it.
         if let Some(at) = b[a..e].iter().rposition(|&c| c == b'@').map(|p| a + p)
@@ -1948,6 +1943,25 @@ fn authority_userinfo(b: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Where the `//` authority starting at `a` ends: at `/`, `?`, whitespace,
+/// a quote or `<>\`; and at a `#` unless a `:` comes before it, which
+/// may start a password holding it (`redis://:p#ss@cache`), while a
+/// fragment after a host is no userinfo
+/// (`https://docs.example.com#mailto:bob@example.com`).
+fn authority_end(b: &[u8], a: usize) -> usize {
+    let e = b[a..]
+        .iter()
+        .position(|&c| {
+            c.is_ascii_whitespace()
+                || matches!(c, b'/' | b'?' | b'"' | b'\'' | b'`' | b'<' | b'>' | b'\\')
+        })
+        .map_or(b.len(), |p| a + p);
+    match b[a..e].iter().position(|&c| c == b'#').map(|p| a + p) {
+        Some(h) if !b[a..h].contains(&b':') => h,
+        _ => e,
+    }
 }
 
 /// `user:password@host` without a `//`: a `:` then `@` and a host
@@ -2022,7 +2036,7 @@ macro_rules! pem_space {
 /// before or after it.
 static SHAPED_SECRETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(concat!(
-        r"-----BEGIN",
+        r"(?P<begin>-----BEGIN",
         pem_space!(),
         r"(?:[A-Z0-9]|",
         pem_space!(),
@@ -2030,9 +2044,7 @@ static SHAPED_SECRETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::
         pem_space!(),
         r"KEY(?:",
         pem_space!(),
-        r"BLOCK)?-----(?:(?P<pem>(?s:.*?))-----END(?:[A-Z0-9]|",
-        pem_space!(),
-        r"){0,60}-----|(?P<cut>[A-Za-z0-9+/=\s\\:,%.-]*))",
+        r"BLOCK)?-----)",
         r"|(?P<tok>gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255}",
         r"|glpat-[A-Za-z0-9_-]{20,}|xox[abeposr]-[A-Za-z0-9-]{10,}",
         r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9]{24,}",
@@ -2045,29 +2057,85 @@ static SHAPED_SECRETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::
     .expect("SHAPED_SECRETS is a constant pattern")
 });
 
-/// [`SHAPED_SECRETS`] in `text`: each value masked (a private key's body,
-/// a token whole) and removed for the residual check.
+/// [`SHAPED_SECRETS`] in `text` as captured and in each of its decoded
+/// views ([`crate::pii::decode::views`]), each placed on the bytes of
+/// `text` it was decoded from: a token after an escape stands alone in the
+/// view (`%22ghp_…`, `\nghp_…`). Each value is masked (a private key's
+/// body, a token whole) and removed for the residual check.
 fn shaped_secrets(text: &str, mask: &mut Spans, delete: &mut Spans) {
+    shaped_in(text, &mut |m, d| {
+        mask.push(m);
+        delete.push(d);
+    });
+    for v in crate::pii::decode::views(text) {
+        shaped_in(&v.text, &mut |m, d| {
+            mask.push(v.source(m.0, m.1));
+            delete.push(v.source(d.0, d.1));
+        });
+    }
+}
+
+/// What a PEM body cut off before its `END` line can hold: base64, line
+/// breaks as captured or escaped (`\n`, `%0A`, `&#xD;`), header lines.
+fn pem_body(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || b"+/=\\:,%.-&#;".contains(&c)
+}
+
+/// [`shaped_secrets`] on one text: `found(mask, delete)` for each value
+/// (non-empty spans). Linear: the next `END` line is looked for once, not
+/// again for each `BEGIN` line before it.
+fn shaped_in(text: &str, found: &mut dyn FnMut((usize, usize), (usize, usize))) {
     let b = text.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+    // The first `-----END` at or after a position searched from, or None
+    // when there is none past it.
+    let mut next_end: Option<(usize, Option<usize>)> = None;
     let mut at = 0;
     while let Some(c) = SHAPED_SECRETS.captures_at(text, at) {
-        let whole = c.get(0).expect("group 0");
-        at = whole.end().max(whole.start() + 1);
-        if let Some(pem) = c.name("pem").or_else(|| c.name("cut")) {
-            if !pem.is_empty() {
-                mask.push((pem.start(), pem.end()));
-                delete.push((whole.start(), whole.end()));
+        if let Some(begin) = c.name("begin") {
+            let after = begin.end();
+            let end = match next_end {
+                Some((_, Some(e))) if e >= after => Some(e),
+                Some((from, None)) if from <= after => None,
+                _ => {
+                    let e = text[after..].find("-----END").map(|p| after + p);
+                    next_end = Some((after, e));
+                    e
+                }
+            };
+            let (body_end, clause_end) = match end {
+                Some(e) => {
+                    // The END line: to its closing dashes, within 80 bytes.
+                    let tail = &b[e + 8..(e + 88).min(b.len())];
+                    let close = tail
+                        .windows(5)
+                        .position(|w| w == b"-----")
+                        .map_or(e + 8, |p| e + 8 + p + 5);
+                    (e, close)
+                }
+                None => {
+                    let k = b[after..]
+                        .iter()
+                        .position(|&c| !pem_body(c))
+                        .map_or(b.len(), |p| after + p);
+                    (k, k)
+                }
+            };
+            if body_end > after {
+                found((after, body_end), (begin.start(), clause_end));
             }
+            at = clause_end.max(after);
         } else if let Some(tok) = c.name("tok") {
+            at = tok.end();
             let alone = (tok.start() == 0 || !word(b[tok.start() - 1]))
                 && b.get(tok.end()).is_none_or(|&c| !word(c));
             if alone {
-                mask.push((tok.start(), tok.end()));
-                delete.push((tok.start(), tok.end()));
+                found((tok.start(), tok.end()), (tok.start(), tok.end()));
             } else {
                 at = tok.start() + 1;
             }
+        } else {
+            break;
         }
     }
 }
@@ -2089,7 +2157,7 @@ fn plain_credential_name(raw: &str) -> bool {
     !n.is_empty()
         && n.bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'[' | b']'))
-        && is_credential_name(raw)
+        && (is_credential_name(raw) || names_a_value(&n))
 }
 
 /// `name=value` at the start or after `?` / `&`; the value runs to `&` or
@@ -2229,13 +2297,7 @@ fn authorities(b: &[u8], mask: &mut Spans, delete: &mut Spans) {
     while let Some(o) = b[from..].windows(2).position(|w| w == b"//") {
         let a = from + o + 2;
         from = a;
-        let e = b[a..]
-            .iter()
-            .position(|&c| {
-                c.is_ascii_whitespace()
-                    || matches!(c, b'/' | b'?' | b'"' | b'\'' | b'<' | b'>' | b'\\')
-            })
-            .map_or(b.len(), |p| a + p);
+        let e = authority_end(b, a);
         if let Some(at) = b[a..e].iter().rposition(|&c| c == b'@').map(|p| a + p)
             && let Some(colon) = b[a..at].iter().position(|&c| c == b':').map(|p| a + p)
         {
@@ -4122,6 +4184,9 @@ mod tests {
     #[test]
     fn non_ascii_text_is_cut_on_char_boundaries() {
         assert_eq!(p("naïve=é&password=ü€x&ß"), "naïve=é&password=<REDACTED>&ß");
+        // `pässword` folds to `password`: more context than the field
+        // shows, so it is withheld whole ([`fold`]).
+        assert_eq!(p("pässword=é&password=ü€x&ß"), FIELD_WITHHELD);
         assert_eq!(p("€ db://ü:é@h"), "€ db://ü:<REDACTED>@h");
         assert_eq!(p("\\ud83d\\ude00 token"), FIELD_WITHHELD);
     }
@@ -4350,6 +4415,31 @@ mod tests {
         ] {
             assert_eq!(p(&input), want, "{input}");
         }
+        // After an escape, in the decoded view (review MEDIUM-1).
+        for (input, want) in [
+            (
+                format!("payload=%7B%22v%22%3A%22{ghp}%22%7D"),
+                format!("payload=%7B%22v%22%3A%22{R}%22%7D"),
+            ),
+            (format!("q=deploy%20{ghp}"), format!("q=deploy%20{R}")),
+            (
+                format!(r#"{{"m":"line\n{ghp}"}}"#),
+                format!(r#"{{"m":"line\n{R}"}}"#),
+            ),
+            (
+                format!(r#"{{"m":"\"{ghp}\""}}"#),
+                format!(r#"{{"m":"\"{R}\""}}"#),
+            ),
+            (format!("x &#34;{ghp}&#34; y"), format!("x &#34;{R}&#34; y")),
+            // HTML line ends in a PEM cut off before its END line
+            // (review MEDIUM-2).
+            (
+                "<k>-----BEGIN RSA PRIVATE KEY-----&#xD;&#xA;MIIEow&#xD;&#xA;AKCAQ".into(),
+                format!("<k>-----BEGIN RSA PRIVATE KEY-----{R}"),
+            ),
+        ] {
+            assert_eq!(p(&input), want, "{input}");
+        }
         // Not alone: part of a longer word.
         for input in [
             format!("x{ghp}"),
@@ -4365,23 +4455,15 @@ mod tests {
     #[test]
     fn security_codes_and_password_names_are_credential_names() {
         const R: &str = REDACTED_CREDENTIAL;
+        // Parts: credential names anywhere.
         for name in [
-            "cvv",
-            "cvc",
-            "cvv2",
-            "csc",
             "security_code",
             "securityCode",
-            "pw",
-            "psw",
-            "pswd",
             "passwort",
             "kennwort",
-            "senha",
             "contrasena",
             "mot_de_passe",
             "wachtwoord",
-            "clave",
         ] {
             assert!(is_credential_name(name), "{name}");
             assert_eq!(
@@ -4390,15 +4472,51 @@ mod tests {
             );
             assert_eq!(p(&format!("{name}=731&q=1")), format!("{name}={R}&q=1"));
         }
-        // Inside other words, or not used as a name.
+        // Value names: a scalar value masked, nothing more.
+        for name in [
+            "cvv", "cvc", "cvv2", "csc", "pw", "psw", "pswd", "senha", "clave", "parola",
+            "card_cvv", "user[pw]", "CVV",
+        ] {
+            assert!(!is_credential_name(name), "{name}");
+            assert_eq!(
+                p(&format!(r#"{{"{name}":"731","x":1}}"#)),
+                format!(r#"{{"{name}":"{R}","x":1}}"#)
+            );
+            assert_eq!(p(&format!("{name}=731&q=1")), format!("{name}={R}&q=1"));
+        }
+        // Kept: inside other words or names, not used as a name, or under
+        // a container value (review MEDIUM-3).
         for t in [
             "desenhar o mapa",
             "the CVV is on the back",
             "pwa install",
             "newsweek",
+            r#"<c ClaveProdServ="01010101" Cantidad="1"/>"#,
+            r#"{"clave":{"id":1}}"#,
+            r#"{"csc":["a"]}"#,
+            r#"{"parola":["ciao"]}"#,
+            r#"{"pw":{"min":8}}"#,
+            "clave: 1234 pw: x",
         ] {
             assert_eq!(p(t), t);
         }
+    }
+
+    /// Many PEM headers with no END line are scanned in linear time
+    /// (review LOW-1).
+    #[test]
+    fn many_pem_headers_scan_in_linear_time() {
+        let unit = format!("-----BEGIN PRIVATE KEY-----{}\"", "x".repeat(8 * 1024));
+        let text = unit.repeat(64);
+        let t = std::time::Instant::now();
+        let out = p(&text);
+        let took = t.elapsed();
+        assert!(!out.contains("xxxx"));
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+        let text = "-----BEGIN PRIVATE KEY----- ".repeat(4096);
+        let t = std::time::Instant::now();
+        let _ = p(&text);
+        assert!(t.elapsed() < std::time::Duration::from_millis(500));
     }
 
     /// Audit M-8: a `#` in a URL password.
@@ -4416,6 +4534,13 @@ mod tests {
         assert_eq!(p("admin:p#ss@db.internal"), FIELD_WITHHELD);
         // A fragment with no userinfo is no password.
         assert_eq!(p("https://example.com/a#b@c"), "https://example.com/a#b@c");
+        // A fragment after the host is no userinfo (review LOW-3).
+        for t in [
+            "https://docs.example.com#mailto:bob@example.com",
+            "see https://docs.example.com#a@b ok",
+        ] {
+            assert_eq!(p(t), t);
+        }
         // A time then an address, with no password: as before.
         for t in [
             "note=Meeting+at+10:30+with+bob@example.com",
@@ -4440,7 +4565,8 @@ mod tests {
             "hasło",
             "密码",
         ] {
-            assert!(is_credential_name(name), "{name}");
+            // `hasło` folds to a value name: masked as a value, no header name.
+            assert!(is_credential_name(name) || name == "hasło", "{name}");
             assert_eq!(p(&format!("{name}=hunter2")), FIELD_WITHHELD, "{name}");
             assert_eq!(
                 p(&format!(r#"{{"{name}":"hunter2"}}"#)),

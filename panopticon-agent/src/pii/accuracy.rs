@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use panopticon_common::Direction;
 
-use super::{PiiEngine, decode, is_credential_header};
+use super::{PiiEngine, is_credential_header};
 use crate::config::PiiConfig;
 use crate::protocol::{L7Message, Protocol};
 
@@ -44,6 +44,25 @@ fn label_of(category: super::PiiCategory) -> String {
     } else {
         s
     }
+}
+
+/// For each byte of `text` percent-decoded once (`%XX`, `+`), where in
+/// `text` it came from: how `gen_corpus.py` decoded the query strings its
+/// labels refer to. Written apart from the agent's decoder
+/// (`pii::decode`), which is under test.
+fn decoded_starts(text: &str) -> Vec<usize> {
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        out.push(i);
+        let escape = b[i] == b'%'
+            && i + 2 < b.len()
+            && b[i + 1].is_ascii_hexdigit()
+            && b[i + 2].is_ascii_hexdigit();
+        i += if escape { 3 } else { 1 };
+    }
+    out
 }
 
 #[derive(Default)]
@@ -159,9 +178,16 @@ fn score_file(path: &str) -> Score {
             "path" => {
                 // Path labels are on the percent-decoded query: placed on
                 // the bytes they were decoded from.
-                let view = decode::percent_view(&sample.text);
+                let starts = decoded_starts(&sample.text);
                 for l in &mut sample.labels {
-                    (l.start, l.end) = view.source(l.start, l.end);
+                    // The end: just past the last decoded byte's source.
+                    let last = starts[l.end - 1];
+                    let width = if sample.text.as_bytes()[last] == b'%' {
+                        3
+                    } else {
+                        1
+                    };
+                    (l.start, l.end) = (starts[l.start], last + width);
                 }
                 msg.path = Some(sample.text.clone());
                 sample.text.clone()

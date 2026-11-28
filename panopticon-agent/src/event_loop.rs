@@ -1710,26 +1710,33 @@ fn scan_with_body_cap(
 const SPLIT_GROUPS_BACK: usize = 64;
 
 /// Cut `text` to at most `max` bytes; when the cut falls inside a token
-/// (letters, digits and `-._@+%`, and `\&#;` so that a JSON escape or an
-/// HTML reference inside a value does not end it), drop that token's head
-/// too. When the cut falls inside a spaced number (inside a group, or at
-/// the space before the next group: `4111 1111 111`, `4111 1111 1111|`,
-/// `+91 98765|`), also drop the groups before it: each one with a digit,
-/// joined by a space, back to [`SPLIT_GROUPS_BACK`] bytes before the cut.
+/// (letters, digits and `-._@+%`), drop that token's head too. Within
+/// [`SPLIT_GROUPS_BACK`] bytes of the cut, `\&#;` are token characters as
+/// well, so that a JSON escape or an HTML reference inside a value does
+/// not end it (`carol\u0040exa…`, `erin&#64;exa…`), without a text of entities
+/// (`a&amp;b&amp;…`) reading as one token to drop. When the cut falls
+/// inside a spaced number (inside a group, or at the space before the
+/// next group: `4111 1111 111`, `4111 1111 1111|`, `+91 98765|`), also
+/// drop the groups before it: each one with a digit, joined by a space,
+/// back to [`SPLIT_GROUPS_BACK`] bytes before the cut.
 fn cut_partial_token(text: &mut String, max: usize) {
     if text.len() <= max {
         return;
     }
-    let is_token = |c: char| c.is_alphanumeric() || "-._@+%\\&#;".contains(c);
+    let cut = crate::protocol::truncate_utf8(text, max).len();
+    let is_token = |c: char, i: usize| {
+        c.is_alphanumeric()
+            || "-._@+%".contains(c)
+            || "\\&#;".contains(c) && cut.saturating_sub(i) <= SPLIT_GROUPS_BACK
+    };
     let token_start = |head: &str| {
         head.char_indices()
             .rev()
-            .find(|&(_, c)| !is_token(c))
+            .find(|&(i, c)| !is_token(c, i))
             .map_or(0, |(i, c)| i + c.len_utf8())
     };
-    let cut = crate::protocol::truncate_utf8(text, max).len();
     let rest = &text[cut..];
-    let inside = rest.chars().next().is_some_and(is_token);
+    let inside = rest.chars().next().is_some_and(|c| is_token(c, cut));
     // The next group of a spaced number starts just after the cut.
     let before_group = rest
         .strip_prefix(' ')
@@ -4025,6 +4032,27 @@ mod privacy_leak_tests {
             let mut m = msg();
             m.payload_text = Some(format!("log: deploy with {} done", VENDOR[0]));
             assert_absent(&export(m), &[VENDOR[0]]);
+            // After an escape (review MEDIUM-1), in bodies and headers.
+            let t = VENDOR[0];
+            for body in [
+                format!("payload=%7B%22v%22%3A%22{t}%22%7D"),
+                format!("q=deploy%20{t}"),
+                format!(r#"{{"m":"line\n{t}"}}"#),
+                format!(r#"{{"m":"\"{t}\""}}"#),
+            ] {
+                let mut m = msg();
+                m.request_text = Some(body.clone());
+                assert_absent(&export(m), &[t]);
+                let mut m = msg();
+                m.headers = vec![("x-note".into(), body)];
+                assert_absent(&export(m), &[t]);
+            }
+            // A PEM with HTML line ends and no END line (review MEDIUM-2).
+            let mut m = msg();
+            m.payload_text = Some(
+                "-----BEGIN RSA PRIVATE KEY-----&#xD;&#xA;MIIEowIBAAK&#xD;&#xA;CAQEAu1".into(),
+            );
+            assert_absent(&export(m), &["MIIEow", "CAQEAu1"]);
         }
     }
 
@@ -4070,6 +4098,17 @@ mod privacy_leak_tests {
         let mut m = msg();
         m.payload_text = Some(body);
         assert_absent(&redacted(m), &["4111 1111", "4111 111"]);
+    }
+
+    /// A text of HTML entities with no space is not one token to drop at
+    /// the cut (review LOW-2): at most the partial token and 64 bytes go.
+    #[test]
+    fn body_cap_keeps_entity_text_before_the_cut() {
+        let mut m = msg();
+        m.payload_text = Some("a&amp;b".repeat(800));
+        scan_with_body_cap(&mut m, 4096, |_| None);
+        let n = m.payload_text.as_deref().unwrap().len();
+        assert!((4096 - 70..=4096).contains(&n), "{n}");
     }
 
     /// Every cut of the pre-scan cap across a value, inside a group or at
