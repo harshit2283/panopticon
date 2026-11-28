@@ -74,8 +74,7 @@ pub const RELEASE_AFTER_SCANS: u32 = 2;
 /// `panopticon_tls_*` metrics: numbers only.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AttachCounts {
-    /// Attaches kept now, and the probes believed attached: theirs, plus
-    /// those whose detach failed ([`Self::detach_failed`]).
+    /// Attaches kept now, and their probes.
     pub attaches: usize,
     pub probes: usize,
     /// Attaches released ([`Attached::release_unused`]).
@@ -86,9 +85,30 @@ pub struct AttachCounts {
     pub refused_full: u64,
     /// Go retry records dropped at [`MAX_GO_RETRIES`] ([`GoRetry`]).
     pub retry_evicted: u64,
-    /// Probes of released attaches whose detach failed: they may still be
-    /// attached, and stay counted in [`Self::probes`].
+    /// Probes of released attaches whose detach found no link (already
+    /// gone: a detach cannot fail otherwise, tls_links.rs
+    /// `detach_tls_links`).
     pub detach_failed: u64,
+    /// Attaches released because their file's contents changed (size or
+    /// mtime) since the attach: their offsets were read from the old
+    /// contents. The scan attaches the new contents afresh.
+    pub changed: u64,
+}
+
+/// What the release rule asks of an attach's file (tls_links.rs
+/// `TlsLinks::state`): whether it still has a name, and whether its
+/// contents changed since the attach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileState {
+    pub linked: bool,
+    pub changed: bool,
+}
+
+impl FileState {
+    pub const UNCHANGED: FileState = FileState {
+        linked: true,
+        changed: false,
+    };
 }
 
 /// What a full scan saw of every live process, for
@@ -102,7 +122,11 @@ pub struct Scan {
     /// agent could not open or examine, and processes in a root it cannot
     /// use included.
     pub mapped: std::collections::HashSet<MappedId>,
-    /// The mount namespace of every process ([`mount_namespace`]).
+    /// Every filesystem mounted in some live process's mount namespace:
+    /// the `major:minor` of each `/proc/<pid>/mountinfo` line, read once
+    /// per mount namespace ([`mountinfo_devs`]).
+    pub mounted: std::collections::HashSet<u64>,
+    /// The mount namespaces whose mountinfo was read.
     pub namespaces: std::collections::HashSet<u64>,
 }
 
@@ -111,8 +135,8 @@ pub struct Scan {
 struct AttachRecord<L> {
     /// The inode it was proven to land on ([`Attach::landed`]).
     landed: Option<LandedKey>,
-    /// [`Attach::ns`].
-    ns: Option<u64>,
+    /// [`Attach::fs`].
+    fs: Option<u64>,
     probes: usize,
     links: L,
     /// Consecutive scans in which it was found unusable.
@@ -161,10 +185,9 @@ impl<L> Attached<L> {
         self.counts
     }
 
-    /// Count `n` probes of a released attach whose detach failed.
+    /// Count `n` probes of a released attach whose detach found no link.
     pub fn detach_failed(&mut self, n: usize) {
         self.counts.detach_failed += n as u64;
-        self.counts.probes += n;
     }
 
     fn full(&self) -> bool {
@@ -182,7 +205,7 @@ impl<L> Attached<L> {
             id,
             AttachRecord {
                 landed,
-                ns: done.ns,
+                fs: done.fs,
                 probes: done.probes,
                 links: done.links,
                 unused: 0,
@@ -193,47 +216,56 @@ impl<L> Attached<L> {
     }
 
     /// After a full scan ([`Scan`]): the links of every attach found
-    /// unusable in [`RELEASE_AFTER_SCANS`] scans in a row, for the caller
-    /// to detach. Its key is forgotten with it, so a process that maps the
-    /// file later attaches it again. Go retry records of files no examined
-    /// process maps are dropped too.
+    /// unusable in [`RELEASE_AFTER_SCANS`] scans in a row, and of every
+    /// attach whose file's contents changed, for the caller to detach. Its
+    /// key is forgotten with it, so a process that maps the file later
+    /// attaches it again. Go retry records of files no examined process
+    /// maps are dropped too.
     ///
     /// Not being mapped is no evidence: a file only short-lived processes
     /// load (a host `libssl` of cron jobs) stays attached for their next
     /// run. An attach is kept while any of these holds:
-    /// - a target has its key, or (no attach cookies) a target's process
-    ///   maps the inode it was proven to land on;
-    /// - the mount namespace of the process it was attached for still has
-    ///   a process, and the file it was attached through is still linked
-    ///   (`still_linked`): a host file on disk stays attached for the
-    ///   agent's life, as does a container's while the container runs;
-    /// - some process maps the device and inode its own target mapped
-    ///   (deleted mappings included: a library replaced by an update, a Go
-    ///   binary replaced while its old processes drain), unless an attach
-    ///   kept by the rules above is an equivalent copy of it (the same
-    ///   mapping and file but for its device; where maps show one image
-    ///   layer inode for every container of the image, RHEL, the copies of
-    ///   containers that ended go while a live container's attach serves
-    ///   that inode).
+    /// 1. a target has its key, or (no attach cookies) a target's process
+    ///    maps the inode it was proven to land on;
+    /// 2. the filesystem its file lives on ([`Attach::fs`]) is mounted in
+    ///    some live process's mount namespace, and the file is still
+    ///    linked: a host file on disk stays attached for the agent's life,
+    ///    whichever process it was attached for; a container's while its
+    ///    root overlay is mounted (the container runs). The attach keeps
+    ///    the file open, which pins that filesystem, so its device number
+    ///    cannot be reused by another while the attach is kept;
+    /// 3. some process maps the device and inode its own target mapped
+    ///    (deleted mappings included: a library replaced by an update, a Go
+    ///    binary replaced while its old processes drain), unless an attach
+    ///    kept by 1 or 2 is an equivalent copy of it (the same mapping and
+    ///    file but for its device; where maps show one image layer inode
+    ///    for every container of the image, RHEL, the copies of containers
+    ///    that ended go while a live container's attach serves that inode).
     ///
-    /// So an attach is released when its container (mount namespace) has
-    /// ended, or its file was unlinked, and no process maps it. An attach
-    /// whose mount namespace is unknown is kept while its file is linked.
+    /// An attach whose filesystem is unknown is kept while its file is
+    /// linked. Whatever holds, an attach whose file's contents changed
+    /// (size or mtime: rewritten in place) is released at once: its
+    /// probes are at offsets of the old contents.
     pub fn release_unused(
         &mut self,
         scan: &Scan,
         retry: &mut GoRetry,
-        still_linked: impl Fn(&L) -> bool,
+        state: impl Fn(&L) -> FileState,
     ) -> Vec<L> {
         let ids: std::collections::HashSet<AttachKey> =
             scan.targets.iter().filter_map(target_file_id).collect();
         let landed: std::collections::HashSet<LandedKey> =
             scan.targets.iter().filter_map(target_landed_key).collect();
         retry.retain(|id| ids.contains(id));
+        let states: HashMap<AttachKey, FileState> = self
+            .records
+            .iter()
+            .map(|(id, r)| (*id, state(&r.links)))
+            .collect();
         let kept = |id: &AttachKey, r: &AttachRecord<L>| {
             ids.contains(id)
                 || r.landed.is_some_and(|k| landed.contains(&k))
-                || r.ns.is_none_or(|n| scan.namespaces.contains(&n)) && still_linked(&r.links)
+                || r.fs.is_none_or(|d| scan.mounted.contains(&d)) && states[id].linked
         };
         // The same mapping and file but for the device ([`LandedKey`]).
         let equivalent = |(file, m): &AttachKey| {
@@ -248,6 +280,11 @@ impl<L> Attached<L> {
             .collect();
         let mut gone = Vec::new();
         for (id, r) in &mut self.records {
+            if states[id].changed {
+                self.counts.changed += 1;
+                gone.push(*id);
+                continue;
+            }
             let mapped = id.1.into_iter().chain(r.landed.map(|k| k.0));
             let used = kept(id, r)
                 || mapped.into_iter().any(|m| scan.mapped.contains(&m))
@@ -289,9 +326,9 @@ pub struct Attach<L> {
     /// ([`landed_inode`]). Set only where probe copies cannot be told apart
     /// (no attach cookies).
     pub landed: Option<MappedId>,
-    /// The mount namespace of the process the attach was made for
-    /// ([`mount_namespace`]), or None if unknown.
-    pub ns: Option<u64>,
+    /// The filesystem the attached file lives on, as mountinfo shows it
+    /// (`major:minor`, [`mount_dev`]), or None if unknown.
+    pub fs: Option<u64>,
     /// What detaches the probes ([`Attached::release_unused`]).
     pub links: L,
 }
@@ -301,7 +338,7 @@ impl<L: Default> From<usize> for Attach<L> {
         Attach {
             probes,
             landed: None,
-            ns: None,
+            fs: None,
             links: L::default(),
         }
     }
@@ -851,7 +888,7 @@ pub fn scan_all_processes() -> Vec<TlsTarget> {
         .unwrap_or_default()
 }
 
-/// Every process's TLS targets, executable mappings and mount namespace
+/// Every process's TLS targets, executable mappings and mounted filesystems
 /// ([`Scan`]), or None when `/proc` could not be listed: then the scan saw
 /// no process at all, and must not release any attach.
 #[cfg(target_os = "linux")]
@@ -878,6 +915,43 @@ pub fn scan_all_processes_checked() -> Option<Scan> {
 
     debug!(count = scan.targets.len(), "TLS library scan complete");
     Some(scan)
+}
+
+/// The filesystem device (`major:minor` of a mountinfo line, as
+/// [`MappedId`] encodes devices) of every mount in a mountinfo file.
+pub fn mountinfo_devs(info: &str) -> impl Iterator<Item = u64> + '_ {
+    info.lines().filter_map(|l| {
+        let (major, minor) = l.split_whitespace().nth(2)?.split_once(':')?;
+        Some(major.parse::<u64>().ok()? << 32 | minor.parse::<u64>().ok()?)
+    })
+}
+
+/// The filesystem the open `file` lives on, as mountinfo shows it: its
+/// mount id (`/proc/self/fdinfo/<fd>`, `mnt_id:`) looked up in process
+/// `pid`'s mountinfo, then the agent's own. Mount ids are unique while the
+/// mount exists (and `file` keeps it), so a reused `pid` cannot give
+/// another mount's line: at worst nothing is found (None).
+#[cfg(target_os = "linux")]
+pub fn mount_dev(file: &std::fs::File, pid: u32) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
+    let mnt_id = fdinfo
+        .lines()
+        .find_map(|l| l.strip_prefix("mnt_id:"))?
+        .trim()
+        .to_string();
+    [
+        format!("/proc/{pid}/mountinfo"),
+        "/proc/self/mountinfo".into(),
+    ]
+    .iter()
+    .find_map(|path| {
+        let info = std::fs::read_to_string(path).ok()?;
+        let line = info
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(mnt_id.as_str()))?;
+        mountinfo_devs(line).next()
+    })
 }
 
 /// The mount namespace of process `pid` (the inode of `/proc/<pid>/ns/mnt`),
@@ -1132,11 +1206,19 @@ pub fn scan_pid(pid: u32) -> Vec<TlsTarget> {
     scan.targets
 }
 
-/// [`scan_pid`] into `scan`, with the process's mount namespace and the
+/// [`scan_pid`] into `scan`, with its namespace's mounted filesystems and the
 /// device and inode of every executable mapping ([`Scan`]).
 #[cfg(target_os = "linux")]
 fn scan_pid_into(pid: u32, scan: &mut Scan) {
-    scan.namespaces.extend(mount_namespace(pid));
+    // One mountinfo per mount namespace; a namespace not readable is read
+    // through its next process.
+    if let Some(ns) = mount_namespace(pid)
+        && !scan.namespaces.contains(&ns)
+        && let Ok(info) = std::fs::read_to_string(format!("/proc/{pid}/mountinfo"))
+    {
+        scan.namespaces.insert(ns);
+        scan.mounted.extend(mountinfo_devs(&info));
+    }
     let Ok(content) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else {
         return; // Process may have exited
     };
@@ -1374,8 +1456,8 @@ pub struct TlsAttachState {
 /// The last [`AttachCounts`] the scanner published, for the metrics
 /// endpoint: attaches kept, probes kept, released, refused (full),
 /// Go retry records evicted. Numbers only.
-static TLS_ATTACH_COUNTS: [std::sync::atomic::AtomicU64; 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static TLS_ATTACH_COUNTS: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// Publish the attach set's counters ([`tls_attach_counts`]).
 pub fn publish_attach_counts(c: AttachCounts) {
@@ -1387,6 +1469,7 @@ pub fn publish_attach_counts(c: AttachCounts) {
         c.refused_full,
         c.retry_evicted,
         c.detach_failed,
+        c.changed,
     ];
     for (slot, v) in TLS_ATTACH_COUNTS.iter().zip(values) {
         slot.store(v, Relaxed);
@@ -1403,6 +1486,7 @@ pub fn tls_attach_counts() -> AttachCounts {
         refused_full,
         retry_evicted,
         detach_failed,
+        changed,
     ] = TLS_ATTACH_COUNTS.each_ref().map(|c| c.load(Relaxed));
     AttachCounts {
         attaches: attaches as usize,
@@ -1411,6 +1495,7 @@ pub fn tls_attach_counts() -> AttachCounts {
         refused_full,
         retry_evicted,
         detach_failed,
+        changed,
     }
 }
 
@@ -1427,9 +1512,11 @@ pub fn tls_attach_counts() -> AttachCounts {
 ///   handles symlinks and namespaces; an overlay root is attached per
 ///   container mount (without attach cookies, once per inode the probes
 ///   landed on, [`Attached::covers`]), and again after a copy-up.
-/// - **Release**: an attach whose container ended or whose file was
-///   unlinked, and that no process maps, for [`RELEASE_AFTER_SCANS`] full
-///   scans, is detached ([`Attached::release_unused`]); the set is
+/// - **Release**: an attach whose filesystem is mounted in no live
+///   namespace (its container ended) or whose file was unlinked, and that
+///   no process maps, for [`RELEASE_AFTER_SCANS`] full scans, or whose
+///   file was rewritten in place, is detached
+///   ([`Attached::release_unused`]); the set is
 ///   bounded ([`MAX_TLS_ATTACHES`], [`MAX_TLS_PROBES`]).
 /// - **Off the async runtime**: the scan, the attaches and the sweep run
 ///   on blocking threads; the shared eBPF lock is taken per attach and per
@@ -1518,7 +1605,8 @@ fn sweep_go_reads(shared_ebpf: &std::sync::Arc<std::sync::Mutex<crate::loader::E
 /// `restricted_kernel_scope`), as one batch under one lock did. Once `stop`
 /// is set (agent shutdown) no further attach is made, and nothing is
 /// released. `detach` returns the probes whose detach failed, counted
-/// ([`AttachCounts::detach_failed`]). Returns (files newly attached,
+/// ([`AttachCounts::detach_failed`]) and not retried (a detach never
+/// leaves a probe attached). Returns (files newly attached,
 /// probes released).
 #[allow(clippy::too_many_arguments)]
 pub fn attach_and_release<E: ?Sized, L: Default, G: std::ops::DerefMut<Target = E>>(
@@ -1527,7 +1615,7 @@ pub fn attach_and_release<E: ?Sized, L: Default, G: std::ops::DerefMut<Target = 
     retry: &mut GoRetry,
     scan: &Scan,
     stop: &std::sync::atomic::AtomicBool,
-    still_linked: impl Fn(&L) -> bool,
+    state: impl Fn(&L) -> FileState,
     mut attach: impl FnMut(&mut E, &TlsTarget) -> Attach<L>,
     mut detach: impl FnMut(&mut E, L) -> (usize, usize),
 ) -> (usize, usize) {
@@ -1541,7 +1629,7 @@ pub fn attach_and_release<E: ?Sized, L: Default, G: std::ops::DerefMut<Target = 
     if stop.load(Relaxed) {
         return (newly_attached, 0);
     }
-    let released = attached.release_unused(scan, retry, still_linked);
+    let released = attached.release_unused(scan, retry, state);
     let mut probes = 0;
     for links in released {
         let (done, failed) = detach(&mut *lock(), links);
@@ -1569,7 +1657,13 @@ fn scan_attach(
         &mut st.retry,
         scan,
         stop,
-        crate::loader::TlsLinks::still_linked,
+        |links: &crate::loader::TlsLinks| {
+            let s = links.state();
+            FileState {
+                linked: s.linked,
+                changed: s.changed,
+            }
+        },
         crate::loader::attach_tls_uprobes_on_state,
         |state: &mut crate::loader::EbpfState, links| {
             crate::loader::detach_tls_links(&mut state.ebpf, links)
@@ -1580,14 +1674,15 @@ fn scan_attach(
         info!(
             files = counts.released - before.released,
             probes,
-            "TLS uprobes released: their container ended or their file was removed, \
-             and no process maps it"
+            "TLS uprobes released: their filesystem is no longer mounted (a container \
+             ended) or their file was removed, and no process maps it; or it changed"
         );
     }
-    if counts.detach_failed > before.detach_failed {
-        warn!(
-            probes = counts.detach_failed - before.detach_failed,
-            "TLS uprobes of a released file did not detach; counted as still attached"
+    if counts.changed > before.changed {
+        info!(
+            files = counts.changed - before.changed,
+            "TLS uprobes released: their file was rewritten in place; attached again at its \
+             new offsets"
         );
     }
     if counts.refused_full > before.refused_full {
@@ -1868,9 +1963,10 @@ mod tests {
         )
     }
 
-    /// A scan that saw `targets`, processes in the mount namespaces `ns`,
-    /// and executable mappings `mapped` (besides the targets' own).
-    fn scan_of(targets: &[TlsTarget], ns: &[u64], mapped: &[MappedId]) -> Scan {
+    /// A scan that saw `targets`, the filesystems `mounted` in some live
+    /// mount namespace, and executable mappings `mapped` (besides the
+    /// targets' own).
+    fn scan_of(targets: &[TlsTarget], mounted: &[u64], mapped: &[MappedId]) -> Scan {
         Scan {
             targets: targets.to_vec(),
             mapped: targets
@@ -1878,26 +1974,33 @@ mod tests {
                 .filter_map(|t| t.mapped)
                 .chain(mapped.iter().copied())
                 .collect(),
-            namespaces: ns.iter().copied().collect(),
+            mounted: mounted.iter().copied().collect(),
+            namespaces: Default::default(),
         }
     }
 
-    const HOST_NS: u64 = 4_026_531_841;
+    /// The host's root filesystem (8:1).
+    const HOST_FS: u64 = 8 << 32 | 1;
+    const LINKED: FileState = FileState::UNCHANGED;
+    const UNLINKED: FileState = FileState {
+        linked: false,
+        changed: false,
+    };
 
-    /// An attach made for a process in mount namespace `ns`.
-    fn made_in<L>(ns: u64, probes: usize, links: L) -> Attach<L> {
+    /// An attach of a file on filesystem `fs`.
+    fn made_on<L>(fs: u64, probes: usize, links: L) -> Attach<L> {
         Attach {
             probes,
             landed: None,
-            ns: Some(ns),
+            fs: Some(fs),
             links,
         }
     }
 
-    /// H2: 10,000 short-lived containers (a mount namespace and a mount of
-    /// one image's libssl each), one alive at a time. Each scan attaches
-    /// the new mount; an ended container's attach is released two scans
-    /// after its namespace is gone: the set stays at two attaches, and
+    /// H2: 10,000 short-lived containers (a root filesystem of their own
+    /// over one image's libssl each), one alive at a time. Each scan
+    /// attaches the new mount; an ended container's attach is released two
+    /// scans after its filesystem is mounted nowhere: the set stays at two attaches, and
     /// each release hands back that attach's links. Before, the set and
     /// the links only grew (10,000 attaches, 70,000 probes).
     #[test]
@@ -1907,9 +2010,9 @@ mod tests {
         let mut released = Vec::new();
         for c in 0..10_000u64 {
             let live = [mount_target(c as u32, 100 + c)];
-            attach_each_retrying(&live, &mut attached, &mut retry, |_| made_in(c, 7, vec![c]));
-            let scan = scan_of(&live, &[HOST_NS, c], &[]);
-            released.extend(attached.release_unused(&scan, &mut retry, |_| true));
+            attach_each_retrying(&live, &mut attached, &mut retry, |_| made_on(c, 7, vec![c]));
+            let scan = scan_of(&live, &[HOST_FS, c], &[]);
+            released.extend(attached.release_unused(&scan, &mut retry, |_| LINKED));
             assert!(attached.counts().attaches <= RELEASE_AFTER_SCANS as usize);
         }
         let counts = attached.counts();
@@ -1921,7 +2024,7 @@ mod tests {
 
     /// Review MEDIUM 4: a host file only short-lived processes load (the
     /// host libssl of cron jobs) stays attached between their runs, as
-    /// before: its namespace (the host's) has processes and the file is on
+    /// before: its filesystem (the host's) is mounted and the file is on
     /// disk. Unlinked (a package update) and mapped by no process, it is
     /// released after two scans; a process mapping it then attaches anew.
     #[test]
@@ -1934,24 +2037,24 @@ mod tests {
         let mut attached = Attached::<&str>::default();
         let mut retry = GoRetry::default();
         attach_each(std::slice::from_ref(&t), &mut attached, |_| {
-            made_in(HOST_NS, 5, "host")
+            made_on(HOST_FS, 5, "host")
         });
-        let idle = scan_of(&[], &[HOST_NS], &[]);
+        let idle = scan_of(&[], &[HOST_FS], &[]);
         for _ in 0..50 {
             assert!(
                 attached
-                    .release_unused(&idle, &mut retry, |_| true)
+                    .release_unused(&idle, &mut retry, |_| LINKED)
                     .is_empty()
             );
         }
         assert!(attached.contains(&target_file_id(&t).unwrap()));
         assert!(
             attached
-                .release_unused(&idle, &mut retry, |_| false)
+                .release_unused(&idle, &mut retry, |_| UNLINKED)
                 .is_empty()
         );
         assert_eq!(
-            attached.release_unused(&idle, &mut retry, |_| false),
+            attached.release_unused(&idle, &mut retry, |_| UNLINKED),
             vec!["host"],
             "unlinked and unmapped for two scans"
         );
@@ -1977,7 +2080,7 @@ mod tests {
         let mut attached = Attached::<&str>::default();
         let mut retry = GoRetry::default();
         attach_each(std::slice::from_ref(&t), &mut attached, |_| {
-            made_in(HOST_NS, 5, "old")
+            made_on(HOST_FS, 5, "old")
         });
         // The new libssl (another inode) is examined; the old one only
         // shows in maps, deleted.
@@ -1989,30 +2092,30 @@ mod tests {
                 Some((8, 77, 9, 6, 9)),
             )
         };
-        let draining = scan_of(std::slice::from_ref(&new), &[HOST_NS], &[old]);
+        let draining = scan_of(std::slice::from_ref(&new), &[HOST_FS], &[old]);
         for _ in 0..10 {
             assert!(
                 attached
-                    .release_unused(&draining, &mut retry, |_| false)
+                    .release_unused(&draining, &mut retry, |_| UNLINKED)
                     .is_empty()
             );
         }
-        let done = scan_of(std::slice::from_ref(&new), &[HOST_NS], &[]);
+        let done = scan_of(std::slice::from_ref(&new), &[HOST_FS], &[]);
         assert!(
             attached
-                .release_unused(&done, &mut retry, |_| false)
+                .release_unused(&done, &mut retry, |_| UNLINKED)
                 .is_empty()
         );
         assert_eq!(
-            attached.release_unused(&done, &mut retry, |_| false),
+            attached.release_unused(&done, &mut retry, |_| UNLINKED),
             vec!["old"]
         );
     }
 
     /// Review HIGH 1, no target: a process whose file the agent could not
     /// open or examine (open refused, a root it cannot use, a chroot) makes
-    /// no target. Its container's namespace keeps the attach; and with that
-    /// namespace gone, a process elsewhere that maps the inode (shown in
+    /// no target. Its container's mounted filesystem keeps the attach; and
+    /// with that gone, a process elsewhere that maps the inode (shown in
     /// maps whatever its path) keeps it.
     #[test]
     fn test_process_without_a_target_keeps_its_attach() {
@@ -2024,72 +2127,72 @@ mod tests {
         let mut attached = Attached::<&str>::default();
         let mut retry = GoRetry::default();
         attach_each(std::slice::from_ref(&t), &mut attached, |_| {
-            made_in(77, 5, "a")
+            made_on(77, 5, "a")
         });
-        let unexamined = scan_of(&[], &[HOST_NS, 77], &[]);
+        let unexamined = scan_of(&[], &[HOST_FS, 77], &[]);
         for _ in 0..10 {
             assert!(
                 attached
-                    .release_unused(&unexamined, &mut retry, |_| true)
+                    .release_unused(&unexamined, &mut retry, |_| LINKED)
                     .is_empty()
             );
         }
-        let chrooted = scan_of(&[], &[HOST_NS], &[m]);
+        let chrooted = scan_of(&[], &[HOST_FS], &[m]);
         for _ in 0..10 {
             assert!(
                 attached
-                    .release_unused(&chrooted, &mut retry, |_| true)
+                    .release_unused(&chrooted, &mut retry, |_| LINKED)
                     .is_empty()
             );
         }
-        let gone = scan_of(&[], &[HOST_NS], &[]);
+        let gone = scan_of(&[], &[HOST_FS], &[]);
         assert!(
             attached
-                .release_unused(&gone, &mut retry, |_| true)
+                .release_unused(&gone, &mut retry, |_| LINKED)
                 .is_empty()
         );
         assert_eq!(
-            attached.release_unused(&gone, &mut retry, |_| true),
+            attached.release_unused(&gone, &mut retry, |_| LINKED),
             vec!["a"]
         );
     }
 
-    /// The ns rule never releases an attach whose namespace is unknown
-    /// while its file is linked; a scan missing a container's namespace
-    /// once keeps its attach.
+    /// An attach whose filesystem is unknown is never released while its
+    /// file is linked; a scan missing a container's filesystem once keeps
+    /// its attach.
     #[test]
-    fn test_unknown_namespace_and_one_missed_scan() {
+    fn test_unknown_filesystem_and_one_missed_scan() {
         let mut attached = Attached::<u8>::default();
         let mut retry = GoRetry::default();
         attach_each(&[mount_target(1, 48)], &mut attached, |_| 1usize.into());
-        attach_each(&[mount_target(2, 59)], &mut attached, |_| made_in(5, 1, 2));
-        let without = scan_of(&[], &[HOST_NS], &[]);
-        let with = scan_of(&[], &[HOST_NS, 5], &[]);
+        attach_each(&[mount_target(2, 59)], &mut attached, |_| made_on(5, 1, 2));
+        let without = scan_of(&[], &[HOST_FS], &[]);
+        let with = scan_of(&[], &[HOST_FS, 5], &[]);
         for _ in 0..10 {
             assert!(
                 attached
-                    .release_unused(&without, &mut retry, |_| true)
+                    .release_unused(&without, &mut retry, |_| LINKED)
                     .is_empty()
             );
             assert!(
                 attached
-                    .release_unused(&with, &mut retry, |_| true)
+                    .release_unused(&with, &mut retry, |_| LINKED)
                     .is_empty()
             );
         }
         assert!(
             attached
-                .release_unused(&without, &mut retry, |_| true)
+                .release_unused(&without, &mut retry, |_| LINKED)
                 .is_empty()
         );
         assert_eq!(
-            attached.release_unused(&without, &mut retry, |_| true),
+            attached.release_unused(&without, &mut retry, |_| LINKED),
             vec![2]
         );
         assert_eq!(
             attached.counts().attaches,
             1,
-            "the unknown namespace's stays"
+            "the unknown filesystem's stays"
         );
     }
 
@@ -2110,26 +2213,26 @@ mod tests {
             tried.push(t.pid);
             Attach {
                 landed: t.mapped,
-                ..made_in(31, 3, 1)
+                ..made_on(31, 3, 1)
             }
         });
         assert_eq!(tried, vec![1], "the second mount is covered");
         for _ in 0..5 {
-            let scan = scan_of(&[at(2, 59)], &[HOST_NS, 32], &[]);
+            let scan = scan_of(&[at(2, 59)], &[HOST_FS, 32], &[]);
             assert!(
                 attached
-                    .release_unused(&scan, &mut retry, |_| true)
+                    .release_unused(&scan, &mut retry, |_| LINKED)
                     .is_empty()
             );
         }
-        let gone = scan_of(&[], &[HOST_NS], &[]);
+        let gone = scan_of(&[], &[HOST_FS], &[]);
         assert!(
             attached
-                .release_unused(&gone, &mut retry, |_| true)
+                .release_unused(&gone, &mut retry, |_| LINKED)
                 .is_empty()
         );
         assert_eq!(
-            attached.release_unused(&gone, &mut retry, |_| true),
+            attached.release_unused(&gone, &mut retry, |_| LINKED),
             vec![1]
         );
         assert!(
@@ -2151,33 +2254,33 @@ mod tests {
         };
         let mut attached = Attached::<&str>::default();
         let mut retry = GoRetry::default();
-        attach_each(&[at(100)], &mut attached, |_| made_in(9, 1, "lower"));
-        attach_each(&[at(200)], &mut attached, |_| made_in(9, 1, "upper"));
+        attach_each(&[at(100)], &mut attached, |_| made_on(9, 1, "lower"));
+        attach_each(&[at(200)], &mut attached, |_| made_on(9, 1, "upper"));
         for _ in 0..5 {
-            let scan = scan_of(&[at(200)], &[HOST_NS, 9], &[]);
+            let scan = scan_of(&[at(200)], &[HOST_FS, 9], &[]);
             assert!(
                 attached
-                    .release_unused(&scan, &mut retry, |_| true)
+                    .release_unused(&scan, &mut retry, |_| LINKED)
                     .is_empty()
             );
         }
         for _ in 0..5 {
             // Namespace gone (say, a process that left it), mapping alive:
             // neither copy is an equivalent of the other (ctime differs).
-            let scan = scan_of(&[], &[HOST_NS], &[m]);
+            let scan = scan_of(&[], &[HOST_FS], &[m]);
             assert!(
                 attached
-                    .release_unused(&scan, &mut retry, |_| true)
+                    .release_unused(&scan, &mut retry, |_| LINKED)
                     .is_empty()
             );
         }
-        let gone = scan_of(&[], &[HOST_NS], &[]);
+        let gone = scan_of(&[], &[HOST_FS], &[]);
         assert!(
             attached
-                .release_unused(&gone, &mut retry, |_| true)
+                .release_unused(&gone, &mut retry, |_| LINKED)
                 .is_empty()
         );
-        let mut released = attached.release_unused(&gone, &mut retry, |_| true);
+        let mut released = attached.release_unused(&gone, &mut retry, |_| LINKED);
         released.sort();
         assert_eq!(released, vec!["lower", "upper"]);
     }
@@ -2200,22 +2303,22 @@ mod tests {
         for c in 0..100u32 {
             let live = [at(1000, 1), at(c, 100 + u64::from(c))];
             attach_each(&live, &mut attached, |t| {
-                made_in(u64::from(t.pid), 1, t.pid)
+                made_on(u64::from(t.pid), 1, t.pid)
             });
-            let scan = scan_of(&live, &[HOST_NS, 1000, u64::from(c)], &[]);
-            released.extend(attached.release_unused(&scan, &mut retry, |_| true));
+            let scan = scan_of(&live, &[HOST_FS, 1000, u64::from(c)], &[]);
+            released.extend(attached.release_unused(&scan, &mut retry, |_| LINKED));
         }
         assert_eq!(attached.counts().attaches, 1 + RELEASE_AFTER_SCANS as usize);
         assert_eq!(released.len(), 98);
         let mut attached = Attached::<u32>::default();
         attach_each(&[at(98, 198)], &mut attached, |t| {
-            made_in(u64::from(t.pid), 1, t.pid)
+            made_on(u64::from(t.pid), 1, t.pid)
         });
         for _ in 0..5 {
-            let scan = scan_of(&[at(99, 199)], &[HOST_NS, 99], &[]);
+            let scan = scan_of(&[at(99, 199)], &[HOST_FS, 99], &[]);
             assert!(
                 attached
-                    .release_unused(&scan, &mut retry, |_| true)
+                    .release_unused(&scan, &mut retry, |_| LINKED)
                     .is_empty()
             );
         }
@@ -2244,8 +2347,8 @@ mod tests {
     /// attach: the batch's next lock waits until the publisher has had it,
     /// which it can only have if the first attach released it. Under one
     /// lock for the batch, the publisher would get it only after the last
-    /// attach, and the wait below times out. Review LOW 8: a failed
-    /// detach stays counted.
+    /// attach, and the wait below times out. A detach that finds no link
+    /// is counted in detach_failed, not in the probes kept.
     #[test]
     fn test_attach_and_release_lock_per_attach() {
         use std::sync::atomic::AtomicBool;
@@ -2283,15 +2386,15 @@ mod tests {
             },
             &mut attached,
             &mut retry,
-            &scan_of(&targets, &[HOST_NS, 7], &[]),
+            &scan_of(&targets, &[HOST_FS, 7], &[]),
             &go,
-            |_| true,
+            |_| LINKED,
             |log: &mut Vec<&'static str>, t| {
                 if log.is_empty() {
                     to_publisher.send(()).unwrap();
                 }
                 log.push("attach");
-                made_in(7, 2, t.pid)
+                made_on(7, 2, t.pid)
             },
             |_, _| (0, 0),
         );
@@ -2312,9 +2415,9 @@ mod tests {
                 },
                 &mut attached,
                 &mut retry,
-                &scan_of(&[], &[HOST_NS], &[]),
+                &scan_of(&[], &[HOST_FS], &[]),
                 &go,
-                |_| true,
+                |_| LINKED,
                 |_, _| unreachable!("nothing to attach"),
                 |_, _| {
                     detaches += 1;
@@ -2326,7 +2429,8 @@ mod tests {
         let counts = attached.counts();
         assert_eq!(
             (counts.attaches, counts.probes, counts.detach_failed),
-            (0, 1, 1)
+            (0, 0, 1),
+            "a detach that found no link left nothing attached: counted, not retried"
         );
     }
 
@@ -2345,13 +2449,13 @@ mod tests {
             || lock.lock().unwrap(),
             &mut attached,
             &mut retry,
-            &scan_of(&targets, &[HOST_NS], &[]),
+            &scan_of(&targets, &[HOST_FS], &[]),
             &stop,
-            |_| true,
+            |_| LINKED,
             |_: &mut (), t| {
                 n += 1;
                 stop.store(true, Ordering::Relaxed); // shutdown during the batch
-                made_in(3, 1, t.pid)
+                made_on(3, 1, t.pid)
             },
             |_, _| unreachable!("nothing released after stop"),
         );
@@ -2382,9 +2486,9 @@ mod tests {
         let mut retry = GoRetry::default();
         attach_each_retrying(&targets[..20], &mut attached, &mut retry, |_| 0usize.into());
         assert_eq!(retry.failures.len(), 20);
-        attached.release_unused(&scan_of(&targets[..5], &[], &[]), &mut retry, |_| true);
+        attached.release_unused(&scan_of(&targets[..5], &[], &[]), &mut retry, |_| LINKED);
         assert_eq!((retry.failures.len(), retry.due.len()), (5, 5));
-        attached.release_unused(&scan_of(&[], &[], &[]), &mut retry, |_| true);
+        attached.release_unused(&scan_of(&[], &[], &[]), &mut retry, |_| LINKED);
         assert!(retry.failures.is_empty() && retry.due.is_empty());
     }
 
@@ -2404,6 +2508,79 @@ mod tests {
         assert!(retry.failures.contains_key(&key(0)), "the latest due stays");
         assert_eq!(retry.failures.len(), MAX_GO_RETRIES);
         assert_eq!(retry.due.len(), MAX_GO_RETRIES);
+    }
+
+    /// Re-review C: a host libssl attached for a sandboxed service (its own
+    /// mount namespace, ProtectSystem bind mounts) lives on the host's
+    /// filesystem, which stays mounted after the service stops: the
+    /// attach is kept, as for any host file on disk.
+    #[test]
+    fn test_host_file_attached_for_a_sandboxed_service_stays() {
+        let t = ssl_target(
+            10,
+            "/proc/10/root/usr/lib/libssl.so.3",
+            Some((8, 42, 5, 6, 8)),
+        );
+        let mut attached = Attached::<&str>::default();
+        let mut retry = GoRetry::default();
+        attach_each(std::slice::from_ref(&t), &mut attached, |_| {
+            made_on(HOST_FS, 5, "svc")
+        });
+        let stopped = scan_of(&[], &[HOST_FS], &[]);
+        for _ in 0..20 {
+            assert!(
+                attached
+                    .release_unused(&stopped, &mut retry, |_| LINKED)
+                    .is_empty()
+            );
+        }
+    }
+
+    /// Re-review D: a file rewritten in place (same inode, new contents)
+    /// holds probes at the old contents' offsets: released at once
+    /// whatever else holds (counted), and the scan attaches the new
+    /// contents (a new key: mtime and size are part of it).
+    #[test]
+    fn test_file_rewritten_in_place_is_released_at_once() {
+        let t = ssl_target(10, "/proc/10/root/app", Some((8, 42, 5, 6, 8)));
+        let mut attached = Attached::<&str>::default();
+        let mut retry = GoRetry::default();
+        attach_each(std::slice::from_ref(&t), &mut attached, |_| {
+            made_on(HOST_FS, 5, "old")
+        });
+        let live = scan_of(std::slice::from_ref(&t), &[HOST_FS], &[]);
+        assert!(
+            attached
+                .release_unused(&live, &mut retry, |_| LINKED)
+                .is_empty()
+        );
+        let rewritten = FileState {
+            linked: true,
+            changed: true,
+        };
+        assert_eq!(
+            attached.release_unused(&live, &mut retry, |_| rewritten),
+            vec!["old"],
+            "released in the scan that sees the change, though its key is live"
+        );
+        assert_eq!(attached.counts().changed, 1);
+        let new = ssl_target(10, "/proc/10/root/app", Some((8, 42, 9, 7, 9)));
+        let (files, _) = attach_each(std::slice::from_ref(&new), &mut attached, |_| {
+            made_on(HOST_FS, 5, "new")
+        });
+        assert_eq!(files, 1, "attached at the new contents' offsets");
+    }
+
+    /// mountinfo's `major:minor` per line, as MappedId devices.
+    #[test]
+    fn test_mountinfo_devs() {
+        let info = "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+                    611 22 0:52 / /var/lib/docker/overlay2/x/merged rw - overlay overlay rw\n\
+                    garbage\n";
+        assert_eq!(
+            mountinfo_devs(info).collect::<Vec<_>>(),
+            vec![8 << 32 | 1, 52]
+        );
     }
 
     /// Every executable file mapping's device and inode, deleted ones and
@@ -2596,7 +2773,7 @@ mod tests {
                 Attach {
                     probes: 1,
                     landed: t.mapped,
-                    ns: None,
+                    fs: None,
                     links: (),
                 }
             },
@@ -2635,7 +2812,7 @@ mod tests {
                     Attach {
                         probes: 1,
                         landed: (!cookies).then_some(lands),
-                        ns: None,
+                        fs: None,
                         links: (),
                     }
                 });

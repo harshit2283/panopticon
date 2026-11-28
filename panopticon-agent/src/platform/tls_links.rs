@@ -1,6 +1,7 @@
 //! What releases one attach of TLS uprobes (proc_scanner.rs `Attached`):
 //! its uprobe link ids and the file they were attached through. Depends
-//! only on `aya`, so the scope_attach lab test includes this file as it is.
+//! only on `aya` and std, so the scope_attach lab test includes this file
+//! as it is.
 
 use aya::Ebpf;
 use aya::programs::UProbe;
@@ -9,24 +10,71 @@ use aya::programs::uprobe::UProbeLinkId;
 /// Each probe's program name and link id, in attach order.
 pub type LinkIds = Vec<(String, UProbeLinkId)>;
 
+/// What the release rule asks of an attach's file (proc_scanner.rs
+/// `Attached::release_unused`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileState {
+    /// The file still has a name (`st_nlink` > 0).
+    pub linked: bool,
+    /// Its contents changed since the attach (size or mtime): the probes'
+    /// offsets were read from the old contents.
+    pub changed: bool,
+}
+
+impl FileState {
+    pub const UNCHANGED: FileState = FileState {
+        linked: true,
+        changed: false,
+    };
+}
+
 /// One attach of TLS uprobes ([`detach_tls_links`]).
 #[derive(Debug, Default)]
 pub struct TlsLinks {
     pub links: LinkIds,
-    /// The file the probes were attached through, kept open: whether it is
-    /// still linked in its filesystem ([`TlsLinks::still_linked`]) is part
-    /// of the release rule. One descriptor per attach.
-    pub file: Option<std::fs::File>,
+    /// The file the probes were attached through, kept open (one
+    /// descriptor per attach), with its size and mtime then
+    /// ([`TlsLinks::state`]).
+    pub file: Option<(std::fs::File, (u64, i64))>,
+}
+
+/// A file's size and mtime (ns), what an in-place rewrite changes. Not
+/// its ctime: a chmod, or an overlay copy-up (which keeps size and mtime),
+/// changes that without changing the code the probes are on.
+pub fn contents_id(m: &std::fs::Metadata) -> (u64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        m.size(),
+        m.mtime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(m.mtime_nsec()),
+    )
 }
 
 impl TlsLinks {
-    /// Whether the attached file still has a name (`st_nlink` > 0). An
-    /// unreadable status counts as linked: never release on a guess.
-    pub fn still_linked(&self) -> bool {
+    /// Keep `file` with the links, with its contents id now.
+    pub fn with_file(links: LinkIds, file: std::fs::File) -> Self {
+        let id = file.metadata().map(|m| contents_id(&m)).ok();
+        TlsLinks {
+            links,
+            file: id.map(|id| (file, id)),
+        }
+    }
+
+    /// The kept file's state, by fstat. Unreadable, or no file kept:
+    /// [`FileState::UNCHANGED`] (never release on a guess).
+    pub fn state(&self) -> FileState {
         use std::os::unix::fs::MetadataExt;
-        self.file
-            .as_ref()
-            .is_none_or(|f| f.metadata().map_or(true, |m| m.nlink() > 0))
+        let Some((f, id)) = &self.file else {
+            return FileState::UNCHANGED;
+        };
+        match f.metadata() {
+            Ok(m) => FileState {
+                linked: m.nlink() > 0,
+                changed: contents_id(&m) != *id,
+            },
+            Err(_) => FileState::UNCHANGED,
+        }
     }
 }
 
@@ -52,7 +100,11 @@ pub fn detach_order<T>(links: Vec<(String, T)>) -> Vec<(String, T)> {
 }
 
 /// Detach every probe of an attach ([`detach_order`]), then close its
-/// file. Returns (probes detached, probes whose detach failed).
+/// file. Returns (probes detached, probes that could not be). aya takes a
+/// link out of its program before detaching it, and its detach closes the
+/// link's descriptors whatever the kernel answers, so a detach cannot be
+/// retried and leaves nothing attached: the only failure is a link id the
+/// program does not hold (already detached, or never attached), counted.
 pub fn detach_tls_links(ebpf: &mut Ebpf, links: TlsLinks) -> (usize, usize) {
     let (mut detached, mut failed) = (0, 0);
     for (prog, id) in detach_order(links.links) {

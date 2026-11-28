@@ -376,13 +376,15 @@ production-hardened compliance platform.
     ctime change while processes still map the file, whose cookies repeat
     past 63 on one uprobe; and a process still running a deleted
     (replaced) library, skipped until it restarts.
-  - An attach is released (probes detached, key forgotten) only when its
-    container (the mount namespace of the process it was attached for)
-    has ended or its file was unlinked, and no process maps it in any
-    executable mapping, deleted ones included, for two scans in a row
-    (ADR-014 gives the exact rule). Host files on disk stay attached for
-    the agent's life, as before (a `libssl` only cron jobs load included);
-    a container's while it runs; a replaced library while old processes
+  - An attach is released (probes detached, key forgotten) only when, for
+    two scans in a row, the filesystem its file lives on is mounted in no
+    live mount namespace (its container ended) or the file was unlinked,
+    and no process maps it in any executable mapping, deleted ones
+    included; or at once when its file was rewritten in place (ADR-014
+    gives the exact rule). Host files on disk stay attached for the
+    agent's life, as before, whichever process they were attached for (a
+    `libssl` only cron jobs or a sandboxed service load included); a
+    container's while it runs; a replaced library while old processes
     still run it. Container churn no longer grows the agent's uprobes and
     descriptors: unit-tested with 10,000 containers in sequence (two
     attaches kept, against 10,000 and 70,000 probes before), and measured
@@ -396,7 +398,12 @@ production-hardened compliance platform.
     (`panopticon_tls_attach_refused_full_total`) until others are
     released. Detach on a real kernel (no emission after, descriptors
     closed, a re-attach emits once) is the lab test
-    `tls_release_detaches`, run on 6.8.
+    `tls_release_detaches`, and release under real container churn
+    `tests/oracle/run_tls_churn.sh` (40 `docker run --rm` containers of a
+    Go TLS image beside a long-running one: on 6.8, every churn attach
+    released, at most two above the baseline at once, uprobe descriptors
+    back to the baseline, the long-running container attached once); both
+    run on 6.8 so far.
   - TLS exchanges carry their socket addresses and join the service graph:
     validated via the `sock_send/recv_length` tracepoints (kernel 6.3+) and
     via the fentry fallback (RHEL 8 and 9); the kprobe fallback for kernels

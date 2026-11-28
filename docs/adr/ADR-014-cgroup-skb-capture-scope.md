@@ -309,8 +309,9 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
   reading its next record, an identical `SSL_write` from the same frame)
   is never merged. Every hit emits at least once, since its copies include
   the one whose bit the state was started with (a copy is detached only
-  when its container has ended or its file was unlinked, and no process
-  maps it, unless an equivalent copy on the inode stays, below: a process
+  when its filesystem is mounted in no live namespace (a container ended)
+  or its file was unlinked, and no process maps it, unless an equivalent
+  copy on the inode stays, or when its file was rewritten in place, below: a process
   running the file keeps a copy on it; a hit is lost only if every copy
   that ran for the thread's previous hit at that instruction and stack
   pointer was detached, and another attached, within those 10 ms); a miss (no cookie,
@@ -372,28 +373,44 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
   returns, its key forgotten) only after two consecutive full scans in
   which none of these holds (proc_scanner.rs `Attached::release_unused`):
   (1) a target has its key, or, without attach cookies, a target's
-  process maps the inode it landed on; (2) the mount namespace of the
-  process it was attached for still has a process and the file it was
-  attached through (kept open) is still linked; (3) some process maps the
+  process maps the inode it landed on; (2) the filesystem the attached
+  file lives on is mounted in some live process's mount namespace (its
+  `major:minor`, found at the attach through the descriptor's `mnt_id` in
+  `/proc/<pid>/mountinfo`, against every namespace's mountinfo at each
+  scan) and the file, kept open, is still linked; (3) some process maps the
   device and inode its own target mapped, in any executable mapping
   `/proc/<pid>/maps` shows (deleted files, files the agent could not open
   or examine, processes in a root it cannot use), unless an attach kept
   by (1) or (2) is an equivalent copy (same mapping and file but for the
   device). Not being mapped is no evidence: a host file on disk stays
-  attached for the agent's life (a `libssl` only cron jobs load is still
-  probed at their next run), a container's while the container runs, and
-  a replaced or deleted file while any process still runs it. Rule (3)
+  attached for the agent's life, whichever process it was attached for
+  (a `libssl` only cron jobs or a sandboxed service load is still probed
+  at their next run), a container's while its root overlay is mounted
+  (the container runs), and a replaced or deleted file while any process
+  still runs it. A mount namespace's inode number is reused as soon as it
+  is freed, so it cannot tell a container that ended; a filesystem's
+  device number cannot be reused while the attach's open file pins it.
+  Whatever holds, an attach whose file was rewritten in place (its size
+  or mtime changed, through the kept descriptor) is released in that scan
+  (`panopticon_tls_released_changed_total`): its probes are at offsets of
+  the old contents; the new contents have a new key and are attached
+  again. Rule (3)
   keeps the probes of a process attached before its file was copied up
   (it runs the lower inode, maps shows its mapping unchanged); its
   equivalence releases, on RHEL, where maps show one layer inode for
   every container of an image, the copies of containers that ended while
-  a live container's attach serves that inode. An attach whose namespace
-  could not be read is kept while its file is linked. A Go retry record
+  a live container's attach serves that inode. An attach whose filesystem
+  could not be found is kept while its file is linked. A Go retry record
   goes when no examined process maps its file. The set is
   bounded: 4,096 attaches and 65,536 probes (past either no attach is
   started, counted in `panopticon_tls_attach_refused_full_total`), 4,096
-  Go retry records (the one due soonest is dropped). A probe whose detach
-  fails stays counted (`panopticon_tls_detach_failed_total`). Before, every
+  Go retry records (the one due soonest is dropped). aya's detach always
+  closes a probe's descriptors; a link it no longer holds is counted
+  (`panopticon_tls_detach_failed_total`). Each attach holds its file
+  open, which keeps an ended container's root filesystem until the
+  release (two scans). Lab: `tests/oracle/run_tls_churn.sh` (a
+  long-running and 40 short-lived containers of one Go TLS image) and
+  the root test `tls_release_detaches`. Before, every
   attach, its probes and their descriptors stayed for the agent's life:
   one per container mount, so a node with container churn grew them
   without bound.

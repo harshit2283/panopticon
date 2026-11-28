@@ -4118,10 +4118,7 @@ fn tls_release_detaches() {
                 .unwrap();
             links.push((prog.to_string(), id));
         }
-        tls_links::TlsLinks {
-            links,
-            file: Some(File::open("/proc/self/exe").unwrap()),
-        }
+        tls_links::TlsLinks::with_file(links, File::open("/proc/self/exe").unwrap())
     };
     let call = std::hint::black_box(
         panop_test_ssl_write_release as extern "C" fn(u64, *const u8, i32) -> i32,
@@ -4136,7 +4133,11 @@ fn tls_release_detaches() {
     let _ = drain_tls(&mut ring);
 
     let links = attach(&mut ebpf);
-    assert!(links.still_linked(), "the test binary is on disk");
+    assert_eq!(
+        links.state(),
+        tls_links::FileState::UNCHANGED,
+        "the test binary is on disk, unchanged"
+    );
     let held = probe_fds();
     assert!(
         held > base,

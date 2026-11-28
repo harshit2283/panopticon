@@ -443,11 +443,8 @@ pub fn attach_tls_uprobes(
     crate::platform::proc_scanner::Attach {
         probes,
         landed,
-        ns: crate::platform::proc_scanner::mount_namespace(target.pid),
-        links: TlsLinks {
-            links,
-            file: Some(file),
-        },
+        fs: crate::platform::proc_scanner::mount_dev(&file, target.pid),
+        links: TlsLinks::with_file(links, file),
     }
 }
 
