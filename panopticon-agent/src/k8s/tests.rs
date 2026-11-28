@@ -798,3 +798,65 @@ async fn test_mode_resolution() {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(dir2);
 }
+
+/// M1: an API outage longer than `stale_after` drops the names (IPs may be
+/// reused meanwhile) but keeps the pods `pod_filter` selected: capture of
+/// the node's known pods goes on.
+#[tokio::test]
+async fn test_stale_api_keeps_known_pods_for_pod_filter() {
+    let (base, state) = start_fake(fake_with_defaults()).await;
+    let meta = K8sMetadata::new(&base);
+    let opts = SyncOptions {
+        relist_interval: Duration::from_millis(200),
+        watch: false,
+        stale_after: Duration::from_millis(500),
+        ..fast_opts()
+    };
+    let tasks = meta.spawn_sync(ApiClient::plain_http(&base, None), opts);
+    wait_for("synced", || display(&meta, "10.244.1.5").is_some()).await;
+    let known = meta.pods().len();
+    assert!(known > 0);
+    state.lock().unwrap().fail_with = Some(StatusCode::SERVICE_UNAVAILABLE);
+    wait_for("stale index dropped", || meta.snapshot().is_empty()).await;
+    assert_eq!(meta.pods().len(), known, "known pods kept for pod_filter");
+    assert!(meta.is_stale());
+    // The API answers again: names come back, the staleness clears.
+    state.lock().unwrap().fail_with = None;
+    wait_for("recovered", || display(&meta, "10.244.1.5").is_some()).await;
+    wait_for("fresh", || !meta.is_stale()).await;
+    for t in tasks {
+        t.abort();
+    }
+}
+
+/// L6: identity is IPv4-only; pods with only IPv6 addresses are counted
+/// (and logged once) instead of disappearing silently. A dual-stack pod is
+/// named by its IPv4 address and not counted.
+#[test]
+fn test_ipv6_only_pods_are_counted() {
+    let args = |name: &'static str, ips: &'static [&'static str]| PodSpecArgs {
+        ns: "v6",
+        name,
+        owner: None,
+        labels: json!({}),
+        ips,
+        host_ip: "192.168.10.11",
+        node: "worker-1",
+        host_network: false,
+        phase: "Running",
+        deleting: false,
+        created: "2026-10-20T08:00:00Z",
+        rv: "1",
+    };
+    let pods: Vec<model::Pod> = [
+        pod(args("only-v6", &["fd00:10:244:1::9"])),
+        pod(args("dual", &["10.244.1.9", "fd00:10:244:1::a"])),
+    ]
+    .into_iter()
+    .map(|v| serde_json::from_value(v).unwrap())
+    .collect();
+    let meta = K8sMetadata::new("http://127.0.0.1:1");
+    meta.replace_pods(&pods);
+    assert_eq!(meta.ipv6_only_pods(), 1);
+    assert_eq!(meta.pods().len(), 2);
+}

@@ -97,7 +97,7 @@ setting). If it runs but captures nothing, check
 | `tolerations` | `[{operator: Exists}]` | Runs on every node, including tainted ones. |
 | `nodeSelector` / `affinity` | `{}` | Limit to a subset of nodes. |
 | `resources` | see §1 | |
-| `kubernetes.enabled` | `true` | Kubernetes identity: endpoints named `namespace/workload` (USER-GUIDE §5.6). Mounts the service account token and, with `rbac.create`, grants read-only `get/list/watch` on `pods` and `services` cluster-wide. `false`: no token, no ClusterRole, IP/DNS names only. |
+| `kubernetes.enabled` | `true` | Kubernetes identity: endpoints named `namespace/workload` (USER-GUIDE §5.6). Mounts the service account token and, with `rbac.create`, grants read-only `list/watch` on `pods` and `services` cluster-wide. `false`: no token, no ClusterRole, IP/DNS names only. |
 | `rbac.create` | `true` | Create the ClusterRole/ClusterRoleBinding for `kubernetes.enabled`. Set `false` to manage RBAC yourself. |
 | `serviceAccount.automountToken` | `false` | Mount the token even with `kubernetes.enabled=false`. |
 
@@ -108,15 +108,20 @@ agent's service account:
 rules:
   - apiGroups: [""]
     resources: ["pods", "services"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["list", "watch"]
 ```
 
 Nothing else is read or written. Each agent lists all pods and services
 every `relist_interval_secs` (default 300 s, pages of 500) and keeps one
 watch per resource open; on large clusters raise the interval via
-`agent.config` (`[kubernetes] relist_interval_secs = 900`). If the API is
-unreachable or access is denied, the agent logs a warning once and carries
-on with IP/DNS names.
+`agent.config` (`[kubernetes] relist_interval_secs = 900`; 5 to 86400). If
+the API is unreachable or access is denied, the agent logs a warning once and
+carries on with IP/DNS names. The list is cluster-wide, not limited to the
+node (`spec.nodeName`), because the other end of a flow is usually a pod on
+another node and is named from this list. After an outage of twice the
+re-list interval (at least 60 s) pod names are dropped, `pod_filter` keeps the
+pods it last selected, and `/readyz` and `panopticon_k8s_metadata_stale` say
+so (USER-GUIDE §5.6).
 
 Example `values-prod.yaml`:
 

@@ -116,7 +116,8 @@ impl K8sIndex {
     /// host-network pod and the node itself — and no pod is ever indexed
     /// under an IP that is some node's `hostIP`. Node IPs map to the node.
     /// When two pods claim one IP (a terminating pod whose IP was already
-    /// handed to a new pod), the non-terminating, then the newest, wins.
+    /// handed to a new pod), the non-terminating, then the newest, wins
+    /// (a tie goes to the greater `namespace/name`).
     pub fn build<'a>(
         pods: impl IntoIterator<Item = &'a PodRecord>,
         services: impl IntoIterator<Item = &'a ServiceRecord>,
@@ -193,12 +194,33 @@ impl K8sIndex {
     }
 }
 
-/// Whether `a` should own a contested IP over `b`.
+/// Whether `a` should own a contested IP over `b`: the live pod, then the
+/// newest, then (created in the same second) the greater `namespace/name`,
+/// so the owner never depends on the order the store yields pods in (a
+/// HashMap's, which changes between rebuilds and would flap the name).
 fn prefer(a: &PodRecord, b: &PodRecord) -> bool {
     if a.terminating != b.terminating {
         return !a.terminating;
     }
-    a.created > b.created
+    if a.created != b.created {
+        return a.created > b.created;
+    }
+    (&a.namespace, &a.name) > (&b.namespace, &b.name)
+}
+
+/// Order `recs` so that, past `cap`, which pods are kept does not depend
+/// on the API's order: this node's pods first (what `pod_filter` selects
+/// among), then by `namespace/name`. Truncates to `cap`; returns how many
+/// were left out.
+pub fn cap_order(recs: &mut Vec<(String, PodRecord)>, node: Option<&str>, cap: usize) -> u64 {
+    if recs.len() <= cap {
+        return 0;
+    }
+    let local = |r: &PodRecord| node.is_some() && r.node.as_deref() == node;
+    recs.sort_by(|(ka, a), (kb, b)| local(b).cmp(&local(a)).then_with(|| ka.cmp(kb)));
+    let dropped = (recs.len() - cap) as u64;
+    recs.truncate(cap);
+    dropped
 }
 
 /// Pods and services as last seen, keyed `namespace/name`.
@@ -208,6 +230,9 @@ pub struct Store {
     pub services: HashMap<String, ServiceRecord>,
     /// Objects ignored because a cap was reached.
     pub dropped: u64,
+    /// The API has not answered for the staleness bound: the pods are kept
+    /// (for `pod_filter`) but not indexed (their IPs may have been reused).
+    pub pods_stale: bool,
 }
 
 impl Store {
@@ -230,7 +255,8 @@ impl Store {
     }
 
     pub fn build_index(&self) -> K8sIndex {
-        K8sIndex::build(self.pods.values(), self.services.values())
+        let pods = self.pods.values().filter(|_| !self.pods_stale);
+        K8sIndex::build(pods, self.services.values())
     }
 }
 
@@ -349,5 +375,47 @@ mod tests {
         assert_eq!(store.dropped, 1);
         // Updating an existing key is always allowed.
         assert!(store.upsert_service("ns/s0".into(), rec));
+    }
+
+    /// L6: two live pods created in the same second claim one IP: the
+    /// owner must not depend on the order the store yields them (a
+    /// HashMap: it changes between rebuilds, and the name would flap).
+    #[test]
+    fn test_ip_claim_tie_is_deterministic() {
+        let a = pod("a", "pod-a", "wa", &[ip(10, 244, 0, 9)]);
+        let b = pod("b", "pod-b", "wb", &[ip(10, 244, 0, 9)]);
+        assert_eq!(a.created, b.created);
+        let ab = K8sIndex::build(&[a.clone(), b.clone()], &[]);
+        let ba = K8sIndex::build(&[b, a], &[]);
+        assert_eq!(
+            ab.lookup(ip(10, 244, 0, 9)).unwrap().display,
+            ba.lookup(ip(10, 244, 0, 9)).unwrap().display
+        );
+    }
+
+    /// L6: past the pod cap, this node's pods are kept first, then the
+    /// rest by `namespace/name`, whatever order the API listed them in.
+    #[test]
+    fn test_pod_cap_keeps_local_pods_deterministically() {
+        let mk = |key: &str, node: &str| {
+            let (ns, name) = key.split_once('/').unwrap();
+            let mut p = pod(ns, name, name, &[]);
+            p.node = Some(Arc::from(node));
+            (key.to_string(), p)
+        };
+        let all = [
+            mk("a/x", "other"),
+            mk("z/local", "me"),
+            mk("b/y", "other"),
+            mk("c/z", "other"),
+        ];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
+            let mut recs: Vec<_> = order.iter().map(|&i| all[i].clone()).collect();
+            assert_eq!(cap_order(&mut recs, Some("me"), 2), 2);
+            let keys: Vec<&str> = recs.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(keys, ["z/local", "a/x"]);
+        }
+        let mut under = vec![mk("a/x", "other")];
+        assert_eq!(cap_order(&mut under, Some("me"), 2), 0);
     }
 }
