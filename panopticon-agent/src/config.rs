@@ -1236,6 +1236,25 @@ pub fn check_restart_only(running: &AgentConfig, new: &AgentConfig) -> Result<()
     Ok(())
 }
 
+/// An output a privacy mode may forbid (`apply_privacy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    /// The raw dump (`capture_raw_path`): `full` only.
+    RawDump,
+    /// Per-request export (`json_export_path`, `log_events`, `[otlp]`):
+    /// not in `metrics_only`.
+    PerRequest,
+}
+
+impl Output {
+    pub fn allowed_in(self, mode: PrivacyMode) -> bool {
+        match self {
+            Output::RawDump => mode == PrivacyMode::Full,
+            Output::PerRequest => mode != PrivacyMode::MetricsOnly,
+        }
+    }
+}
+
 /// The settings `new` changes that a running agent does not pick up: the
 /// capture pipelines, outputs and background tasks are built from the
 /// startup config. Every field is listed (no `..`), so a new setting has to
@@ -1298,6 +1317,23 @@ fn unapplied_changes(running: &AgentConfig, new: &AgentConfig) -> Vec<&'static s
             $(cmp($name, format!("{:?}", running.$f), format!("{:?}", $f));)*
         };
     }
+    // An output the new mode forbids is closed by the privacy gate when the
+    // reload tightens the mode (and `apply_privacy` refuses it in the new
+    // file): what it was set to does not matter.
+    let mode = new.privacy_mode;
+    if Output::RawDump.allowed_in(mode) {
+        fields! {
+            capture_raw_path => "capture_raw_path",
+            capture_raw_max_bytes => "capture_raw_max_bytes",
+        }
+    }
+    if Output::PerRequest.allowed_in(mode) {
+        fields! {
+            log_events => "log_events",
+            json_export_path => "json_export_path",
+            otlp => "[otlp]",
+        }
+    }
     fields! {
         capture_enabled => "capture_enabled",
         max_events_per_sec => "max_events_per_sec",
@@ -1310,15 +1346,10 @@ fn unapplied_changes(running: &AgentConfig, new: &AgentConfig) -> Vec<&'static s
         pii_external_url_allowlist => "pii_external_url_allowlist",
         graph => "[graph]",
         kubernetes => "[kubernetes]",
-        log_events => "log_events",
-        json_export_path => "json_export_path",
         pii_audit_log_path => "pii_audit_log_path",
-        otlp => "[otlp]",
         metrics_bind => "metrics_bind",
         smoke_test => "smoke_test",
         max_body_bytes => "max_body_bytes",
-        capture_raw_path => "capture_raw_path",
-        capture_raw_max_bytes => "capture_raw_max_bytes",
         map_pin_path => "map_pin_path",
     }
     // `pii.redact` and `pii.mask_credentials` are derived from the mode

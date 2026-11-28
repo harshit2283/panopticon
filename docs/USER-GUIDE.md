@@ -589,8 +589,13 @@ under the old scope can still leave the agent. It also applies changed
 path, a worker or rate setting, ...) is rejected with an error naming each
 such setting, and nothing in it is applied: restart the agent for those.
 The command-line overrides (`--json-export`, `--privacy-mode`, ...) apply
-to the reloaded file as at startup. `Config reloaded via SIGHUP` is logged
-only for a reload that was applied whole. Unknown keys are ignored silently (except inside
+to the reloaded file as at startup, except an output the reloaded mode
+forbids: a tightening closes it (§4.3), so `--capture-raw`, or
+`capture_raw_path` removed from the file, does not block `full` →
+`redacted`, nor do the per-request outputs block `metrics_only`. A reload
+that tightens the mode together with a change it does not apply is refused
+whole, the tightening included. `Config reloaded via SIGHUP` is logged only
+for a reload that was applied whole. Unknown keys are ignored silently (except inside
 `[privacy]` and `[capture]`, where they are an error), so check spelling.
 
 ### 4.3 Privacy modes

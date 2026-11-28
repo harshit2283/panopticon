@@ -220,7 +220,7 @@ async fn main() -> Result<()> {
             }
             None => config::AgentConfig::default(),
         };
-        apply_cli_overrides(&args, &mut agent_config);
+        apply_cli_overrides(&args, &mut agent_config, false);
         // After every override: nothing may contradict the privacy mode.
         config::apply_privacy(&mut agent_config)?;
         protocol::set_mask_credentials(agent_config.mask_credentials);
@@ -510,8 +510,9 @@ async fn main() -> Result<()> {
                 if let Some(ref path) = config_path_for_reload {
                     let reloaded = config::load_config(path).and_then(|mut c| {
                         // The command line keeps overriding the file
-                        // (--privacy-mode, --json-export, ...), as at startup.
-                        apply_cli_overrides(&reload_args, &mut c);
+                        // (--privacy-mode, --json-export, ...), as at
+                        // startup, except an output the mode now forbids.
+                        apply_cli_overrides(&reload_args, &mut c, true);
                         config::apply_privacy(&mut c)?;
                         Ok(c)
                     });
@@ -667,12 +668,25 @@ async fn main() -> Result<()> {
 /// The command-line settings that override the config file: applied at
 /// startup and again to every SIGHUP reload, so a reload compares like with
 /// like (`config::check_restart_only`).
+///
+/// On a reload (`reload`), an output the resulting privacy mode forbids is
+/// not applied: a reload that tightens the mode closes it (the privacy
+/// gate), and applying it would make `config::apply_privacy` refuse the
+/// tightening. At startup it is applied, and refused there.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn apply_cli_overrides(args: &Args, agent_config: &mut config::AgentConfig) {
-    if args.log_events {
+fn apply_cli_overrides(args: &Args, agent_config: &mut config::AgentConfig, reload: bool) {
+    let mode = args
+        .privacy_mode
+        .as_deref()
+        .and_then(config::PrivacyMode::parse)
+        .unwrap_or(agent_config.privacy_mode);
+    let allowed = |output: config::Output| !reload || output.allowed_in(mode);
+    if args.log_events && allowed(config::Output::PerRequest) {
         agent_config.log_events = true;
     }
-    if let Some(ref path) = args.json_export {
+    if let Some(ref path) = args.json_export
+        && allowed(config::Output::PerRequest)
+    {
         agent_config.json_export_path = Some(path.clone());
     }
     if let Some(ref path) = args.pii_audit_log {
@@ -689,7 +703,9 @@ fn apply_cli_overrides(args: &Args, agent_config: &mut config::AgentConfig) {
             _ => config::KubernetesMode::Auto,
         };
     }
-    if let Some(ref path) = args.capture_raw {
+    if let Some(ref path) = args.capture_raw
+        && allowed(config::Output::RawDump)
+    {
         agent_config.capture_raw_path = Some(path.clone());
     }
     if let Some(mode) = args
@@ -960,7 +976,7 @@ mod tests {
         ]);
         let start = || {
             let mut c = config::load_config_from_str("").unwrap();
-            super::apply_cli_overrides(&args, &mut c);
+            super::apply_cli_overrides(&args, &mut c, false);
             config::apply_privacy(&mut c).unwrap();
             c
         };
@@ -969,6 +985,54 @@ mod tests {
         assert_eq!(config::check_restart_only(&running, &reloaded), Ok(()));
         let bare = config::load_config_from_str("").unwrap();
         assert!(config::check_restart_only(&running, &bare).is_err());
+    }
+
+    /// M4: tightening the mode by reload still works when the running
+    /// agent has outputs the new mode forbids, from the command line or
+    /// from the file (removed from it for the reload): the privacy gate
+    /// closes them, so they are neither re-applied nor compared.
+    #[test]
+    fn test_reload_tightening_with_forbidden_outputs() {
+        let load = |argv: &[&str], toml: &str, reload: bool| {
+            let args = Args::parse_from(argv);
+            let mut c = config::load_config_from_str(toml)?;
+            super::apply_cli_overrides(&args, &mut c, reload);
+            config::apply_privacy(&mut c)?;
+            anyhow::Ok(c)
+        };
+        let raw = ["panopticon-agent", "--capture-raw", "/tmp/r.pncap"];
+        let full = "[privacy]\nmode = \"full\"\n";
+        let redacted = "[privacy]\nmode = \"redacted\"\n";
+        let metrics = "[privacy]\nmode = \"metrics_only\"\n";
+        // --capture-raw, full -> redacted.
+        let running = load(&raw, full, false).unwrap();
+        let new = load(&raw, redacted, true).unwrap();
+        assert!(new.capture_raw_path.is_none());
+        assert_eq!(config::check_restart_only(&running, &new), Ok(()));
+        // capture_raw_path in the file, removed for the reload.
+        let running = load(
+            &["panopticon-agent"],
+            "capture_raw_path = \"/tmp/r.pncap\"\n[privacy]\nmode = \"full\"\n",
+            false,
+        )
+        .unwrap();
+        let new = load(&["panopticon-agent"], redacted, true).unwrap();
+        assert_eq!(config::check_restart_only(&running, &new), Ok(()));
+        // --json-export --log-events and [otlp] in the file, redacted ->
+        // metrics_only (the file drops [otlp]).
+        let cli = [
+            "panopticon-agent",
+            "--json-export",
+            "/tmp/e.jsonl",
+            "--log-events",
+        ];
+        let running = load(&cli, "[otlp]\nenabled = true\n", false).unwrap();
+        let new = load(&cli, metrics, true).unwrap();
+        assert!(new.json_export_path.is_none() && !new.log_events);
+        assert_eq!(config::check_restart_only(&running, &new), Ok(()));
+        // Not a tightening: the same outputs must not change silently.
+        let new = load(&cli, "[otlp]\nenabled = false\n", true).unwrap();
+        assert!(config::check_restart_only(&running, &new).is_err());
     }
 
     #[test]
