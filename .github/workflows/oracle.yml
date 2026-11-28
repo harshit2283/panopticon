@@ -2,7 +2,8 @@ name: Ground-truth accuracy
 
 # Runs the agent against the traffic oracles in tests/oracle/ on the runner's
 # own kernel and fails if capture recall drops below 99% for any protocol
-# (in every socket's view where both client and server run on the node), if
+# (HTTP/1.1, the databases, gRPC and the privacy-mode legs in every socket's
+# or process's view; Kafka, AMQP and DNS per operation kind), if
 # a field the scorer checks (method, status, size, topic, error code, DNS
 # type and answers, PII flagged) is wrong, or if any raw PII value reaches
 # the export. The privacy-modes step checks every sink (export, raw dump and

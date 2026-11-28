@@ -88,6 +88,7 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo +${{ env.BPF_TOOLCHAIN }} install cargo-fuzz --locked
       - name: Fuzz each target
+        working-directory: fuzz
         run: |
           set -e
           for t in parsers detect; do

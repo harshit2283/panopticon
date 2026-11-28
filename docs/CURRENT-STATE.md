@@ -227,7 +227,13 @@ production-hardened compliance platform.
   from TC's connect / accept probes, are gone; packet events in the raw
   dump carry the kernel's `owner_tgid` / `acceptor_tgid`.
 - All parsers are fuzzed with libFuzzer (`fuzz/`): 16M+ executions without a
-  crash after the fixes in this release.
+  crash after the fixes in this release; the last recorded campaign predates
+  later HTTP/1, PostgreSQL, MySQL and Redis changes, and at 287cb12 the
+  fuzz crate no longer compiled (missing dependencies, a changed
+  `ProtocolFsmAdapter::new`). Fixed 2026-11-28: 30 s runs on the build VM
+  (6.8) gave 1.4M `parsers` and 14.9M `detect` executions without a crash.
+  `ci.yml` now runs each target for 120 s on every change, a regression
+  smoke rather than a campaign (added, not yet run in CI).
 
 ## Partial
 
@@ -713,7 +719,7 @@ production-hardened compliance platform.
     chart's DaemonSet in `redacted` mode) gates cross-node IPv4 attribution
     of both ends by workload on both nodes and fails if IPv6 starts being
     captured. Measured on the build VM (Ubuntu 24.04, 6.8, kind v0.24,
-    Kubernetes 1.31) 2026-11-28, not yet run on GitHub: IPv4 200/200
+    Kubernetes 1.31) 2026-11-28 (not yet run in CI): IPv4 200/200
     requests named `k8sora/server` and `k8sora/client` on both nodes; IPv4
     to an AF_INET6 `[::]` listener (v4-mapped) 200/200 exported and named
     (reported, not gated); IPv6 0/200 (known gap). A new pod's first

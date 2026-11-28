@@ -162,7 +162,7 @@ For TLS or cleartext harnesses, see `tests/e2e/README.md` and
 - Lab gate (every kernel-level suite, scope rules included, on a lab VM):
   `tests/lab/gate.sh` (see "The lab gate" in `docs/CURRENT-STATE.md`)
 - Kubernetes: `tests/k8s/run_kind.sh` (`.github/workflows/k8s.yml`, three-node
-  dual-stack kind; passed on a VM, not yet run on GitHub)
+  dual-stack kind; passed on a VM, not yet run in CI)
 - Parser robustness: `cd fuzz && cargo +nightly-2026-02-17 fuzz run parsers`
 - eBPF build correctness: `cargo xtask build-ebpf`
 - Cleartext integration smoke (no ground truth): `tests/integration/`
