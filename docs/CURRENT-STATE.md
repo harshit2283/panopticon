@@ -302,7 +302,10 @@ production-hardened compliance platform.
   - OpenSSL via a shared `libssl` (including the `_ex` API) is validated
     against ground truth: 100% recall from both client and server processes
     (`tests/oracle/run_tls.sh`). Statically linked TLS libraries are not
-    found. A workload's mapped file is first pinned without being opened
+    found: an official nodejs.org `node` binary (OpenSSL linked in) is
+    not captured (v22.12.0, 2026-11-28: no record of its HTTPS client or
+    server, while a Python client of the same server, on the shared
+    `libssl`, was). A workload's mapped file is first pinned without being opened
     (`O_PATH`, resolved inside the workload's own root with `openat2`; a
     kernel without `openat2` gets no workload file opened, and every lab
     kernel, RHEL 8.10 included, has it), and that same file is opened for
