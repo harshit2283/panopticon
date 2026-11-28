@@ -106,10 +106,6 @@ impl ProtocolParser for GrpcParser {
     fn uncertain(&self) -> bool {
         self.inner.uncertain()
     }
-
-    fn at_client_boundary(&self) -> bool {
-        self.inner.at_client_boundary()
-    }
 }
 
 impl GrpcParser {

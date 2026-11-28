@@ -1056,10 +1056,7 @@ What is exported then:
   body). On other connections that code is exported by its RFC 9113 §7
   name (`CANCEL`, `REFUSED_STREAM`, ...), `unknown` for any other value. This lasts for the connection: a
   client preface seen later on it does not lift it (it may be the payload
-  of a DATA frame). On a connection seen whole, a client preface in the
-  middle of a frame (a DATA payload holding those bytes) is read as the
-  payload it is, and latches nothing; one at a frame boundary still
-  restarts the parser, latched. Only a new connection observed from its start
+  of a DATA frame). Only a new connection observed from its start
   exports bodies again. Over TLS no connection is observed from its
   start: a TLS record carries no stream position, and a connection is
   keyed by the library's connection object address (OpenSSL `SSL*`, Go
