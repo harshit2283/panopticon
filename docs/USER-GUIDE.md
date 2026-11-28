@@ -1467,15 +1467,34 @@ makes the connection unsynced for the rest of its life: records keep
 a known API name (`Unknown` for any other key, without its number) and
 the sizes only (no `api_version`, which is frame bytes too), and its
 Metadata responses name no topic ID for the other connections.
-Topic IDs (Fetch v13+ carries IDs, not names) are named per broker
-endpoint: a Metadata response names IDs only for connections to the
-same server address and port, because Kafka is detected by port and any
-process can answer a Metadata request on 9092 with a real topic's ID
-under a name of its choosing. A Fetch from a broker whose own Metadata
-response the agent has not seen exports the topic as its ID in hex.
-The maps are bounded (1,024 broker endpoints, 16,384 IDs per endpoint,
-65,536 in all); past a bound new IDs are not learned and nothing
-learned is cleared.
+Topic IDs (Fetch v13+ carries IDs, not names) are named within a
+cluster scope, because Kafka is detected by port and any process can
+answer a Metadata request on 9092 with a real topic's ID under a name
+of its choosing. Each broker endpoint (server address and port) keeps
+the names its own Metadata responses gave. A Fetch from broker B is
+named from B's own names first; else from the names of the endpoints
+whose Metadata responses listed B among the cluster's brokers (clients
+read Metadata from a bootstrap broker, then fetch from the partition
+leaders it lists). B matches a listed broker by its address, or by a
+host name a captured DNS answer gave that address. When listing
+endpoints name an ID differently, none of them names it. Otherwise the
+topic is exported as its ID in hex: a broker no seen Metadata listed,
+or one listed by a host name whose DNS answer was not captured (cached
+by the client, a resolver out of scope, DNS over TLS).
+
+So a forged Metadata response can neither rename nor evict what another
+endpoint's own Metadata named, and listing a real broker does not let it
+rename that broker's topics when the real cluster's Metadata was seen:
+the disagreement leaves the ID in hex. It can name an ID for Fetches to
+a broker it lists only when no genuine listing named that ID; topic IDs
+are 128-bit UUIDs visible only on the wire, so it must have seen the
+cluster's traffic.
+
+The tables are bounded (1,024 broker endpoints, 16,384 IDs per
+endpoint, 65,536 in all; 4,096 listed brokers with 8 listing endpoints
+each; host names for 4,096 addresses, 4 each). Past a bound nothing new
+is learned, nothing learned is cleared, and the refusal counts in
+`panopticon_parser_state_drops_total`.
 
 **DNS** responses are paired by transaction ID and query name, never by
 order. Over UDP every datagram is a whole message, so there is no
@@ -1643,7 +1662,7 @@ leave the node, use `metrics_only`.
 | `panopticon_drops_export_full_total` | Parsed exchanges the JSON writer could not keep up with (slow disk) |
 | `panopticon_drops_parser_error_total` | Streams a parser gave up on |
 | `panopticon_parser_oversized_messages_total` | Messages larger than a parser's 256 KiB stream buffer (a large row, value, statement or HTTP/2 frame), skipped by their length; the exchange is still exported, without what was skipped (§5.3) |
-| `panopticon_parser_state_drops_total` | Times a parser dropped state it would have kept because its connection's (4 MiB) or the agent's (256 MiB) parser-state budget was spent: a body not kept, a statement kept as its keyword, a queued command kept by name (§5.3). Steady growth means many connections hold large unanswered state |
+| `panopticon_parser_state_drops_total` | Times a parser dropped state it would have kept because its connection's (4 MiB) or the agent's (256 MiB) parser-state budget was spent: a body not kept, a statement kept as its keyword, a queued command kept by name (§5.3); also a Kafka topic-ID, listed-broker or broker-host-name table that was full. Steady growth means many connections hold large unanswered state |
 | `panopticon_tcp_segments_ignored_total` | TCP segments not parsed: retransmissions of bytes already parsed (normal on lossy links), or segments and RSTs outside the connection's sequence window (forged, or stale). Only the next expected bytes of each direction reach the parsers, once |
 | `panopticon_tcp_reorder_held_total` | TCP records held briefly because their bytes arrived ahead of the next expected byte: the records of two packets of one socket, captured on two CPUs at once, can reach the agent interleaved. Held with the rest of that connection's records (at most 5 ms, 128 KiB per connection, 1,024 records per worker) until the missing bytes arrive |
 | `panopticon_tcp_reorder_gaps_total` | Records that went on with the hole before them still open (the hold's time or space bound was reached, or the hole was wider than 64 KiB): the missing bytes are taken as lost, a gap for the parser (§5.3) |

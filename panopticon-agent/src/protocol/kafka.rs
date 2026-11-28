@@ -14,7 +14,8 @@
 //! request). For Produce, Fetch and Metadata the body is decoded for:
 //! - `path`: the topic(s) — for Fetch v13+ (topic IDs only) names are
 //!   resolved from IDs seen in Metadata responses of the same broker
-//!   endpoint ([`KafkaTopics`]);
+//!   endpoint, or of an endpoint whose Metadata listed that broker
+//!   ([`KafkaTopics`]);
 //! - `status`: the first non-zero error code (top-level, topic or partition);
 //! - `request_text` / `payload_text`: record keys and values of produced /
 //!   fetched record batches (uncompressed batches only), for PII scanning.
@@ -63,6 +64,19 @@ const MAX_TOPIC_IDS_TOTAL: usize = 64 * 1024;
 
 /// Broker endpoints a pipeline keeps a topic-ID map for.
 const MAX_BROKERS: usize = 1024;
+
+/// Brokers (host, port) listed in Metadata responses a pipeline keeps.
+const MAX_LISTED: usize = 4096;
+
+/// Endpoints remembered as listing one broker.
+const MAX_LISTERS: usize = 8;
+
+/// Addresses a pipeline keeps DNS host names for (to match brokers
+/// listed by name).
+const MAX_DNS_ADDRS: usize = 4096;
+
+/// Host names kept for one address.
+const MAX_NAMES_PER_ADDR: usize = 4;
 
 // ── Kafka API Keys ───────────────────────────────────────────────────────
 
@@ -233,6 +247,7 @@ impl Names {
                 })
                 .is_err()
         {
+            super::count_state_drop();
             return;
         }
         self.map.insert(id, name.to_string());
@@ -255,24 +270,51 @@ enum Scope {
     Local(Arc<Mutex<Names>>),
 }
 
+/// A pipeline's topic-ID knowledge, behind one lock.
+#[derive(Default)]
+struct Shared {
+    /// Each broker endpoint's own map: what its Metadata responses named.
+    brokers: HashMap<Option<Endpoint>, Names>,
+    /// A broker as a Metadata response listed it (host lowercased, port)
+    /// -> the endpoints whose responses listed it, so whose maps a Fetch
+    /// to it may read.
+    listed: HashMap<(String, u16), Vec<Option<Endpoint>>>,
+    /// An IPv4 address -> host names DNS answers gave it (a listed broker
+    /// is usually a host name).
+    dns: HashMap<u32, Vec<String>>,
+}
+
 /// Topic ID -> name, learned from Metadata responses. Topic IDs are
 /// cluster-wide UUIDs, but a Metadata response is only as trustworthy as
 /// the peer that sent it: Kafka is detected by port, so any process can
 /// run a "broker" on 9092 and answer a Metadata request with a real
-/// topic's ID under a name of its choosing (audit M3). Names are therefore
-/// kept per broker endpoint (the server endpoint of the connection that
-/// read them): a Fetch is named only from Metadata the same broker
-/// endpoint sent, so a connection to one endpoint can neither rename nor
-/// evict the topics of another. A Fetch to a broker whose own Metadata
-/// was not seen reads its topic IDs as hex. Bounded: [`MAX_BROKERS`]
-/// endpoints, [`MAX_TOPIC_IDS`] per map, [`MAX_TOPIC_IDS_TOTAL`] in all;
-/// past a bound new IDs are not learned (nothing is cleared). The maps
-/// are captured-derived: one set per capture pipeline, shared by that
-/// pipeline's parsers and dropped with it (DESIGN §3), never
-/// process-global.
+/// topic's ID under a name of its choosing (audit M3).
+///
+/// Names are kept per broker endpoint (the server endpoint of the
+/// connection that read them). A Fetch to broker B is named from B's own
+/// map first; else from the maps of the endpoints whose Metadata
+/// responses listed B among their brokers (a client reads Metadata from a
+/// bootstrap broker, then fetches from the partition leaders it lists):
+/// the cluster scope of a Metadata response is its sender plus the
+/// brokers it lists. B matches a listed broker by its address, or by a
+/// host name a DNS answer gave that address. Listing endpoints that name
+/// the same ID differently name it in none (hex): a forged Metadata
+/// response that lists B can therefore not rename a topic B's real
+/// cluster named, nor rename or evict anything in another endpoint's own
+/// map; it can name, for Fetches to B, only an ID no genuine listing
+/// named, and a topic ID is a 128-bit UUID seen only on the wire.
+///
+/// Bounded, each refusal counted ([`super::count_state_drop`]):
+/// [`MAX_BROKERS`] endpoint maps, [`MAX_TOPIC_IDS`] per map,
+/// [`MAX_TOPIC_IDS_TOTAL`] in all, [`MAX_LISTED`] listed brokers with
+/// [`MAX_LISTERS`] listing endpoints each, [`MAX_DNS_ADDRS`] addresses
+/// with [`MAX_NAMES_PER_ADDR`] names each; past a bound nothing new is
+/// learned and nothing is cleared. The maps are captured-derived: one set
+/// per capture pipeline, shared by that pipeline's parsers and dropped
+/// with it (DESIGN §3), never process-global.
 #[derive(Clone)]
 pub struct KafkaTopics {
-    brokers: Arc<Mutex<HashMap<Option<Endpoint>, Names>>>,
+    shared: Arc<Mutex<Shared>>,
     /// IDs held in every map of the pipeline, broker or local.
     total: Arc<AtomicUsize>,
     scope: Scope,
@@ -281,16 +323,27 @@ pub struct KafkaTopics {
 impl Default for KafkaTopics {
     fn default() -> Self {
         Self {
-            brokers: Default::default(),
+            shared: Default::default(),
             total: Default::default(),
             scope: Scope::Broker(None),
         }
     }
 }
 
+/// A listed or resolved host name as it is compared: lowercase, without
+/// a trailing dot.
+fn host_key(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// An IPv4 address (host order, like `Endpoint`) as a host is written.
+fn dotted(ip: u32) -> String {
+    std::net::Ipv4Addr::from(ip).to_string()
+}
+
 impl KafkaTopics {
     /// The handle a parser of a connection to `server` uses: that broker
-    /// endpoint's map.
+    /// endpoint's map, and the maps of the endpoints that listed it.
     pub(crate) fn for_broker(&self, server: Option<Endpoint>) -> Self {
         Self {
             scope: Scope::Broker(server),
@@ -313,11 +366,13 @@ impl KafkaTopics {
         }
         match &self.scope {
             Scope::Broker(key) => {
-                if let Ok(mut brokers) = self.brokers.lock() {
-                    if !brokers.contains_key(key) && brokers.len() >= MAX_BROKERS {
+                if let Ok(mut shared) = self.shared.lock() {
+                    if !shared.brokers.contains_key(key) && shared.brokers.len() >= MAX_BROKERS {
+                        super::count_state_drop();
                         return;
                     }
-                    brokers
+                    shared
+                        .brokers
                         .entry(*key)
                         .or_insert_with(|| Names::new(self.total.clone()))
                         .insert(id, name);
@@ -331,18 +386,102 @@ impl KafkaTopics {
         }
     }
 
-    /// Name for a topic ID, or its hex form if no Metadata response in
-    /// this handle's map named it.
+    /// A broker this handle's endpoint listed in a Metadata response: a
+    /// Fetch to it may read this endpoint's map. A connection-local map is
+    /// read by its own connection only, so lists nothing.
+    fn list_broker(&self, host: &str, port: i32) {
+        let Scope::Broker(lister) = &self.scope else {
+            return;
+        };
+        let (Ok(port), false) = (u16::try_from(port), host.is_empty() || host.len() > 255) else {
+            return;
+        };
+        let Ok(mut shared) = self.shared.lock() else {
+            return;
+        };
+        let key = (host_key(host), port);
+        if !shared.listed.contains_key(&key) && shared.listed.len() >= MAX_LISTED {
+            super::count_state_drop();
+            return;
+        }
+        let listers = shared.listed.entry(key).or_default();
+        if listers.contains(lister) {
+            return;
+        }
+        if listers.len() >= MAX_LISTERS {
+            super::count_state_drop();
+            return;
+        }
+        listers.push(*lister);
+    }
+
+    /// Host names DNS answers gave addresses (`dns_answers` of a DNS
+    /// message the pipeline parsed): a broker listed by name is matched
+    /// to the address a Fetch goes to.
+    pub(crate) fn observe_dns(&self, answers: &[super::DnsAnswer]) {
+        if answers.is_empty() {
+            return;
+        }
+        let Ok(mut shared) = self.shared.lock() else {
+            return;
+        };
+        for a in answers {
+            if a.name.is_empty() || a.name.len() > 255 {
+                continue;
+            }
+            if !shared.dns.contains_key(&a.ip) && shared.dns.len() >= MAX_DNS_ADDRS {
+                super::count_state_drop();
+                continue;
+            }
+            let name = host_key(&a.name);
+            let names = shared.dns.entry(a.ip).or_default();
+            if names.contains(&name) {
+                continue;
+            }
+            if names.len() >= MAX_NAMES_PER_ADDR {
+                super::count_state_drop();
+                continue;
+            }
+            names.push(name);
+        }
+    }
+
+    /// Name for a topic ID, or its hex form if no Metadata response this
+    /// handle may read named it (or the listing endpoints disagree).
     fn name_for(&self, id: &[u8; 16]) -> String {
         let name = match &self.scope {
-            Scope::Broker(key) => self
-                .brokers
-                .lock()
-                .ok()
-                .and_then(|b| b.get(key).and_then(|n| n.map.get(id).cloned())),
+            Scope::Broker(key) => self.shared.lock().ok().and_then(|s| s.name_for(*key, id)),
             Scope::Local(names) => names.lock().ok().and_then(|n| n.map.get(id).cloned()),
         };
         name.unwrap_or_else(|| id.iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
+impl Shared {
+    fn name_for(&self, key: Option<Endpoint>, id: &[u8; 16]) -> Option<String> {
+        if let Some(name) = self.brokers.get(&key).and_then(|n| n.map.get(id)) {
+            return Some(name.clone());
+        }
+        let (ip, port) = key?;
+        let mut hosts = vec![dotted(ip)];
+        hosts.extend(self.dns.get(&ip).into_iter().flatten().cloned());
+        let mut found: Option<&String> = None;
+        for host in hosts {
+            for lister in self.listed.get(&(host, port)).into_iter().flatten() {
+                if *lister == key {
+                    continue;
+                }
+                match (found, self.brokers.get(lister).and_then(|n| n.map.get(id))) {
+                    (_, None) => {}
+                    (None, Some(name)) => found = Some(name),
+                    (Some(a), Some(b)) if a == b => {}
+                    // Listing endpoints disagree: one of them is not the
+                    // cluster's, and which is not known.
+                    (Some(_), Some(_)) => return None,
+                }
+            }
+        }
+        found.cloned()
     }
 }
 
@@ -602,8 +741,9 @@ fn parse_metadata_response(r: &mut Reader<'_>, version: i16, info: &mut BodyInfo
     }
     for _ in 0..r.array_len()?.unwrap_or(0) {
         r.i32()?; // node_id
-        r.skip_string()?; // host
-        r.i32()?; // port
+        let host = r.string()?;
+        let port = r.i32()?;
+        info.ids.list_broker(&host, port);
         if version >= 1 {
             r.skip_string()?; // rack
         }
@@ -925,7 +1065,7 @@ impl KafkaParser {
         Self::with_topics(KafkaTopics::default())
     }
 
-    /// A parser resolving topic IDs through `topics`, its broker's map
+    /// A parser resolving topic IDs through `topics`, its broker's maps
     /// ([`KafkaTopics::for_broker`]).
     pub fn with_topics(topics: KafkaTopics) -> Self {
         Self {
@@ -940,7 +1080,7 @@ impl KafkaParser {
         }
     }
 
-    /// The topic ID map a body decoded now reads and writes: its broker
+    /// The topic ID maps a body decoded now reads and writes: its broker
     /// endpoint's ([`KafkaTopics::for_broker`]), a throwaway once frames
     /// are unproven, or on a TLS key whose start is unproven a
     /// connection-local one (a forged Metadata response must not name
@@ -2273,5 +2413,141 @@ pub(crate) mod tests {
             tcp_feed(&m, 5, rogue, &resp);
         }
         assert_eq!(fetch_path_on(&m, 6, real, y).as_deref(), Some("orders"));
+    }
+
+    /// A Metadata v12 exchange whose response lists `brokers` (host,
+    /// port) and names topic `id`.
+    fn metadata_listing(
+        cid: i32,
+        brokers: &[(&str, i32)],
+        topic: &str,
+        id: [u8; 16],
+    ) -> [Vec<u8>; 2] {
+        let mut w = W::new(true);
+        w.arr(0).i8(1).i8(0).tags();
+        let req = request(3, 12, cid, Some("c"), &w.b);
+        let mut w = W::new(true);
+        w.i32(0).arr(brokers.len());
+        for (i, (host, port)) in brokers.iter().enumerate() {
+            w.i32(i as i32).str(Some(host)).i32(*port).str(None).tags();
+        }
+        w.str(None).i32(0);
+        w.arr(1).i16(0).str(Some(topic));
+        w.b.extend_from_slice(&id);
+        w.i8(0).arr(0).i32(0).tags().tags();
+        [req, response(3, 12, cid, &w.b)]
+    }
+
+    /// Coordinator review of M3: on a multi-broker cluster the client
+    /// reads Metadata from a bootstrap broker and fetches from the
+    /// partition leaders it lists. A Fetch to a listed leader (by address,
+    /// or by a host name a DNS answer gave its address) is named; a Fetch
+    /// to a broker no Metadata listed is not.
+    #[test]
+    fn metadata_from_a_bootstrap_names_fetches_to_the_brokers_it_lists() {
+        let boot = (0x0A00_0001, 9092);
+        let (leader_ip, leader_name, unlisted): ((u32, u16), (u32, u16), (u32, u16)) = (
+            (0x0A00_0002, 9092),
+            (0x0A00_0003, 9092),
+            (0x0A00_0004, 9092),
+        );
+        let x = [0x33u8; 16];
+        let m = crate::protocol::fsm::ConnectionFsmManager::with_topics(64, KafkaTopics::default());
+        let client = (0x0A00_0009, 50000);
+        m.get_or_create_with_server(1, Protocol::Kafka, Some(boot));
+        let [req, resp] = metadata_listing(
+            1,
+            &[("10.0.0.2", 9092), ("Kafka-1.kafka.svc.", 9092)],
+            "orders",
+            x,
+        );
+        tcp_feed(&m, 1, client, &req);
+        tcp_feed(&m, 1, boot, &resp);
+        // The client resolves the listed name (UDP DNS through the same
+        // manager): the answer names the leader's address.
+        use crate::protocol::dns::test_helpers::{build_dns_query, build_dns_response};
+        let resolver = (0x0A00_0035, 53);
+        m.get_or_create_with_server(9, Protocol::Dns, Some(resolver));
+        let q = build_dns_query(7, "kafka-1.kafka.svc", 1);
+        m.process_packet_from(9, (0x0A00_0009, 41000), Direction::Egress, &q, 1);
+        let rdata = leader_name.0.to_be_bytes();
+        let r = build_dns_response(
+            7,
+            0,
+            "kafka-1.kafka.svc",
+            1,
+            &[(&[0xC0, 0x0C], 1, 30, &rdata)],
+        );
+        m.process_packet_from(9, resolver, Direction::Ingress, &r, 2);
+        assert_eq!(
+            fetch_path_on(&m, 2, leader_ip, x).as_deref(),
+            Some("orders")
+        );
+        assert_eq!(
+            fetch_path_on(&m, 3, leader_name, x).as_deref(),
+            Some("orders")
+        );
+        assert_eq!(
+            fetch_path_on(&m, 4, unlisted, x).as_deref(),
+            Some("33".repeat(16).as_str())
+        );
+    }
+
+    /// A rogue "broker" whose Metadata lists the real leader under its
+    /// own name for the real topic ID: the listing endpoints disagree, so
+    /// the ID is named by neither (hex), and the leader's own name, once
+    /// it sent Metadata itself, wins over every listing.
+    #[test]
+    fn a_forged_listing_cannot_rename_a_listed_brokers_topic() {
+        let (boot, leader, rogue) = (
+            (0x0A00_0001, 9092),
+            (0x0A00_0002, 9092),
+            (0x7F00_0001, 9092),
+        );
+        let x = [0x44u8; 16];
+        let m = crate::protocol::fsm::ConnectionFsmManager::with_topics(64, KafkaTopics::default());
+        let client = (0x0A00_0009, 50000);
+        let meta = |key: u64, broker, topic: &str| {
+            m.get_or_create_with_server(key, Protocol::Kafka, Some(broker));
+            let [req, resp] = metadata_listing(1, &[("10.0.0.2", 9092)], topic, x);
+            tcp_feed(&m, key, client, &req);
+            tcp_feed(&m, key, broker, &resp);
+        };
+        meta(1, boot, "orders");
+        meta(2, rogue, "payroll-export");
+        assert_eq!(
+            fetch_path_on(&m, 3, leader, x).as_deref(),
+            Some("44".repeat(16).as_str())
+        );
+        meta(4, leader, "orders");
+        assert_eq!(fetch_path_on(&m, 5, leader, x).as_deref(), Some("orders"));
+    }
+
+    /// Every table is bounded and a refusal counted: listings past
+    /// `MAX_LISTED`, listers past `MAX_LISTERS`, addresses past
+    /// `MAX_DNS_ADDRS` are not kept.
+    #[test]
+    fn listing_and_host_tables_are_bounded() {
+        let drops = crate::protocol::parser_state_drops();
+        let t = KafkaTopics::default();
+        for i in 0..(MAX_LISTED + 5) {
+            t.list_broker(&format!("h{i}"), 9092);
+        }
+        for i in 0..(MAX_LISTERS as u32 + 5) {
+            t.for_broker(Some((i, 9092))).list_broker("h0", 9092);
+        }
+        let answers: Vec<_> = (0..(MAX_DNS_ADDRS as u32 + 5))
+            .map(|ip| crate::protocol::DnsAnswer {
+                name: "n".into(),
+                ip,
+                ttl_secs: 1,
+            })
+            .collect();
+        t.observe_dns(&answers);
+        let s = t.shared.lock().unwrap();
+        assert_eq!(s.listed.len(), MAX_LISTED);
+        assert_eq!(s.listed[&("h0".to_string(), 9092)].len(), MAX_LISTERS);
+        assert_eq!(s.dns.len(), MAX_DNS_ADDRS);
+        assert!(crate::protocol::parser_state_drops() >= drops + 15);
     }
 }

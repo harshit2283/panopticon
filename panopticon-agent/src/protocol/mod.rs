@@ -350,9 +350,15 @@ pub const PARSER_STATE_PER_CONNECTION: usize = 4 << 20;
 static STATE_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `panopticon_parser_state_drops_total`: times a parser dropped state
-/// because its connection's or the process's budget was spent.
+/// because its connection's or the process's budget was spent, or a
+/// bounded table (Kafka topic IDs, listed brokers, broker host names)
+/// was full.
 pub fn parser_state_drops() -> u64 {
     STATE_DROPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn count_state_drop() {
+    STATE_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(not(test))]

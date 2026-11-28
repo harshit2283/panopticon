@@ -463,8 +463,9 @@ pub struct ConnectionFsmManager {
     /// Stream origins of connections whose first payload has not arrived.
     origins: DashMap<u64, Origin>,
     max_connections: usize,
-    /// The pipeline's Kafka topic ID maps: each Kafka parser gets its
-    /// connection's broker endpoint's ([`super::kafka::KafkaTopics::for_broker`]).
+    /// The pipeline's Kafka topic ID maps: each Kafka parser reads its
+    /// connection's broker endpoint's, and those of the endpoints that
+    /// listed it ([`super::kafka::KafkaTopics::for_broker`]).
     topics: super::kafka::KafkaTopics,
 }
 
@@ -630,7 +631,25 @@ impl ConnectionFsmManager {
         timestamp_ns: u64,
     ) -> Option<FsmResult> {
         let mut entry = self.connections.get_mut(&conn_id)?;
-        Some(self.feed(&mut entry, direction, data, timestamp_ns))
+        let r = self.feed(&mut entry, direction, data, timestamp_ns);
+        Some(self.observed(entry.fsm.protocol(), r))
+    }
+
+    /// DNS answers name the addresses of brokers a Kafka Metadata
+    /// response listed by host name ([`super::kafka::KafkaTopics`]).
+    fn observed(&self, protocol: Protocol, r: FsmResult) -> FsmResult {
+        if protocol == Protocol::Dns {
+            match &r {
+                FsmResult::MessageComplete(m) => self.topics.observe_dns(&m.dns_answers),
+                FsmResult::Messages(ms) => {
+                    for m in ms {
+                        self.topics.observe_dns(&m.dns_answers);
+                    }
+                }
+                _ => {}
+            }
+        }
+        r
     }
 
     /// Feed a packet sent by `src`. If the connection's server endpoint is
@@ -646,7 +665,8 @@ impl ConnectionFsmManager {
     ) -> Option<FsmResult> {
         let mut entry = self.connections.get_mut(&conn_id)?;
         let direction = entry.direction_of(src, capture_direction);
-        Some(self.feed(&mut entry, direction, data, timestamp_ns))
+        let r = self.feed(&mut entry, direction, data, timestamp_ns);
+        Some(self.observed(entry.fsm.protocol(), r))
     }
 
     /// A fresh parser for `entry`, of its protocol, given what the entry
