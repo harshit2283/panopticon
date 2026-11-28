@@ -111,6 +111,30 @@ struct Args {
     /// privileges and loads no eBPF.
     #[arg(long, value_name = "FILE")]
     replay_bench: Option<String>,
+
+    /// Relay and record TCP through a userspace proxy. Use IPv4 address:port on each side.
+    /// Needs --privacy-mode full. Loads no eBPF.
+    #[arg(long, value_name = "LISTEN=UPSTREAM", requires = "record_out",
+          conflicts_with_all = ["capture_raw", "decode_capture", "replay_bench", "smoke_test"])]
+    record_proxy: Option<replay::record_proxy::ProxyAddresses>,
+
+    /// Write unredacted proxy traffic to this owner-only PNCAP file.
+    #[arg(long, value_name = "FILE", requires = "record_proxy")]
+    record_out: Option<String>,
+
+    /// Exit after recording this many client connections.
+    #[arg(long, value_name = "N", default_value_t = 1, requires = "record_proxy",
+          value_parser = clap::value_parser!(u32).range(1..))]
+    record_connections: u32,
+
+    /// Fail if no client connects within this many seconds while waiting for one.
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = 60,
+        requires = "record_proxy"
+    )]
+    record_wait: u64,
 }
 
 /// mimalloc instead of glibc malloc: parser workers allocate messages that
@@ -123,7 +147,7 @@ const FULL_MODE_WARNING: &str = "PRIVACY MODE FULL: captured payloads, including
      TLS traffic, credentials and personal data, are written UNREDACTED to the configured \
      export and dump files. Restrict access to them and delete them when done.";
 
-/// The privacy mode for the offline tools (`--decode-capture`, `--pcap`):
+/// The privacy mode for `--decode-capture`, `--pcap` and `--record-proxy`:
 /// `--privacy-mode`, else the config file's `[privacy] mode`, else the default.
 fn offline_privacy_mode(args: &Args) -> Result<config::PrivacyMode> {
     if let Some(mode) = args
@@ -139,9 +163,36 @@ fn offline_privacy_mode(args: &Args) -> Result<config::PrivacyMode> {
     })
 }
 
+fn require_record_proxy_full(args: &Args) -> Result<()> {
+    let mode = offline_privacy_mode(args)?;
+    if mode != config::PrivacyMode::Full {
+        anyhow::bail!(
+            "--record-proxy / --record-out writes proxied payloads unredacted; \
+             it needs [privacy] mode = \"full\" (--privacy-mode full), but the mode is \"{mode}\""
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+
+    if let (Some(addresses), Some(out)) = (args.record_proxy, args.record_out.as_deref()) {
+        require_record_proxy_full(&args)?;
+        disable_core_dumps()?;
+        install_panic_hook();
+        eprintln!(
+            "panopticon: WARNING: --record-out writes proxied payloads UNREDACTED. Restrict access to the capture and delete it when done."
+        );
+        return replay::record_proxy::run(
+            addresses,
+            out,
+            args.record_connections,
+            std::time::Duration::from_secs(args.record_wait),
+        )
+        .await;
+    }
 
     #[cfg(unix)]
     if args.decode_capture.is_some() {
@@ -708,6 +759,22 @@ fn disable_core_dumps() -> Result<()> {
     check_prctl(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) })
 }
 
+#[cfg(not(target_os = "linux"))]
+fn disable_core_dumps() -> Result<()> {
+    let limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: setrlimit reads the initialized limit for this process.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
+        anyhow::bail!(
+            "refusing to start: setting RLIMIT_CORE failed ({}); a core dump could expose captured data",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn check_prctl(ret: i32) -> Result<()> {
     if ret != 0 {
@@ -955,6 +1022,87 @@ mod tests {
             "out.pcap",
         ]);
         assert_eq!(args.pcap.as_deref(), Some("out.pcap"));
+    }
+
+    #[test]
+    fn test_cli_record_proxy_needs_full_privacy() {
+        for mode in ["redacted", "metrics_only", "full"] {
+            let args = Args::try_parse_from([
+                "panopticon-agent",
+                "--record-proxy",
+                "127.0.0.1:8081=127.0.0.1:8080",
+                "--record-out",
+                "out.pncap",
+                "--privacy-mode",
+                mode,
+            ])
+            .unwrap();
+            match super::require_record_proxy_full(&args) {
+                Ok(()) => assert_eq!(mode, "full"),
+                Err(err) => {
+                    assert_ne!(mode, "full");
+                    let err = err.to_string();
+                    assert!(
+                        err.contains("--privacy-mode full") && err.contains(mode),
+                        "{err}"
+                    );
+                }
+            }
+            assert_eq!(args.record_connections, 1);
+            assert_eq!(args.record_wait, 60);
+        }
+    }
+
+    #[test]
+    fn test_cli_record_proxy_validates_endpoints_and_options() {
+        let parse = |address| {
+            Args::try_parse_from([
+                "panopticon-agent",
+                "--record-proxy",
+                address,
+                "--record-out",
+                "out.pncap",
+            ])
+        };
+        let args = parse("127.0.0.1:8081=127.0.0.1:8080").unwrap();
+        let addresses = args.record_proxy.unwrap();
+        assert_eq!(addresses.listen.to_string(), "127.0.0.1:8081");
+        assert_eq!(addresses.upstream.to_string(), "127.0.0.1:8080");
+        for (address, error) in [
+            ("127.0.0.1:8081", "LISTEN=UPSTREAM"),
+            ("=127.0.0.1:8080", "LISTEN"),
+            ("127.0.0.1:8081=", "UPSTREAM"),
+            ("localhost:8081=127.0.0.1:8080", "LISTEN"),
+            ("127.0.0.1:8081=[::1]:8080", "UPSTREAM"),
+            ("127.0.0.1:8081=127.0.0.1:8080=127.0.0.1:8082", "UPSTREAM"),
+        ] {
+            let message = parse(address).unwrap_err().to_string();
+            assert!(message.contains(error), "{message}");
+        }
+        let base = [
+            "panopticon-agent",
+            "--record-proxy",
+            "127.0.0.1:8081=127.0.0.1:8080",
+        ];
+        assert!(Args::try_parse_from(base).is_err());
+        assert!(Args::try_parse_from(["panopticon-agent", "--record-out", "out.pncap"]).is_err());
+        let base = [&base[..], &["--record-out", "out.pncap"]].concat();
+        let args = Args::try_parse_from(
+            [
+                &base[..],
+                &["--record-connections", "2", "--record-wait", "0"],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(args.record_connections, 2);
+        assert_eq!(args.record_wait, 0);
+        assert!(
+            Args::try_parse_from([&base[..], &["--record-connections", "0"]].concat()).is_err()
+        );
+        for flag in ["--record-wait", "--record-connections"] {
+            assert!(Args::try_parse_from(["panopticon-agent", flag, "2"]).is_err());
+        }
     }
 
     #[test]

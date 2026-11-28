@@ -24,8 +24,10 @@ use std::path::Path;
 use panopticon_common::DataEvent;
 use panopticon_common::parse_data_event_bytes;
 
+pub(crate) mod record_proxy;
 #[cfg(test)]
 mod synthetic;
+mod tcp_events;
 
 /// Magic bytes identifying a Panopticon capture file.
 const MAGIC: &[u8; 6] = b"PNCAP\x01";
