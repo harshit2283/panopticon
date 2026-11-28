@@ -641,7 +641,7 @@ setting covers that range, `[privacy] mode` in the config file or
 | Mode | What can leave the agent |
 |---|---|
 | `full` | Everything: the event export unredacted (known credential forms still masked, best effort, unless `mask_credentials = false`, §5.3), and the raw dump of every payload with TLS decrypted (§5.5). |
-| `redacted` (default) | Events with every detected PII value replaced by `<CATEGORY>` (§5.3) in the JSON export, OTLP spans and `--log-events` output. No raw dump. |
+| `redacted` (default) | Events with every detected PII value in the captured fields replaced by `<CATEGORY>` (§5.3) in the JSON export, OTLP spans and `--log-events` output. The connection's own addresses, ports and `pid` (`src_*`, `dst_*`, `pid`, `dns_answers[].ip`, §5.1) are exported as captured, not masked. No raw dump. |
 | `metrics_only` | Prometheus metrics, `/debug/state` counters and the PII audit log (category and count per service, never values or paths). No per-request export, no raw dump, no OTLP. Paths, query templates, headers and bodies are dropped as soon as PII has been counted, so they reach no sink, and no log at info level or above. The service map still names services (Kubernetes workload, DNS name or `ip:port`) and protocols; the audit log names them by Kubernetes workload or `ip:port` only. |
 
 The mode is enforced, not advisory. Settings that would contradict it stop
@@ -737,7 +737,7 @@ One JSON object per completed exchange. A real record (body shortened):
 | `response_size_bytes` | Full body size, even when the body was larger than what was kept |
 | `headers` | Header names and values as sent on the wire (HTTP, HTTP/2 and gRPC metadata including `:path`; DNS `qtype`) |
 | `dns_answers` | DNS responses: the A records (`name`, `ip` as a 32-bit integer, `ttl_secs`) that answer a query seen on the same flow, sent by its server side, owned by the query name or its CNAME chain. They name services in the graph |
-| `src_*`, `dst_*` | Addresses of the packet that completed the exchange (usually the response). Addresses are IPv4 as a 32-bit integer (`2130706433` = `127.0.0.1`). |
+| `src_*`, `dst_*` | Addresses of the packet that completed the exchange (usually the response). Addresses are IPv4 as a 32-bit integer (`2130706433` = `127.0.0.1`). Exported as captured in `redacted` too: masking applies to the captured fields, not to the connection's own addresses (an `IpV4` value inside a header or body is masked) |
 | `pid` | TLS exchanges: the process whose TLS calls were captured |
 | `src_workload`, `dst_workload` | Kubernetes identity of `src_addr` / `dst_addr` (§5.6), e.g. `payments/checkout`. Present only with Kubernetes identity on and the address known to the API. |
 | `pii.entities` | What was found. `start` and `end` are byte offsets into the field it was found in, as captured (a value found decoded, `alice%40example.com`, spans the bytes it was decoded from), so they give each value's length even in `redacted` |
@@ -780,7 +780,7 @@ Categories (redaction placeholder in brackets):
 | `Iban` (`<IBAN>`) | IBANs, compact or spaced, passing mod-97 |
 | `Ifsc` (`<IFSC>`) | Indian bank branch codes (`SBIN0001234`), only after the word "ifsc" |
 | `BankAccountIn` (`<BANK_ACCOUNT_IN>`) | 9 to 18 digits, only after an account word: `acct`, `a/c`, `account_no`, `account number`, `bank_account`, `beneficiary` and similar (not `account` alone, nor `account_id`) |
-| `IpV4` (`<IP_V4>`) | Every IPv4 address (client addresses are personal data) |
+| `IpV4` (`<IP_V4>`) | Every IPv4 address in a captured field (client addresses are personal data). The connection's own `src_addr` / `dst_addr` and `dns_answers[].ip` are not masked (§5.1) |
 | `Jwt` (`<JWT>`) | JSON Web Tokens |
 | `ApiKey` (`<API_KEY>`) | A value after `api_key`, `secret_key`, `access_token` and similar |
 | `AwsKey` (`<AWS_KEY>`) | AWS access key IDs (`AKIA…`, `ASIA…`) |
