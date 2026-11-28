@@ -415,7 +415,9 @@ pub struct GoReadCall {
     pub depth: u64,
 }
 
-/// Connection tracking info stored in CONN_MAP.
+/// Connection tracking info. No eBPF map stores it any more (the unused
+/// CONN_MAP and PID_TO_CONN were removed); its layout stays pinned by the
+/// ABI tests.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ConnInfo {

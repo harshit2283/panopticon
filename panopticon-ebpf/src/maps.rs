@@ -8,9 +8,9 @@ use aya_ebpf::macros::map;
 use aya_ebpf::maps::ring_buf::RingBufEntry;
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, PerfEventArray, RingBuf};
 use panopticon_common::{
-    CONFIG_ENTRIES, CONFIG_PID_FILTER_ON, CONFIG_RING_SHARD_MASK, CONN_CAP_STATS_LEN, ConnInfo,
+    CONFIG_ENTRIES, CONFIG_PID_FILTER_ON, CONFIG_RING_SHARD_MASK, CONN_CAP_STATS_LEN,
     DATA_EVENT_HEADER_LEN, DATA_RING_SHARDS, DataEvent, GO_READS_IN_FLIGHT, GoGuardCalls,
-    GoReadCall, GoReadKey, MAX_CGROUP_ALLOW, MAX_CONN_CAP, MAX_CONNECTIONS, MAX_PAYLOAD_SIZE,
+    GoReadCall, GoReadKey, MAX_CGROUP_ALLOW, MAX_CONN_CAP, MAX_PAYLOAD_SIZE,
     MAX_PID_FILTER, PENDING_CTL_ENTRIES, PENDING_LISTENER_BUCKETS, TLS_SCRATCH_SIZE, ring_shard,
     scope::{NETDEV_OFFS_LEN, SCOPE_DROP_REASONS, STREAM_OFF_UNKNOWN},
 };
@@ -269,17 +269,6 @@ pub static DATA_EVENTS_PERF: PerfEventArray<DataEvent> = PerfEventArray::new(0);
 #[map]
 pub static PROCESS_EVENTS: RingBuf = RingBuf::with_byte_size(64 * 1024, 0);
 
-/// Active connection tracking. Key: socket_cookie (u64).
-/// LRU so that closes we never observe (missed kprobes, close on another
-/// thread) age out instead of permanently filling the map.
-#[map]
-pub static CONN_MAP: LruHashMap<u64, ConnInfo> = LruHashMap::with_max_entries(MAX_CONNECTIONS, 0);
-
-/// PID → cgroup_id mapping for container identity resolution.
-/// LRU for the same reason as CONN_MAP (missed exit events).
-#[map]
-pub static PID_CGROUP_MAP: LruHashMap<u32, u64> = LruHashMap::with_max_entries(MAX_CONNECTIONS, 0);
-
 /// Runtime configuration array. Indices defined by CONFIG_* constants.
 #[map]
 pub static CONFIG: Array<u64> = Array::with_max_entries(CONFIG_ENTRIES, 0);
@@ -526,18 +515,10 @@ pub static GO_GUARD_CALLS: HashMap<GoReadKey, GoGuardCalls> =
 #[map]
 pub static PROC_EPOCH: HashMap<u32, u64> = HashMap::with_max_entries(TLS_SCRATCH_SIZE, 0);
 
-/// Go ABI metadata — maps PID to detected Go ABI version for register-based
-/// argument extraction. Key: pid, Value: ABI version flags.
-#[map]
-pub static GO_ABI_MAP: HashMap<u32, u64> = HashMap::with_max_entries(1024, 0);
-
-/// PID to connection info mapping. Populated during connect/accept kprobes,
-/// looked up in TLS uprobes to fill src/dst address info.
-#[map]
-pub static PID_TO_CONN: HashMap<u64, ConnInfo> = HashMap::with_max_entries(MAX_CONNECTIONS, 0);
-
-/// IPv6 packet drop counter. Single-element array used as atomic counter.
-/// Index 0: total IPv6 packets dropped (not yet supported).
+/// IPv6 packet drop counter (index 0), not read by user space. Kept: taking
+/// its increment out of `scope_skb_*` changes their bytecode (+50 verified
+/// instructions on 6.8), and their verifier headroom on 4.18 and 5.15 is
+/// tight. Not atomic, so a count only.
 #[map]
 pub static IPV6_DROPS: Array<u64> = Array::with_max_entries(1, 0);
 
