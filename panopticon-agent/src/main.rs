@@ -338,7 +338,7 @@ async fn main() -> Result<()> {
         let conn_cap = loader::take_conn_cap(&mut programs.ebpf, &agent_config);
 
         // 2. Initial TLS library scan (still has exclusive &mut access)
-        let mut attached_libs = platform::proc_scanner::Attached::default();
+        let mut tls_attach = platform::proc_scanner::TlsAttachState::default();
         if agent_config.tls_scan_enabled {
             let targets = platform::proc_scanner::scan_all_processes();
             // Tracked by the file examined (never a fresh stat of the
@@ -346,14 +346,10 @@ async fn main() -> Result<()> {
             // (proc_scanner.rs `target_file_id`), and only once attached: a refused path
             // falls back to the file's next one, and the next scan retries.
             let (_, tls_probes) =
-                platform::proc_scanner::attach_each(&targets, &mut attached_libs, |target| {
-                    loader::attach_tls_uprobes(
-                        &mut programs.ebpf,
-                        target,
-                        &mut programs._links,
-                        programs.go_reads,
-                    )
+                platform::proc_scanner::attach_each(&targets, &mut tls_attach.attached, |target| {
+                    loader::attach_tls_uprobes(&mut programs.ebpf, target, programs.go_reads)
                 });
+            platform::proc_scanner::publish_attach_counts(tls_attach.attached.counts());
             info!(
                 targets = targets.len(),
                 probes = tls_probes,
@@ -365,9 +361,7 @@ async fn main() -> Result<()> {
         let programs_cgroup_root = programs.cgroup_root.take();
         let shared_ebpf = Arc::new(Mutex::new(loader::EbpfState {
             ebpf: programs.ebpf,
-            links: programs._links,
-            attached_libs,
-            go_retry: Default::default(),
+            _links: programs._links,
             go_reads: programs.go_reads,
         }));
         let cgroup_root = programs_cgroup_root;
@@ -378,6 +372,7 @@ async fn main() -> Result<()> {
             tokio::spawn(platform::proc_scanner::tls_scanner_task(
                 Arc::clone(&shared_ebpf),
                 agent_config.tls_scan_interval,
+                tls_attach,
             ))
         });
 

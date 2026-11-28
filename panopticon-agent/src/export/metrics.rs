@@ -48,6 +48,14 @@ pub struct AgentMetrics {
     pub conn_cap_truncated_before_raise: Counter<u64>,
     pub conn_cap_write_failed: Counter<u64>,
     pub conn_cap_refused: Counter<u64>,
+    /// TLS uprobe attaches (proc_scanner.rs `AttachCounts`): kept now and
+    /// their probes, released, refused at the bound, Go retry records
+    /// evicted.
+    pub tls_attaches: Gauge<u64, AtomicU64>,
+    pub tls_probes: Gauge<u64, AtomicU64>,
+    pub tls_released: Counter<u64>,
+    pub tls_refused_full: Counter<u64>,
+    pub tls_retry_evicted: Counter<u64>,
     /// `panopticon_credential_matches_total{source="user"|"builtin"}`.
     pub credential_matches_user: Counter<u64>,
     pub credential_matches_builtin: Counter<u64>,
@@ -222,6 +230,36 @@ impl AgentMetrics {
             ),
         );
 
+        let tls_attaches: Gauge<u64, AtomicU64> = Gauge::default();
+        registry.register(
+            "panopticon_tls_attached_files",
+            "TLS uprobe attaches kept: one per library or Go binary file and container mount \
+             some process maps",
+            tls_attaches.clone(),
+        );
+        let tls_probes: Gauge<u64, AtomicU64> = Gauge::default();
+        registry.register(
+            "panopticon_tls_uprobes",
+            "TLS uprobes attached, over every attach",
+            tls_probes.clone(),
+        );
+        let tls_released = conn_cap(
+            &mut registry,
+            "panopticon_tls_released_files",
+            "TLS uprobe attaches detached because no process mapped the file in two scans",
+        );
+        let tls_refused_full = conn_cap(
+            &mut registry,
+            "panopticon_tls_attach_refused_full",
+            "TLS attaches not made because 4,096 attaches or 65,536 uprobes are kept; the \
+             file is tried again at the next scan",
+        );
+        let tls_retry_evicted = conn_cap(
+            &mut registry,
+            "panopticon_tls_go_retry_evicted",
+            "Go binaries in attach backoff forgotten because 4,096 are already tracked",
+        );
+
         let raw_capture_dropped = Counter::<u64>::default();
         registry.register(
             "panopticon_raw_capture_dropped",
@@ -297,6 +335,11 @@ impl AgentMetrics {
             conn_cap_truncated_before_raise,
             conn_cap_write_failed,
             conn_cap_refused,
+            tls_attaches,
+            tls_probes,
+            tls_released,
+            tls_refused_full,
+            tls_retry_evicted,
             credential_matches_user,
             credential_matches_builtin,
             pod_unresolved,
@@ -421,6 +464,16 @@ impl AgentMetrics {
             counter
                 .inner()
                 .store(value.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        let tls = crate::platform::proc_scanner::tls_attach_counts();
+        self.tls_attaches.set(tls.attaches as u64);
+        self.tls_probes.set(tls.probes as u64);
+        for (counter, value) in [
+            (&self.tls_released, tls.released),
+            (&self.tls_refused_full, tls.refused_full),
+            (&self.tls_retry_evicted, tls.retry_evicted),
+        ] {
+            counter.inner().store(value, Ordering::Relaxed);
         }
         let (user, builtin) = crate::protocol::credential_matches();
         self.credential_matches_user

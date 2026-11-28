@@ -370,9 +370,19 @@ production-hardened compliance platform.
     anonymous device, which can forge an attached key on kernels whose
     maps show the overlay's inode (needs `/dev/fuse` and user namespaces,
     denied by default Docker and Kubernetes); copies that grow with every
-    ctime change, whose cookies repeat past 63 on one uprobe; and a
-    process still running a deleted (replaced) library, skipped until it
-    restarts.
+    ctime change while processes still map the file, whose cookies repeat
+    past 63 on one uprobe; and a process still running a deleted
+    (replaced) library, skipped until it restarts.
+  - An attach no process has used in two scans is released: its probes
+    are detached and its key forgotten, so container churn no longer grows
+    the agent's uprobes and descriptors (unit-tested with 10,000
+    containers in sequence: two attaches kept, against 10,000 and 70,000
+    probes before). A process attached before its file was copied up
+    keeps its probes while it runs. Bounded at 4,096 attaches and 65,536
+    probes; past either, new TLS files are not attached
+    (`panopticon_tls_attach_refused_full_total`) until others are
+    released. A process that maps a file in the scan interval after its
+    attach was released waits for the next scan, as a new file does.
   - TLS exchanges carry their socket addresses and join the service graph:
     validated via the `sock_send/recv_length` tracepoints (kernel 6.3+) and
     via the fentry fallback (RHEL 8 and 9); the kprobe fallback for kernels

@@ -136,20 +136,11 @@ pub struct LoadedPrograms {
 /// Shared eBPF state for concurrent access between event loop and scanner.
 pub struct EbpfState {
     pub ebpf: Ebpf,
-    pub links: Vec<Box<dyn std::any::Any + Send>>,
-    /// The key of each attach of TLS uprobes
-    /// ([`crate::platform::proc_scanner::target_file_id`]): the file
-    /// examined (never a fresh stat of a workload path) with its whole
-    /// identity, ctime included, and the device and inode of the mapping.
-    /// A copy-up, a rewrite or a recycled inode number gives a new key and
-    /// attaches again. Never pruned: the links stay attached for the
-    /// agent's life, so forgetting a key attached it again (duplicate
-    /// probes) when a process mapped the file again. Where probe copies
-    /// cannot be told apart (no attach cookies), also the inode each
-    /// attach landed on.
-    pub attached_libs: crate::platform::proc_scanner::Attached,
-    /// Go binaries that attached no probe, and when to try them again.
-    pub go_retry: crate::platform::proc_scanner::GoRetry,
+    /// The links attached at load ([`LoadedPrograms::_links`]). TLS uprobe
+    /// links are not here: the TLS scanner keeps them per attach and
+    /// detaches them when no process uses the file any more
+    /// ([`crate::platform::proc_scanner::TlsAttachState`]).
+    pub _links: Vec<Box<dyn std::any::Any + Send>>,
     /// [`LoadedPrograms::go_reads`].
     pub go_reads: bool,
 }
@@ -401,12 +392,16 @@ pub fn sync_config_to_ebpf(
 /// landed on ([`crate::platform::proc_scanner::landed_inode`]), so that
 /// another mount of the same file is not attached again
 /// ([`crate::platform::proc_scanner::Attached::covers`]).
+///
+/// The attach's links come back with it, to be detached when no process
+/// uses the file any more ([`detach_tls_links`]); an attach that put no
+/// probe on (0) detaches what it did attach (a return probe without its
+/// entry) before returning.
 pub fn attach_tls_uprobes(
     ebpf: &mut Ebpf,
     target: &TlsTarget,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
     go_reads: bool,
-) -> crate::platform::proc_scanner::Attach {
+) -> crate::platform::proc_scanner::Attach<TlsLinks> {
     use std::os::fd::AsRawFd;
     let file = match crate::platform::proc_scanner::open_examined(target) {
         Ok(file) => file,
@@ -419,7 +414,11 @@ pub fn attach_tls_uprobes(
         library_path: format!("/proc/self/fd/{}", file.as_raw_fd()),
         ..target.clone()
     };
-    let probes = attach_tls_uprobes_to(ebpf, &pinned, links, go_reads);
+    let mut links = TlsLinks::new();
+    let probes = attach_tls_uprobes_to(ebpf, &pinned, &mut links, go_reads);
+    if probes == 0 {
+        detach_tls_links(ebpf, std::mem::take(&mut links));
+    }
     let landed = match target.file_key {
         Some(key) if probes > 0 && probe_copies_all_emit() => {
             crate::platform::proc_scanner::landed_inode(&file, key)
@@ -436,7 +435,35 @@ pub fn attach_tls_uprobes(
             "TLS uprobes attached"
         );
     }
-    crate::platform::proc_scanner::Attach { probes, landed }
+    crate::platform::proc_scanner::Attach {
+        probes,
+        landed,
+        links,
+    }
+}
+
+/// The uprobe links of one attach of TLS uprobes: each probe's program
+/// name and link id, to detach them together ([`detach_tls_links`]).
+pub type TlsLinks = Vec<(String, aya::programs::uprobe::UProbeLinkId)>;
+
+/// Detach every probe of an attach ([`attach_tls_uprobes`]): its perf
+/// event and uprobe consumer are released. Returns the probes detached.
+pub fn detach_tls_links(ebpf: &mut Ebpf, links: TlsLinks) -> usize {
+    let mut detached = 0;
+    for (prog, id) in links {
+        let Some(p) = ebpf
+            .program_mut(&prog)
+            .and_then(|p| <&mut UProbe>::try_from(p).ok())
+        else {
+            warn!(prog, "Cannot detach uprobe: no such program");
+            continue;
+        };
+        match p.detach(id) {
+            Ok(()) => detached += 1,
+            Err(e) => warn!(prog, error = %e, "Failed to detach uprobe"),
+        }
+    }
+    detached
 }
 
 /// Whether every copy of a probe on one inode emits: this kernel cannot
@@ -461,7 +488,7 @@ fn restricted_kernel_scope(ebpf: &Ebpf) -> bool {
 fn attach_tls_uprobes_to(
     ebpf: &mut Ebpf,
     target: &TlsTarget,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
+    links: &mut TlsLinks,
     go_reads: bool,
 ) -> usize {
     let mut attached = 0;
@@ -469,18 +496,17 @@ fn attach_tls_uprobes_to(
     // socket address (tls_probes.rs `ssl_write_ret`). The return probe goes
     // first: an entry without it would open calls nothing emits.
     let write_at_return = restricted_kernel_scope(ebpf);
-    let write_ret =
-        |ebpf: &mut Ebpf, offset: u64, links: &mut Vec<Box<dyn std::any::Any + Send>>| {
-            !write_at_return
-                || attach_uretprobe(
-                    ebpf,
-                    "ssl_write_ret",
-                    &target.library_path,
-                    offset,
-                    None,
-                    links,
-                )
-        };
+    let write_ret = |ebpf: &mut Ebpf, offset: u64, links: &mut TlsLinks| {
+        !write_at_return
+            || attach_uretprobe(
+                ebpf,
+                "ssl_write_ret",
+                &target.library_path,
+                offset,
+                None,
+                links,
+            )
+    };
 
     match &target.tls_type {
         TlsType::OpenSsl {
@@ -625,9 +651,9 @@ fn attach_tls_uprobes_to(
 pub fn attach_tls_uprobes_on_state(
     state: &mut EbpfState,
     target: &TlsTarget,
-) -> crate::platform::proc_scanner::Attach {
+) -> crate::platform::proc_scanner::Attach<TlsLinks> {
     let go_reads = state.go_reads;
-    attach_tls_uprobes(&mut state.ebpf, target, &mut state.links, go_reads)
+    attach_tls_uprobes(&mut state.ebpf, target, go_reads)
 }
 
 /// Go TLS reads (go_read.rs): every RET probe of `readRecordOrCCS` and of
@@ -640,7 +666,7 @@ fn attach_go_read(
     ebpf: &mut Ebpf,
     path: &str,
     read: &crate::platform::proc_scanner::GoReadProbes,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
+    links: &mut TlsLinks,
 ) -> usize {
     let mut attach_all = |prog: &str, offsets: &[u64]| {
         offsets
@@ -681,7 +707,7 @@ fn attach_go_guards(
     ebpf: &mut Ebpf,
     path: &str,
     b: &crate::platform::proc_scanner::GoWriteProbes,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
+    links: &mut TlsLinks,
 ) -> Option<usize> {
     let mut rets = Vec::with_capacity(b.write_rets.len());
     for &off in &b.write_rets {
@@ -716,10 +742,10 @@ fn attach_go_guards(
         Ok(entry) => {
             let n = rets.len() + 2;
             for id in rets {
-                links.push(Box::new(id));
+                links.push(("go_tls_guard_ret".to_string(), id));
             }
-            links.push(Box::new(body));
-            links.push(Box::new(entry));
+            links.push(("go_tls_write_body".to_string(), body));
+            links.push(("go_tls_write_guarded".to_string(), entry));
             info!(path, probes = n, "Go TLS Write guarded");
             Some(n)
         }
@@ -776,7 +802,7 @@ fn attach_uprobe_once(
     prog: &str,
     path: &str,
     offset: u64,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
+    links: &mut TlsLinks,
 ) -> bool {
     use std::sync::atomic::Ordering;
     if DEDUP_COPIES.load(Ordering::Relaxed) != 2 {
@@ -786,7 +812,7 @@ fn attach_uprobe_once(
             Ok(link) => {
                 DEDUP_COPIES.store(1, Ordering::Relaxed);
                 info!(prog = %dedup, path, offset, cookie, "uprobe attached");
-                links.push(Box::new(link));
+                links.push((dedup, link));
                 return true;
             }
             Err(CookieAttach::Unsupported(e)) => {
@@ -844,7 +870,7 @@ fn attach_uprobe(
     target_path: &str,
     offset: u64,
     pid: Option<i32>,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
+    links: &mut TlsLinks,
 ) -> bool {
     match try_attach_uprobe(ebpf, prog_name, target_path, offset, pid) {
         Ok(link) => {
@@ -855,7 +881,7 @@ fn attach_uprobe(
                 pid = ?pid,
                 "uprobe attached"
             );
-            links.push(Box::new(link));
+            links.push((prog_name.to_string(), link));
             true
         }
         Err(e) => {
@@ -898,7 +924,7 @@ fn attach_uretprobe(
     target_path: &str,
     offset: u64,
     pid: Option<i32>,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
+    links: &mut TlsLinks,
 ) -> bool {
     match try_attach_uretprobe(ebpf, prog_name, target_path, offset, pid) {
         Ok(link) => {
@@ -908,7 +934,7 @@ fn attach_uretprobe(
                 offset,
                 "uretprobe attached"
             );
-            links.push(Box::new(link));
+            links.push((prog_name.to_string(), link));
             true
         }
         Err(e) => {
