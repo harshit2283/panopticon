@@ -640,13 +640,12 @@ impl MysqlParser {
             }
             // No reply.
             COM_STMT_CLOSE => {
-                if let Some(id) = payload.get(1..5) {
-                    if let Some(old) = self
+                if let Some(id) = payload.get(1..5)
+                    && let Some(old) = self
                         .prepared
                         .remove(&u32::from_le_bytes([id[0], id[1], id[2], id[3]]))
-                    {
-                        self.budget.release(old.sql.len());
-                    }
+                {
+                    self.budget.release(old.sql.len());
                 }
             }
             COM_STMT_SEND_LONG_DATA | COM_QUIT => {}

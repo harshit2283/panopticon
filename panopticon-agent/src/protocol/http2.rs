@@ -1197,7 +1197,7 @@ mod tests {
         req.extend_from_slice(&data[..FRAME_HEADER_SIZE]);
         m.process_packet(1, Direction::Egress, &req, 1);
         m.process_packet(1, Direction::Egress, &data[FRAME_HEADER_SIZE..], 2);
-        assert!(!m.connection_state(1).is_some_and(|s| s != "streaming"));
+        assert!(m.connection_state(1).is_none_or(|s| s == "streaming"));
         let out = new_stream(&m, 3);
         assert!(out.contains("s7Kf"), "not replaced, framing proven: {out}");
 
@@ -1505,7 +1505,10 @@ mod tests {
         let (mut ce, mut se) = (hpack::Encoder::new(), hpack::Encoder::new());
         let mut p = Http2Parser::new(false);
         let get = |ce: &mut hpack::Encoder<'static>, sid, path: &str| {
-            let h = encode(ce, &[(":method", "GET"), (":path", path), (":scheme", "https")]);
+            let h = encode(
+                ce,
+                &[(":method", "GET"), (":path", path), (":scheme", "https")],
+            );
             make_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, sid, &h)
         };
         let mut req = preface();
@@ -1515,9 +1518,17 @@ mod tests {
             FRAME_HEADERS,
             FLAG_END_HEADERS,
             1,
-            &encode(&mut se, &[(":status", "200"), ("content-type", "text/plain")]),
+            &encode(
+                &mut se,
+                &[(":status", "200"), ("content-type", "text/plain")],
+            ),
         );
-        resp.extend(make_frame(FRAME_DATA, FLAG_END_STREAM, 1, &vec![b'x'; 300_000]));
+        resp.extend(make_frame(
+            FRAME_DATA,
+            FLAG_END_STREAM,
+            1,
+            &vec![b'x'; 300_000],
+        ));
         let mut out = vec![];
         for c in resp.chunks(16 * 1024) {
             match p.feed(c, Direction::Ingress, 2000) {
@@ -1530,7 +1541,12 @@ mod tests {
         assert_eq!(out[0].path.as_deref(), Some("/big"));
         assert_eq!(out[0].status, Some(200));
         assert_eq!(out[0].response_size_bytes, 300_000);
-        assert!(out[0].payload_text.as_ref().is_some_and(|t| t.len() <= MAX_BODY));
+        assert!(
+            out[0]
+                .payload_text
+                .as_ref()
+                .is_some_and(|t| t.len() <= MAX_BODY)
+        );
         p.feed(&get(&mut ce, 3, "/next"), Direction::Egress, 3000);
         let resp = make_frame(
             FRAME_HEADERS,
@@ -1555,7 +1571,10 @@ mod tests {
         let (mut ce, mut se) = (hpack::Encoder::new(), hpack::Encoder::new());
         let mut p = Http2Parser::new(false);
         let mut req = preface();
-        let h = encode(&mut ce, &[(":method", "POST"), (":path", "/up"), (":scheme", "https")]);
+        let h = encode(
+            &mut ce,
+            &[(":method", "POST"), (":path", "/up"), (":scheme", "https")],
+        );
         req.extend(make_frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, &h));
         p.feed(&req, Direction::Egress, 1);
         crate::protocol::STATE_BUDGET_LIMIT.with(|l| l.set(crate::protocol::state_held() + 10));

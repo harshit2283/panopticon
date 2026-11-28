@@ -758,7 +758,11 @@ impl AmqpParser {
                 let mut held = super::Held::new(&self.account);
                 let cost = std::mem::size_of::<Pending>()
                     + msg.path.as_ref().map_or(0, String::len)
-                    + msg.headers.iter().map(|(n, v)| n.len() + v.len()).sum::<usize>();
+                    + msg
+                        .headers
+                        .iter()
+                        .map(|(n, v)| n.len() + v.len())
+                        .sum::<usize>();
                 if !held.grow(cost) {
                     out.push(msg);
                     return;

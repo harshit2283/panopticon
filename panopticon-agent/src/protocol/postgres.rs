@@ -3597,7 +3597,12 @@ mod oversized_tests {
     #[test]
     fn gap_inside_an_oversized_message_is_absorbed() {
         let mut p = ready();
-        feed(&mut p, &msg(b'Q', b"SELECT doc FROM t\0"), Direction::Egress, 1000);
+        feed(
+            &mut p,
+            &msg(b'Q', b"SELECT doc FROM t\0"),
+            Direction::Egress,
+            1000,
+        );
         let mut row = vec![0, 1];
         row.extend_from_slice(&(300_000i32).to_be_bytes());
         row.extend(std::iter::repeat_n(b'x', 300_000));
@@ -3656,7 +3661,12 @@ mod oversized_tests {
         crate::protocol::STATE_BUDGET_LIMIT.with(|l| l.set(before + 1000));
         let mut p = ready();
         let sql = format!("SELECT '{}'", "z".repeat(2000));
-        feed(&mut p, &msg(b'Q', format!("{sql}\0").as_bytes()), Direction::Egress, 1);
+        feed(
+            &mut p,
+            &msg(b'Q', format!("{sql}\0").as_bytes()),
+            Direction::Egress,
+            1,
+        );
         assert!(crate::protocol::parser_state_drops() > drops);
         let out = feed(&mut p, &done("SELECT 1"), Direction::Ingress, 2);
         assert_eq!(out[0].method.as_deref(), Some("SELECT"));

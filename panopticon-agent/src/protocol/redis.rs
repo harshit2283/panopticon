@@ -156,7 +156,13 @@ impl RedisParser {
     /// nor argument is exported), not charged: at most [`MAX_PENDING`]
     /// short names per connection, the queue's own bound. A name longer
     /// than a command name ends matching instead.
-    fn queue(&mut self, mut parts: Vec<String>, timestamp_ns: u64, expect: Expect, oversized: bool) {
+    fn queue(
+        &mut self,
+        mut parts: Vec<String>,
+        timestamp_ns: u64,
+        expect: Expect,
+        oversized: bool,
+    ) {
         let cost = |parts: &[String]| {
             std::mem::size_of::<Pending>() + parts.iter().map(String::len).sum::<usize>()
         };
@@ -2954,7 +2960,11 @@ mod tests {
         }
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].method.as_deref(), Some("MSET"));
-        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     /// The scanner ends every value where `parse_resp_value` does, and
@@ -3008,7 +3018,13 @@ mod tests {
             assert_eq!(s.advance(&two), Ok(Some(v.len())));
             assert_eq!(s.unused, 4);
         }
-        for bad in [&b"?x\r\n"[..], b"$x\r\n", b"*1x\r\n", b"%-1\r\n", b"$99999999999999999999\r\n"] {
+        for bad in [
+            &b"?x\r\n"[..],
+            b"$x\r\n",
+            b"*1x\r\n",
+            b"%-1\r\n",
+            b"$99999999999999999999\r\n",
+        ] {
             assert!(matches!(parse_resp_value(bad), RespParse::Error(_)));
             assert!(RespScanner::default().advance(bad).is_err(), "{bad:?}");
         }
@@ -3039,7 +3055,10 @@ mod tests {
         let run = |step: usize| {
             let mut p = RedisParser::new();
             let mut out = vec![];
-            for (d, dir) in [(&cmds[..], Direction::Egress), (replies, Direction::Ingress)] {
+            for (d, dir) in [
+                (&cmds[..], Direction::Egress),
+                (replies, Direction::Ingress),
+            ] {
                 for c in d.chunks(step) {
                     if let ParseResult::Messages(m) = p.feed(c, dir, 1) {
                         out.extend(m);
@@ -3071,13 +3090,19 @@ mod tests {
         }
         feed_chunks(&mut p, &cmds, Direction::Egress);
         assert_eq!(p.pending_queue.len(), n);
-        assert!(p.account.load(std::sync::atomic::Ordering::Relaxed) <= crate::protocol::PARSER_STATE_PER_CONNECTION);
+        assert!(
+            p.account.load(std::sync::atomic::Ordering::Relaxed)
+                <= crate::protocol::PARSER_STATE_PER_CONNECTION
+        );
         assert!(crate::protocol::parser_state_drops() > drops);
         let out = feed_chunks(&mut p, &b"+OK\r\n".repeat(n), Direction::Ingress);
         assert_eq!(out.len(), n);
         assert_eq!(out[0].path.as_deref(), Some("k0"));
         let last = &out[n - 1];
-        assert_eq!((last.method.as_deref(), last.path.as_deref()), (Some("SET"), None));
+        assert_eq!(
+            (last.method.as_deref(), last.path.as_deref()),
+            (Some("SET"), None)
+        );
         assert!(last.request_text.is_none());
         drop(p);
         assert_eq!(crate::protocol::state_held(), before);

@@ -261,10 +261,10 @@ impl DnsParser {
         // exported, but must not name addresses in the DNS cache.
         let matched = from_server
             && question.as_ref().is_some_and(|(name, _)| {
-            self.pending_queries
-                .get(&id)
-                .is_some_and(|p| p.qname.eq_ignore_ascii_case(name))
-        });
+                self.pending_queries
+                    .get(&id)
+                    .is_some_and(|p| p.qname.eq_ignore_ascii_case(name))
+            });
         let pending = if matched {
             self.pending_queries.remove(&id)
         } else {
@@ -1346,17 +1346,13 @@ mod tests {
         let (cl, sv) = ((1, 40000), (2, 53));
         m.get_or_create_with_server(9, Protocol::Dns, Some(sv));
         m.mark_joined_late(9);
-        let send = |src, data: &[u8], ts| match m.process_packet_from(
-            9,
-            src,
-            Direction::Egress,
-            data,
-            ts,
-        ) {
-            Some(FsmResult::Messages(v)) => v,
-            Some(FsmResult::MessageComplete(v)) => vec![v],
-            _ => vec![],
-        };
+        let send =
+            |src, data: &[u8], ts| match m.process_packet_from(9, src, Direction::Egress, data, ts)
+            {
+                Some(FsmResult::Messages(v)) => v,
+                Some(FsmResult::MessageComplete(v)) => vec![v],
+                _ => vec![],
+            };
         let answer = |ip: [u8; 4]| {
             let name = encode_dns_name("payments-db.internal");
             build_dns_response(
@@ -1367,7 +1363,11 @@ mod tests {
                 &[(&name, TYPE_A, 60, &ip)],
             )
         };
-        send(cl, &build_dns_query(0x1234, "payments-db.internal", TYPE_A), 1);
+        send(
+            cl,
+            &build_dns_query(0x1234, "payments-db.internal", TYPE_A),
+            1,
+        );
         let forged = send(cl, &answer([10, 0, 0, 66]), 2);
         assert!(
             forged.iter().all(|m| m.dns_answers.is_empty()),

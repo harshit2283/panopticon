@@ -488,7 +488,8 @@ impl Held {
         let conn_ok = self
             .account
             .fetch_update(Relaxed, Relaxed, |a| {
-                a.checked_add(n).filter(|&t| t <= PARSER_STATE_PER_CONNECTION)
+                a.checked_add(n)
+                    .filter(|&t| t <= PARSER_STATE_PER_CONNECTION)
             })
             .is_ok();
         if conn_ok && reserve_global(n, PARSER_STATE_BUDGET) {

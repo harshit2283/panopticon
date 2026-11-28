@@ -492,7 +492,12 @@ mod tests {
             m
         };
         for t in [b'E', b'D', b'C', b'S'] {
-            assert_eq!(sent_by_client(Protocol::Postgres, &pg(t)), None, "{}", t as char);
+            assert_eq!(
+                sent_by_client(Protocol::Postgres, &pg(t)),
+                None,
+                "{}",
+                t as char
+            );
         }
         for t in [b'R', b'K', b'Z', b'T', b'N'] {
             assert_eq!(sent_by_client(Protocol::Postgres, &pg(t)), Some(false));

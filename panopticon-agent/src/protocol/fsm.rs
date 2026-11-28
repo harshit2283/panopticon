@@ -571,9 +571,7 @@ impl ConnectionFsmManager {
 
         let origin = self.origins.remove(&conn_id).map(|(_, o)| o);
         // The SYN+ACK's sender is the server, whatever the payload said.
-        let server = origin
-            .and_then(|o| o.server.map(|(ep, _)| ep))
-            .or(server);
+        let server = origin.and_then(|o| o.server.map(|(ep, _)| ep)).or(server);
         let fsm: Box<dyn ProtocolFsm> = Box::new(ProtocolFsmAdapter::new(
             protocol,
             &self.topics.for_broker(server),
@@ -1267,7 +1265,10 @@ mod tests {
             admit_raw(&m, CLIENT, no_ack(1100 + 4096, 100)),
             SegmentVerdict::Drop
         );
-        assert_eq!(admit_raw(&m, CLIENT, no_ack(1100, 100)), SegmentVerdict::Drop);
+        assert_eq!(
+            admit_raw(&m, CLIENT, no_ack(1100, 100)),
+            SegmentVerdict::Drop
+        );
         let fin = TcpSegment {
             fin: true,
             ..no_ack(1100, 0)
@@ -1295,7 +1296,11 @@ mod tests {
             SegmentVerdict::Drop
         );
         assert_eq!(
-            admit(&m, CLIENT, with_ack(1100, 10, 7_000_000u32.wrapping_sub(2 * TCP_WINDOW))),
+            admit(
+                &m,
+                CLIENT,
+                with_ack(1100, 10, 7_000_000u32.wrapping_sub(2 * TCP_WINDOW))
+            ),
             SegmentVerdict::Drop
         );
         assert_eq!(admit(&m, CLIENT, with_ack(1100, 10, 7_000_000)), ACCEPT);
@@ -1762,7 +1767,10 @@ mod tests {
         start.extend_from_slice(&data[..9 + 10]);
         m.process_packet_from(1, client, Direction::Egress, &start, 1);
         m.process_packet_from(1, client, Direction::Egress, &data[9 + 10..], 2);
-        assert!(!m.connections.get(&1).unwrap().fsm.uncertain(), "not latched");
+        assert!(
+            !m.connections.get(&1).unwrap().fsm.uncertain(),
+            "not latched"
+        );
         let status = |enc: &mut hpack::Encoder<'static>, sid| {
             let h = enc.encode([(b":status".as_slice(), b"200".as_slice())]);
             h2_frame(0x1, 0x4 | 0x1, sid, &h)
@@ -1772,10 +1780,18 @@ mod tests {
             Some(FsmResult::MessageComplete(m)) => vec![m.path],
             _ => vec![],
         };
-        let first = paths(m.process_packet_from(1, server, Direction::Ingress, &status(&mut se, 1), 3));
+        let first =
+            paths(m.process_packet_from(1, server, Direction::Ingress, &status(&mut se, 1), 3));
         assert_eq!(first, vec![Some("/upload".to_string())]);
-        m.process_packet_from(1, client, Direction::Egress, &req(&mut ce, 3, "/next", 0x1), 4);
-        let next = paths(m.process_packet_from(1, server, Direction::Ingress, &status(&mut se, 3), 5));
+        m.process_packet_from(
+            1,
+            client,
+            Direction::Egress,
+            &req(&mut ce, 3, "/next", 0x1),
+            4,
+        );
+        let next =
+            paths(m.process_packet_from(1, server, Direction::Ingress, &status(&mut se, 3), 5));
         assert_eq!(next, vec![Some("/next".to_string())]);
     }
 
