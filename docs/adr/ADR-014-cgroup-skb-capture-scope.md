@@ -563,10 +563,10 @@ fail-closed.
   Outside every gate, the panic hook prints only the location and core
   dumps are disabled before capture (USER-GUIDE §4.3, DEPLOYMENT.md §6).
 - **v1 net_cls / net_prio.** While a cgroup v1 hierarchy with the
-  `net_cls` or `net_prio` controller is mounted the kernel may not record a socket's cgroup v2
-  membership, so `cgroup_filter` / `pod_filter` are refused at start, and
-  one that appears at runtime (checked every 10 s) empties the cgroup
-  selection, as a narrowing, until a restart.
+  `net_cls` or `net_prio` controller is mounted, the kernel may not record
+  a socket's cgroup v2 membership, so `cgroup_filter` / `pod_filter` are
+  refused at start, and one that appears at runtime (checked every 10 s)
+  empties the cgroup selection, as a narrowing, until a restart.
 - **Tuples are labels.** An event's addresses are the packet's as seen at
   the socket's cgroup hook: on egress after the socket's own namespace's
   netfilter and before any later NAT, on ingress after every translation

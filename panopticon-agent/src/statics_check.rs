@@ -240,7 +240,7 @@ fn every_static_is_reviewed() {
     assert!(
         unreviewed.is_empty(),
         "statics not in the allowlist (statics_check.rs): {unreviewed:?}; a static must \
-         never hold captured-derived data (DESIGN §3)"
+         never hold captured-derived data (ADR-014, \"Narrowing\")"
     );
     let stale: Vec<_> = ALLOWED
         .iter()

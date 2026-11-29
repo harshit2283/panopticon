@@ -1021,7 +1021,7 @@ mod linux {
         if let Some(why) = net_cls_problem() {
             bail!(
                 "refusing cgroup_filter/pod_filter: {why}; the kernel may not record \
-                 cgroup v2 membership of sockets then (DESIGN §3.2)"
+                 cgroup v2 membership of sockets then (ADR-014, \"v1 net_cls / net_prio\")"
             );
         }
         let r = resolve(root, paths, pods, pod_root)?;

@@ -180,8 +180,8 @@ pub fn load_check(ebpf: &mut Ebpf, setup: &ScopeSetup) -> Result<LoadReport> {
     if restricted && !cfg!(target_arch = "x86_64") {
         // Publication order is validated on x86-64 (TSO) only (ADR-014, "Publication order").
         bail!(
-            "refusing {settings}: scoped capture is only validated on x86-64 (DESIGN §2.2); \
-             use unscoped full"
+            "refusing {settings}: scoped capture is only validated on x86-64 \
+             (ADR-014, \"Publication order\"); use unscoped full"
         );
     }
     for p in [SKB_INGRESS, SKB_EGRESS] {
@@ -859,7 +859,7 @@ pub fn attach_disarmed(
     if setup.mode & SCOPE_SEL_CGROUP != 0 && matches!(root, CgroupRoot::Private(_)) {
         bail!(
             "refusing cgroup_filter/pod_filter: {} is a private cgroup2 on a cgroup v1 host, \
-             where every socket is in its root (DESIGN §3.2); pid_filter works",
+             where every socket is in its root (USER-GUIDE §4.2); pid_filter works",
             root.path().display()
         );
     }

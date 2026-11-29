@@ -311,7 +311,12 @@ validated on x86_64 only and refused elsewhere.
   the cgroup2 root, so a `cgroup_filter` path deeper than 16 levels is
   refused, and a pod whose directory is that deep is not captured (an
   error, `reason="unusable"`); the root itself is refused (it would
-  select every process). A socket's cgroup is fixed when it is created, so this has
+  select every process). Both are refused while a cgroup v1 hierarchy
+  with the `net_cls` or `net_prio` controller is mounted (the kernel may
+  then not record a socket's cgroup v2 membership); if one is mounted
+  later (checked every 10 s), the cgroup selection is emptied (no cgroup
+  is selected) until the agent restarts. A socket's cgroup is fixed when
+  it is created, so this has
   none of the accept-time gaps of `pid_filter` below and is the primary
   selector. A pod's cgroup is its directory where kubelet makes it, and
   nowhere else: in a kubepods root at the top of the cgroup2 hierarchy
