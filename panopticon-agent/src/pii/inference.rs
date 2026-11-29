@@ -12,7 +12,7 @@ use super::{PiiCategory, PiiEntity, PiiSource};
 /// ONNX inference engine for NER-based PII detection. The model session
 /// is shared by every capture pipeline; the tokenizer may cache inputs
 /// (BPE), so each pipeline builds its own
-/// ([`for_pipeline`](Self::for_pipeline), Revision 1 item 6) from the
+/// ([`for_pipeline`](Self::for_pipeline)) from the
 /// tokenizer.json bytes read and validated once at startup.
 pub struct OnnxInference {
     // ponytail: one session behind a mutex (ort's `run` takes `&mut`)

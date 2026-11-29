@@ -5,7 +5,7 @@
 //! one capture pipeline and its connections are made by `GatedConnector`:
 //! every socket write (TLS records included, TLS sits above the gate) goes
 //! through the pipeline's gate, and nothing is sent once it is revoked
-//! (Revision 1 item 6).
+//! (ADR-014, "Narrowing").
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -413,7 +413,7 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// Revision 1 item 4: one header for the whole file; a later pipeline
+    /// One header for the whole file; a later pipeline
     /// appends records after a revoked one, which writes nothing more.
     #[test]
     fn pipelines_share_one_file_and_header() {

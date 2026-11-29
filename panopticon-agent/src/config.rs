@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 /// What part of the traffic is captured (`sampling_mode`). Decided in the
-/// kernel per socket (DESIGN §3.3, §3.4) before anything reaches a parser or
+/// kernel per socket (USER-GUIDE §4.2) before anything reaches a parser or
 /// a sink.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SamplingMode {
@@ -22,7 +22,7 @@ impl SamplingMode {
 }
 
 /// `pid_filter_listener`: which process of an accepted (server) connection
-/// `pid_filter` selects it by (DESIGN §3.1).
+/// `pid_filter` selects it by (USER-GUIDE §4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ListenerRule {
     /// Only the process that accepted it is listed (the default). Bytes
@@ -60,7 +60,7 @@ impl ScopeOptions {
         }
     }
 
-    /// Whether moving to `to` takes scope away (a narrowing, DESIGN §3):
+    /// Whether moving to `to` takes scope away (a narrowing, ADR-014, "Narrowing"):
     /// loopback capture turned off, or the creator rule replaced by the
     /// acceptor rule. Either can stop a connection that was captured.
     pub fn narrows_to(self, to: Self) -> bool {
@@ -202,10 +202,10 @@ pub struct AgentConfig {
     /// `cgroup_filter`: cgroup v2 paths, relative to the cgroup2 root (a
     /// leading `/` is allowed and means the same, as in `/proc/<pid>/cgroup`).
     /// Their sockets and those of every descendant cgroup are captured
-    /// (DESIGN §3.2). Restart-only for now.
+    /// (USER-GUIDE §4.2). Restart-only for now.
     pub cgroup_filter: Option<Vec<String>>,
     /// `[[pod_filter]]`: pods on this node whose pod-level cgroup is
-    /// captured (DESIGN §3.2). Restart-only for now.
+    /// captured (USER-GUIDE §4.2). Restart-only for now.
     pub pod_filter: Option<Vec<PodFilter>>,
     /// `pod_cgroup_root`: kubelet's kubepods directory when it is not one
     /// `pod_filter` recognises (a custom kubelet `--cgroup-root`), as an
@@ -214,10 +214,10 @@ pub struct AgentConfig {
     /// Searched besides the recognised roots. Restart-only.
     pub pod_cgroup_root: Option<String>,
     /// `capture_loopback` (default false): capture packets on node-local
-    /// paths (`lo`, VRF; DESIGN §3.7). TLS plaintext is scoped by process regardless.
+    /// paths (`lo`, VRF; USER-GUIDE §4.2). TLS plaintext is scoped by process regardless.
     /// A reload may change it.
     pub capture_loopback: bool,
-    /// `pid_filter_listener` (default `"acceptor"`, DESIGN §3.1). A reload
+    /// `pid_filter_listener` (default `"acceptor"`, USER-GUIDE §4.2). A reload
     /// may change it.
     pub pid_filter_listener: ListenerRule,
     /// `[capture] cgroup2_path`: the cgroup v2 root the capture programs
@@ -225,7 +225,7 @@ pub struct AgentConfig {
     pub cgroup2_path: String,
     /// `[capture] preaccept_hold_bytes`: kernel memory (bytes) that bytes
     /// received before `accept()` may take while they wait for their
-    /// acceptor under `pid_filter` with the acceptor rule (DESIGN §3.1):
+    /// acceptor under `pid_filter` with the acceptor rule (USER-GUIDE §4.2):
     /// 16 KiB per waiting connection, its first two packets. Shared by every
     /// server on the node; past it a connection's pre-accept bytes are
     /// dropped (`pending_overflow`). 0 turns the hold off. Restart-only.

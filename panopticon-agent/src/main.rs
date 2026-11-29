@@ -263,7 +263,7 @@ async fn main() -> Result<()> {
         use arc_swap::ArcSwap;
 
         // Disable core dumps to prevent PII leakage. Capture never starts
-        // without it (DESIGN §3): a core dump would carry everything the
+        // without it (DEPLOYMENT.md §6): a core dump would carry everything the
         // process holds, past any gate.
         disable_core_dumps()?;
         info!("Core dumps disabled (PR_SET_DUMPABLE=0)");
@@ -415,8 +415,8 @@ async fn main() -> Result<()> {
         let privacy = Arc::new(config::PrivacyGate::new(agent_config.privacy_mode));
 
         // 6. Outputs and everything else that outlives capture pipelines,
-        //    then the first pipeline (DESIGN §3: everything after the ring
-        //    read is one disposable pipeline).
+        //    then the first pipeline (ADR-014, "Narrowing": everything after the
+        //    ring read is one disposable pipeline).
         let mut shared = pipeline::Shared::open(
             agent_config.clone(),
             Arc::clone(&privacy),
@@ -474,9 +474,9 @@ async fn main() -> Result<()> {
                     .await
                     .context("scope publisher: first reconciliation failed")?;
                 let (tx, rx) = tokio::sync::mpsc::channel(16);
-                // §3.2: the cgroup selector stops admitting if a v1
-                // net_cls/net_prio hierarchy appears at runtime (refused at
-                // startup already).
+                // The cgroup selector stops admitting if a v1 net_cls/net_prio
+                // hierarchy appears at runtime (refused at startup already;
+                // ADR-014, "v1 net_cls / net_prio").
                 if cgroup_selector {
                     scope_select::spawn_net_cls_watch(tx.clone());
                 }
@@ -785,7 +785,7 @@ fn apply_cli_overrides(args: &Args, agent_config: &mut config::AgentConfig, relo
 
 /// A panic message can quote the data being processed (a string slice out
 /// of a payload): print only where it happened, in every privacy mode
-/// (DESIGN §3). stderr is outside every pipeline gate.
+/// (USER-GUIDE §4.3). stderr is outside every pipeline gate.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         eprintln!("{}", panic_line(info.location()));

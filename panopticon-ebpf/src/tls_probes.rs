@@ -14,7 +14,7 @@
 //! Go received plaintext is not taken from the caller's `Read` buffer, whose
 //! lifetime a probe cannot establish, but from each record as
 //! `(*halfConn).decrypt` returns it, in the connection's own input buffer
-//! (`go_tls_decrypt_ret`, DESIGN §3.5 "Go TLS reads"). No uretprobe: the
+//! (`go_tls_decrypt_ret`; ADR-006, "Go TLS ABI Complexity"). No uretprobe: the
 //! runtime copies goroutine stacks, which breaks the return-address rewrite,
 //! so returns are probed at their RET instructions.
 
@@ -167,7 +167,7 @@ fn mark_active(conn: u64) {
 /// tracepoints where available (stable ABI, kernel 6.3+), else fentry (BTF
 /// trampolines), else kprobes. These record only in unscoped `full`.
 ///
-/// Restricted modes (cgroup_skb, DESIGN §3.5) keep no cross-call address
+/// Restricted modes (ADR-014, "Decision") keep no cross-call address
 /// cache and use the `*_scoped` fentry programs only. An address belongs to
 /// exactly one OpenSSL call: its entry probe opens the thread's `TLS_CALL`
 /// slot, the scoped fentry fills it from the call's socket I/O, and the
@@ -1238,7 +1238,7 @@ fn go_lose() {
 
 /// Entry of `(*Conn).readRecordOrCCS`, which reads one record into
 /// `c.rawInput` and decrypts it in place (`c.in.decrypt`): remember which
-/// connection this goroutine is reading for (DESIGN §3.5 "Go TLS reads").
+/// connection this goroutine is reading for (ADR-006, "Go TLS ABI Complexity").
 /// Only the connection object, an identifier, is kept: no buffer.
 /// Every entry replaces or removes the goroutine's slot, including while
 /// capture is off.
@@ -1630,7 +1630,7 @@ fn emit_tls_event<C: EbpfContext>(
             return Ok(());
         }
     } else {
-        // Restricted (DESIGN §3.5, §3.6): the selector
+        // Restricted (USER-GUIDE §4.2, "Capture scope"): the selector
         // union and the mode alone decide, and every drop is counted.
         match crate::sock_capture::tls_call_scope(mode, tgid) {
             Ok(g) => scope_gen = g,

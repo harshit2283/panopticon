@@ -1562,7 +1562,7 @@ pub fn tls_attach_counts() -> AttachCounts {
 /// longer be used ([`Attached::release_unused`]).
 ///
 /// It takes no input from the capture path: a long-lived task outside the
-/// disposable pipeline must not hold captured values (DESIGN §3).
+/// disposable pipeline must not hold captured values (ADR-014, "Narrowing").
 ///
 /// Key design choices following review feedback:
 /// - **File-based attach**: one attach per file examined and inode

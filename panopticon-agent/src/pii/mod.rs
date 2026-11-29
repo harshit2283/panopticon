@@ -293,7 +293,7 @@ struct Found {
 /// ([`for_pipeline`](Self::for_pipeline)): the regexes and the ONNX model
 /// session are immutable and shared, while everything that holds captured
 /// state (the sampler's seen templates, the tokenizer, the external client
-/// and its connections) is per pipeline (DESIGN §3, Revision 1 item 6).
+/// and its connections) is per pipeline (ADR-014, "Narrowing").
 #[derive(Clone)]
 pub struct PiiEngine {
     config: PiiConfig,

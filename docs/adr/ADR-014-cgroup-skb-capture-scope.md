@@ -521,6 +521,57 @@ fail-closed.
   refuse with the missing one, attach, arm last), `scope_select.rs` and
   `scope_publisher.rs` (selectors and reloads), `event_loop.rs` (admission
   floor; no scope decision).
+- **Publication order.** A socket's scope state (`SOCK_STATE`) is written
+  only by kernel events: a writer stores every field, then `init_cookie`;
+  a reader loads `init_cookie` and reads the fields only if it equals the
+  socket's own cookie. A socket without its own `init_cookie` (it predates
+  the agent, it is a listener's clone before its own ESTABLISHED callback,
+  or it went through `TCP_CLOSE`) is uninitialised and dropped (`uninit`)
+  in every mode but unscoped `full`. The order relies on x86-64 keeping
+  stores and loads in program order, with every shared access volatile,
+  which is why scoped capture is refused on other architectures.
+- **Verdict cache.** A socket's verdict is cached in one 64-bit word with
+  the scope generation (`CONFIG_SCOPE_GEN`) it was computed under, and is
+  valid only under that generation. A computation reads the generation,
+  then its inputs (PID bits, listener rule, the cgroup ancestry against
+  `CGROUP_ALLOW`, the sample), then the generation again: if it changed,
+  the verdict applies to that packet only if it is OUT, and nothing is
+  cached. User space writes `CGROUP_ALLOW` and the scope options first and
+  bumps the generation after; a kernel writer that changes a per-socket
+  input clears the cached word. An OUT verdict under `pid_filter` of a
+  server socket not yet accepted is not cached, since the accept can
+  still select it. A TLS call caches nothing: it reads the generation
+  before and after its selector check and drops the call if it changed.
+- **Narrowing.** Everything downstream of the ring read (workers, parser,
+  PII and graph state, exporters and their buffers) is one disposable
+  pipeline (`pipeline.rs`) with its own I/O gate (`io_gate.rs`): every
+  write that can carry captured data or anything derived from it (the
+  JSON, audit and raw-capture files beneath their buffers, the OTLP
+  connection's socket, log lines with captured values) goes through it.
+  No process-global holds captured-derived data (`statics_check.rs`). A
+  ring reader loads the current pipeline, then the admission floor, and
+  admits and dispatches against that snapshot, checking for a newer
+  pipeline before each event; batches already handed to a pipeline are
+  never moved to a newer one and die with theirs. A narrowing runs in
+  the scope publisher in five steps: publish the selectors and options and
+  bump the generation to `g`; raise the admission floor to `g`; build a
+  new pipeline and switch the readers to it; revoke the old gate (waiting
+  for in-flight writes); report the change applied. The old pipeline is
+  dropped, never flushed. Exempt: aggregate counts whose labels the agent
+  fixes, never taken from captured data (metrics, `/debug/state`,
+  readiness, periodic stats lines).
+  Outside every gate, the panic hook prints only the location and core
+  dumps are disabled before capture (USER-GUIDE §4.3, DEPLOYMENT.md §6).
+- **v1 net_cls / net_prio.** While a cgroup v1 hierarchy with the
+  `net_cls` or `net_prio` controller is mounted, the kernel may not record
+  a socket's cgroup v2 membership, so `cgroup_filter` / `pod_filter` are
+  refused at start, and one that appears at runtime (checked every 10 s)
+  empties the cgroup selection, as a narrowing, until a restart.
+- **Tuples are labels.** An event's addresses are the packet's as seen at
+  the socket's cgroup hook: on egress after the socket's own namespace's
+  netfilter and before any later NAT, on ingress after every translation
+  on the way in. Decisions are by socket, so NAT, REDIRECT or TPROXY
+  change only the labels (`run_scope.sh` T-18).
 - Helm mounts the host's `/sys/fs/cgroup` read-only and `/run/panopticon`.
 - Tests: `panopticon-agent/tests/scope_attach.rs` (lab, five kernels:
   7.0, 6.8, 5.15, RHEL 9, RHEL 8), `tests/oracle/run_scope.sh` and

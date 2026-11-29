@@ -190,7 +190,8 @@ for c in sys.argv[2:]:
         want = json.loads(read("expect.json"))[arg]
         client = want.pop("client_ip").split(",")
         # An E in the expectation is the client's own port, as bound or as
-        # NAT remapped it (ingress is seen after every translation, §2.3).
+        # NAT remapped it (ingress is seen after every translation,
+        # ADR-014 "Tuples are labels").
         # E is positional: a remapped port can be any number, a fixed one
         # included (MASQUERADE --random-fully drew 8080 for a NodePort
         # client), so a view's tuple keeps its port only where its

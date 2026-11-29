@@ -50,7 +50,7 @@ pub struct SockState {
     /// ([`local_packet`]), whatever `capture_loopback` was then. Sticky, a
     /// plain store like `emitted`: while loopback capture is off, every
     /// packet of the socket is dropped and its close record suppressed
-    /// (DESIGN §3.7). A child may inherit 1 from its listener (clone), which
+    /// (USER-GUIDE §4.2). A child may inherit 1 from its listener (clone), which
     /// only drops more.
     pub local: u8,
     /// The pre-accept hold (sock_capture.rs `hold_packet`,
@@ -83,7 +83,7 @@ pub const FLAG_BASELINE: u8 = 1 << 0;
 pub const FLAG_ROLE_CLIENT: u8 = 1 << 1;
 pub const FLAG_ROLE_SERVER: u8 = 1 << 2;
 /// Sticky, never cleared: a kernel TLS key was (or may have been) installed
-/// on the socket (a `SOL_TLS` setsockopt, DESIGN §3.5).
+/// on the socket (a `SOL_TLS` setsockopt; USER-GUIDE §4.2, "Relayed plaintext").
 pub const FLAG_KTLS: u8 = 1 << 5;
 /// Sticky: TCP repair was used, so the stream history is unknown.
 pub const FLAG_REPAIRED: u8 = 1 << 6;
@@ -123,13 +123,14 @@ pub fn is_unscoped_full(mode: u64) -> bool {
     mode == 0
 }
 
-/// Only `full` (scoped or not) exports TLS plaintext (DESIGN §3.5).
+/// Only `full` (scoped or not) exports TLS plaintext (USER-GUIDE §4.2).
 #[inline(always)]
 pub fn tls_mode_allowed(mode: u64) -> bool {
     mode & (SCOPE_SAMPLE | SCOPE_HEAD) == 0
 }
 
-// `SCOPE_DROPS` indices (DESIGN §5). `ring_full` stays `KERNEL_DROPS`.
+// `SCOPE_DROPS` indices (the `reason` label, USER-GUIDE §5.4). `ring_full` stays
+// `KERNEL_DROPS`.
 pub const DROP_NOT_ELIGIBLE: u32 = 0;
 pub const DROP_UNINIT: u32 = 1;
 pub const DROP_NO_OWNER: u32 = 2;
@@ -191,7 +192,7 @@ pub const SCOPE_DROP_NAMES: [&str; SCOPE_DROP_REASONS as usize] = [
 pub const LOOPBACK_IFINDEX: u32 = 1;
 
 /// `NETDEV_OFFS` indices: where the capture hook finds the device's
-/// `IFF_L3MDEV_MASTER` bit (DESIGN §3.7), written by the loader from the
+/// `IFF_L3MDEV_MASTER` bit (USER-GUIDE §4.2), written by the loader from the
 /// kernel's BTF before the capture hooks attach.
 /// `sk_buff.dev` byte offset.
 pub const NETDEV_SKB_DEV: u32 = 0;
@@ -201,7 +202,7 @@ pub const NETDEV_L3M_BYTE: u32 = 1;
 pub const NETDEV_L3M_MASK: u32 = 2;
 pub const NETDEV_OFFS_LEN: u32 = 3;
 
-/// Whether a data packet travels a node-local path (DESIGN §3.7), from
+/// Whether a data packet travels a node-local path (USER-GUIDE §4.2), from
 /// what the cgroup hook sees, never from addresses:
 /// * its device is `lo` (`ifindex`, either direction);
 /// * its device is a VRF master (`vrf`: the packet's own device has
@@ -221,7 +222,7 @@ pub fn local_packet(ifindex: u32, vrf: bool, sticky: bool) -> bool {
 /// before the loopback decision (the setting and the socket's `local` flag),
 /// not the verdict's `g` (>= `g0`). User space refuses an event below its
 /// admission floor, which every narrowing raises, so a decision made before
-/// a narrowing never crosses it, whatever that decision was (§3.7).
+/// a narrowing never crosses it, whatever that decision was (ADR-014, "Narrowing").
 #[inline(always)]
 pub fn skb_stamp(g0: u32, g: u32) -> u32 {
     if g0 < g { g0 } else { g }
@@ -272,7 +273,7 @@ pub fn pid_inputs(s: &SockState, epoch: u32, creator: bool) -> (bool, bool) {
     )
 }
 
-/// Whether a verdict may be cached (DESIGN §3.1). An OUT verdict under
+/// Whether a verdict may be cached (ADR-014, "Verdict cache"). An OUT verdict under
 /// `pid_filter` of a server socket not yet accepted (`acceptor_tgid` read
 /// as 0, before the other pid inputs) is not: the accept hook can still add
 /// `ACCEPTOR_LISTED`, and a word cached after the hook reset it would keep
@@ -288,7 +289,7 @@ pub fn verdict_cacheable(v: u8, mode: u64, flags: u8, acceptor_tgid: u32) -> boo
 }
 
 /// Whether a packet of an initialised socket whose verdict is OUT is held
-/// in the kernel until accept() instead (the pre-accept hold, DESIGN §3.1):
+/// in the kernel until accept() instead (the pre-accept hold, ADR-014, "Negative"):
 /// `pid_filter` under the acceptor rule (`creator` false), a server socket
 /// not accepted yet (`acceptor_tgid` 0), and IN if its acceptor turns out
 /// to be listed (every other selector and the sample already agree). The
@@ -373,7 +374,7 @@ pub fn is_initialised(init_cookie: u64, cookie: u64) -> bool {
     init_cookie != 0 && init_cookie == cookie
 }
 
-/// TLS address learning (DESIGN §3.5): whether one read of a socket's
+/// TLS address learning: whether one read of a socket's
 /// state (`init_cookie`, `flags`, `verdict_word`, and `CONFIG_SCOPE_GEN` as
 /// `gen_now`) shows the socket in scope under generation `g1`. The kernel
 /// evaluates it before reading the socket's tuple and again after: the tuple
@@ -482,7 +483,7 @@ pub fn sample_threshold(rate: f64) -> u64 {
     (rate * FULL) as u64
 }
 
-/// UDP `head_only` pre-check (DESIGN §3.3): once the budget counter holds
+/// UDP `head_only` pre-check (USER-GUIDE §4.2): once the budget counter holds
 /// `n` or more, a datagram reserves nothing, so the counter never wraps.
 #[inline(always)]
 pub fn udp_should_reserve(counter: u64, n: u64) -> bool {

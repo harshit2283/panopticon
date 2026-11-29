@@ -1,4 +1,4 @@
-//! The disposable capture pipeline (DESIGN §3, narrowing; review 10).
+//! The disposable capture pipeline (ADR-014, "Narrowing").
 //!
 //! Everything downstream of the ring read is one [`Pipeline`]: the
 //! workers and their channels, the connection FSM managers, the service
@@ -506,12 +506,12 @@ impl Scope {
         }
     }
 
-    /// Narrowing steps 2 to 4 (DESIGN §3) for scope generation `generation`
+    /// Narrowing steps 2 to 4 (ADR-014, "Narrowing") for scope generation `generation`
     /// (step 1, the map update and bump, is the caller's): raise the
     /// admission floor, build a fresh pipeline and switch the readers to
     /// it, then revoke the old one's gate. The old pipeline is then shut
     /// down in the background, never flushed. A build failure keeps the
-    /// floor raised and still revokes (Revision 1 item 7). Returns whether
+    /// floor raised and still revokes. Returns whether
     /// a pipeline is installed.
     pub async fn narrow(&self, generation: u32) -> bool {
         let mut current = self.current.lock().await;
