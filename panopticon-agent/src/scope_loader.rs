@@ -186,7 +186,8 @@ pub fn load_check(ebpf: &mut Ebpf, setup: &ScopeSetup) -> Result<LoadReport> {
     for p in [SKB_INGRESS, SKB_EGRESS] {
         load_program(ebpf, p, None).with_context(|| {
             "refusing to start: capture needs cgroup_skb with \
-             sk_storage (BPF_F_CLONE), bpf_tcp_sock and BPF_ADD|BPF_FETCH"
+             sk_storage (BPF_F_CLONE), bpf_tcp_sock and BPF_ADD|BPF_FETCH \
+             (upstream 5.12+, or a distro kernel with them backported, such as RHEL 8 and 9)"
         })?;
     }
     let mut writers = true;
@@ -206,7 +207,9 @@ pub fn load_check(ebpf: &mut Ebpf, setup: &ScopeSetup) -> Result<LoadReport> {
         Err(e) if restricted => {
             return Err(e.context(format!(
                 "refusing {settings}: every mode except unscoped full needs the kTLS \
-                 key-install marker"
+                 key-install marker, an fentry program that calls bpf_sk_storage_get \
+                 (every upstream kernel the capture loads on, 5.12+, has it, as do RHEL 8 \
+                 and 9); unscoped full runs without it"
             )));
         }
         Err(e) => {
@@ -218,13 +221,7 @@ pub fn load_check(ebpf: &mut Ebpf, setup: &ScopeSetup) -> Result<LoadReport> {
     let accept = [ACCEPT4, ACCEPT2]
         .into_iter()
         .find(|p| load_program(ebpf, p, Some("inet_csk_accept")).is_ok());
-    if accept.is_none() && setup.mode & SCOPE_SEL_PID != 0 {
-        warn!(
-            "fexit inet_csk_accept loads in neither variant: pid_filter uses socket creators \
-             only, so it selects no accepted connection under pid_filter_listener = \
-             \"acceptor\" (the default)"
-        );
-    }
+    require_accept_hook(setup.mode, accept)?;
     // The pre-accept hold: pid_filter with a budget and the accept hook
     // that releases it. Optional: without it, bytes a server receives
     // before accept() are dropped (DESIGN §3.1).
@@ -289,6 +286,26 @@ pub fn load_check(ebpf: &mut Ebpf, setup: &ScopeSetup) -> Result<LoadReport> {
         hold,
         hold_backstop,
     })
+}
+
+/// `pid_filter` needs fexit `inet_csk_accept` in one of its variants: it
+/// records an accepted socket's acceptor, and without it no accepted
+/// connection is ever selected under `pid_filter_listener = "acceptor"`
+/// (the default, and a reload may switch to it). Refused rather than
+/// started blind. The hook calls bpf_sk_storage_get and
+/// bpf_get_socket_cookie from a tracing program: upstream 5.12+, or a
+/// distro kernel with both backported.
+fn require_accept_hook(mode: u64, accept: Option<&str>) -> Result<()> {
+    if accept.is_none() && mode & SCOPE_SEL_PID != 0 {
+        bail!(
+            "refusing pid_filter: fexit inet_csk_accept loads in neither variant ({ACCEPT4}, \
+             {ACCEPT2}), so no accepted connection could be selected under \
+             pid_filter_listener = \"acceptor\" (the default, and a reload may switch to it). \
+             The hook needs bpf_sk_storage_get and bpf_get_socket_cookie in tracing programs: \
+             upstream 5.12+, or a distro kernel with them backported (RHEL 8, RHEL 9)"
+        );
+    }
+    Ok(())
 }
 
 /// Load the kTLS key-install markers ([`SOL_TLS_MARKERS`]): the programs to
@@ -819,8 +836,9 @@ pub fn attach_program(ebpf: &mut Ebpf, name: &str, cgroup: &File, links: &mut Li
 ///    sched_process_exit, so every candidate exit from here on is recorded
 ///    in PID_EXITED for [`arm`];
 /// 4. the kTLS key-install markers, so no socket installs kTLS keys unmarked;
-/// 5. the VRF master flag's location (`NETDEV_OFFS`), then both capture
-///    hooks and fexit accept;
+/// 5. fexit accept (required by pid_filter: before any cgroup program, so
+///    its failure leaves none attached), the VRF master flag's location
+///    (`NETDEV_OFFS`), then both capture hooks;
 /// 6. sock_create and sockops.
 ///
 /// Nothing is initialised before [`arm`], so no socket gets state while a
@@ -833,8 +851,7 @@ pub fn attach_disarmed(
     select: impl FnOnce(&mut Ebpf, &CgroupRoot) -> Result<()>,
     links: &mut Links,
 ) -> Result<(CgroupRoot, bool)> {
-    // Disarmed whatever CONFIG held before (a pinned CONFIG survives
-    // restarts); sync_config_to_ebpf writes 0 too.
+    // Disarmed whatever CONFIG holds; sync_config_to_ebpf writes 0 too.
     config_array(ebpf)?.set(CONFIG_SCOPE_ARMED, 0, 0)?;
     let report = load_check(ebpf, setup)?;
     let root = discover_cgroup_root(&setup.cgroup2_path)?;
@@ -874,8 +891,12 @@ pub fn attach_disarmed(
     if report.writers {
         order.extend(report.markers.iter().map(|&p| (p, restricted)));
     }
+    // Required by pid_filter (require_accept_hook): never started blind.
+    // Before the cgroup programs, so a failed attach leaves none of them
+    // attached (below 5.7 they would outlive the agent). Harmless first:
+    // it acts only once armed.
+    order.extend(report.accept.map(|p| (p, setup.mode & SCOPE_SEL_PID != 0)));
     order.extend([(SKB_INGRESS, true), (SKB_EGRESS, true)]);
-    order.extend(report.accept.map(|p| (p, false)));
     if report.hold_backstop {
         order.push((TCP_DESTROY, false));
     }
@@ -1075,10 +1096,16 @@ fn pidfd_alive(fd: &std::os::fd::OwnedFd) -> bool {
 /// result to [`arm`], which closes the pidfds. A PID already reused before
 /// this read cannot be told from the operator's target: that is inherent to
 /// a numeric pid_filter.
+///
+/// Refuses unless the agent is in the host (initial) PID namespace: the
+/// kernel matches `PID_FILTER` against host tgids, while `/proc/<pid>` and
+/// `pidfd_open` read PIDs in the agent's own namespace, so in any other
+/// namespace the list would select unrelated host processes.
 // ponytail: the start-time fallback has clock-tick (USER_HZ) resolution, so
 // on kernels without pidfd_open an exit and reuse within one tick of the
 // original start is missed.
-pub fn snapshot_candidates(pids: &[u32]) -> Vec<Candidate> {
+pub fn snapshot_candidates(pids: &[u32]) -> Result<Vec<Candidate>> {
+    require_host_pid_ns()?;
     let mut pidfd_supported = true;
     let out: Vec<Candidate> = pids
         .iter()
@@ -1115,7 +1142,35 @@ pub fn snapshot_candidates(pids: &[u32]) -> Vec<Candidate> {
         };
         info!(method, "pid_filter process identity");
     }
-    out
+    Ok(out)
+}
+
+/// Inode of the initial PID namespace (`PROC_PID_INIT_INO`,
+/// include/linux/proc_ns.h): what `/proc/self/ns/pid` resolves to on the
+/// host, `pid:[4026531836]`.
+pub const PROC_PID_INIT_INO: u64 = 0xEFFF_FFFC;
+
+/// `pid_filter` names host PIDs: refuse it in any other PID namespace
+/// (a container without `hostPID: true`).
+fn require_host_pid_ns() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let ns = std::fs::metadata("/proc/self/ns/pid").context(
+        "refusing pid_filter: cannot read the agent's PID namespace (/proc/self/ns/pid)",
+    )?;
+    check_host_pid_ns(ns.ino())
+}
+
+fn check_host_pid_ns(ino: u64) -> Result<()> {
+    if ino != PROC_PID_INIT_INO {
+        bail!(
+            "refusing pid_filter: the agent is not in the host PID namespace (pid:[{ino}], the \
+             host's is pid:[{PROC_PID_INIT_INO}]). pid_filter lists host PIDs and the kernel \
+             matches host PIDs, so in a container's namespace it would select other \
+             processes: run the agent with the host PID namespace (hostPID: true, or \
+             docker run --pid=host)"
+        );
+    }
+    Ok(())
 }
 
 /// Publish `pid_filter` and arm: the last write of startup. Must follow
@@ -1490,6 +1545,42 @@ pub fn remove_stale_legacy(ebpf: &Ebpf, cgroup: &File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// pid_filter without the accept hook is refused, naming the hook and
+    /// the kernel it needs; other modes, or the hook present, pass.
+    #[test]
+    fn pid_filter_needs_the_accept_hook() {
+        let e = require_accept_hook(SCOPE_SEL_PID, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("refusing pid_filter")
+                && e.contains("inet_csk_accept")
+                && e.contains("5.12"),
+            "{e}"
+        );
+        let e = require_accept_hook(SCOPE_SEL_PID | SCOPE_SAMPLE, None).unwrap_err();
+        assert!(e.to_string().contains("refusing pid_filter"));
+        assert!(require_accept_hook(SCOPE_SEL_PID, Some(ACCEPT4)).is_ok());
+        for mode in [0, SCOPE_SEL_CGROUP, SCOPE_SAMPLE, SCOPE_HEAD] {
+            assert!(require_accept_hook(mode, None).is_ok(), "{mode}");
+        }
+    }
+
+    /// K-3: pid_filter is refused outside the host PID namespace, naming
+    /// both namespaces and the fix.
+    #[test]
+    fn pid_filter_needs_the_host_pid_namespace() {
+        assert!(check_host_pid_ns(PROC_PID_INIT_INO).is_ok());
+        let e = check_host_pid_ns(4026532301).unwrap_err().to_string();
+        assert!(
+            e.contains("refusing pid_filter")
+                && e.contains("pid:[4026532301]")
+                && e.contains("pid:[4026531836]")
+                && e.contains("hostPID"),
+            "{e}"
+        );
+    }
 
     /// A BTF blob builder: types as (kind, name, kind_flag, size_or_type,
     /// extra words, vlen); names are interned into the string table.

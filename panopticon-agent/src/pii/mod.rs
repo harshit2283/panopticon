@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod accuracy;
 pub mod classifier;
+pub mod decode;
 pub mod external;
 pub mod redactor;
 pub mod regex_prefilter;
@@ -175,33 +176,6 @@ fn field_kinds(protocol: Protocol) -> (FieldKind, FieldKind) {
     (path, payload)
 }
 
-/// Decode `%XX` escapes and `+` (form encoding) for PII scanning.
-/// Invalid escapes are kept verbatim; invalid UTF-8 is replaced lossily.
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = |b: u8| (b as char).to_digit(16);
-                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                    (Some(h), Some(l)) => {
-                        out.push((h * 16 + l) as u8);
-                        i += 3;
-                        continue;
-                    }
-                    _ => out.push(b'%'),
-                }
-            }
-            b'+' => out.push(b' '),
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 #[cfg(feature = "ml")]
 use self::inference::OnnxInference;
 
@@ -224,6 +198,8 @@ pub enum PiiCategory {
     Gstin,
     PassportIn,
     Iban,
+    Ifsc,
+    BankAccountIn,
     PersonName,
     Location,
     Organization,
@@ -249,6 +225,8 @@ impl std::fmt::Display for PiiCategory {
             PiiCategory::Gstin => write!(f, "GSTIN"),
             PiiCategory::PassportIn => write!(f, "PASSPORT_IN"),
             PiiCategory::Iban => write!(f, "IBAN"),
+            PiiCategory::Ifsc => write!(f, "IFSC"),
+            PiiCategory::BankAccountIn => write!(f, "BANK_ACCOUNT_IN"),
             PiiCategory::PersonName => write!(f, "PERSON_NAME"),
             PiiCategory::Location => write!(f, "LOCATION"),
             PiiCategory::Organization => write!(f, "ORGANIZATION"),
@@ -344,24 +322,34 @@ impl PiiEngine {
                 url,
                 sample_rate,
                 timeout_ms,
-            } => {
-                if reqwest::Url::parse(url).is_err() {
-                    tracing::warn!(url = %url, "External PII URL is invalid; external mode disabled");
+            } => match reqwest::Url::parse(url) {
+                Err(_) => {
+                    tracing::warn!("External PII URL is invalid; external mode disabled");
                     None
-                } else {
-                    let mut allowed = allowlist.is_empty();
+                }
+                Ok(parsed) => {
+                    // Raw field values go to this service: over TLS only,
+                    // unless the allowlist names the `http://` origin
+                    // itself (a sidecar on the node).
+                    let allowed = allowlist.is_empty() || Self::pii_url_allowed(url, allowlist);
+                    let tls =
+                        parsed.scheme() == "https" || Self::plaintext_allowed(&parsed, allowlist);
+                    let origin = Self::canonical_origin(&parsed).unwrap_or_default();
                     if !allowed {
-                        allowed = Self::pii_url_allowed(url, allowlist);
-                    }
-
-                    if allowed {
-                        Some((url.clone(), *timeout_ms, *sample_rate))
-                    } else {
-                        tracing::warn!(url = %url, "External PII URL rejected by allowlist");
+                        tracing::warn!(origin = %origin, "External PII URL rejected by allowlist");
                         None
+                    } else if !tls {
+                        tracing::warn!(
+                            origin = %origin,
+                            "External PII URL is not https and its http:// origin is not in \
+                             pii_external_url_allowlist; external mode disabled"
+                        );
+                        None
+                    } else {
+                        Some((url.clone(), *timeout_ms, *sample_rate))
                     }
                 }
-            }
+            },
             _ => None,
         };
 
@@ -458,6 +446,21 @@ impl PiiEngine {
         })
     }
 
+    /// Whether `pii_external_url_allowlist` names this `http://` URL's
+    /// origin (or the URL) with its scheme: a host alone allows only
+    /// `https`.
+    fn plaintext_allowed(url: &reqwest::Url, allowlist: &[String]) -> bool {
+        url.scheme() == "http"
+            && allowlist.iter().any(|entry| {
+                reqwest::Url::parse(entry.trim()).is_ok_and(|a| {
+                    a.scheme() == "http"
+                        && Self::canonical_origin(&a) == Self::canonical_origin(url)
+                })
+            })
+    }
+
+    /// `scheme://host:port` of `url`: never its userinfo, path or query
+    /// (what the agent logs of the external service's URL).
     fn canonical_origin(url: &reqwest::Url) -> Option<String> {
         let host = url.host_str()?.to_ascii_lowercase();
         let scheme = url.scheme().to_ascii_lowercase();
@@ -554,8 +557,10 @@ impl PiiEngine {
     /// fields in place so that no exporter (JSON, OTLP, logs) or the service
     /// graph ever sees the raw values.
     ///
-    /// Entity offsets in the returned report are relative to the field they
-    /// were found in. `redacted_text` is the redacted payload, if any.
+    /// Entity offsets in the returned report are byte offsets into the
+    /// field they were found in, as captured (a value found in a decoded
+    /// view covers the bytes it was decoded from). `redacted_text` is the
+    /// redacted payload, if any.
     pub fn scan_message(&self, msg: &mut L7Message) -> Option<PiiReport> {
         self.scan_message_with(msg, self.config.redact)
     }
@@ -604,21 +609,22 @@ impl PiiEngine {
 
         let (path_kind, payload_kind) = field_kinds(msg.protocol);
         let other = FieldKind::Other;
+        // Every field is scanned as captured and decoded ([`decode`]): query
+        // strings and form bodies percent-encode `@` and `+`, JSON and HTML
+        // escape them.
         if let Some(path) = msg.path.as_mut() {
-            // Query strings are usually percent-encoded (alice%40example.com),
-            // which the regexes would miss: scan the decoded form.
-            self.scan_field(path, true, path_kind, redact_enabled, rules, &mut found);
+            self.scan_field(path, path_kind, redact_enabled, rules, &mut found);
         }
         for field in [&mut msg.method, &mut msg.content_type]
             .into_iter()
             .flatten()
         {
-            self.scan_field(field, false, other, redact_enabled, rules, &mut found);
+            self.scan_field(field, other, redact_enabled, rules, &mut found);
         }
 
         if redact_enabled {
             msg.dns_answers
-                .retain(|a| self.scan_with(&a.name, false).is_none());
+                .retain(|a| self.scan_views(&a.name, false).is_none());
         }
         for (name, value) in msg.headers.iter_mut() {
             // A wiped credential header keeps its name readable; the user's
@@ -629,18 +635,18 @@ impl PiiEngine {
                 protect_text_in(rules, value, false);
                 continue;
             }
-            self.scan_field(value, false, other, redact_enabled, rules, &mut found);
-            self.scan_field(name, false, other, redact_enabled, rules, &mut found);
+            self.scan_field(value, other, redact_enabled, rules, &mut found);
+            self.scan_field(name, other, redact_enabled, rules, &mut found);
         }
 
         if let Some(body) = msg.request_text.as_mut() {
-            self.scan_field(body, false, other, redact_enabled, rules, &mut found);
+            self.scan_field(body, other, redact_enabled, rules, &mut found);
         }
 
         let mut redacted_payload = None;
         if let Some(text) = msg.payload_text.as_mut() {
             let before = found.entities.len();
-            self.scan_field(text, false, payload_kind, redact_enabled, rules, &mut found);
+            self.scan_field(text, payload_kind, redact_enabled, rules, &mut found);
             if redact_enabled && found.entities.len() > before {
                 redacted_payload = Some(text.clone());
             }
@@ -657,8 +663,8 @@ impl PiiEngine {
         })
     }
 
-    /// Scan one field (percent-decoded first when `decode`) for PII and,
-    /// under `rules`, protect its credentials (masked or the field
+    /// Scan one field, as captured and decoded ([`Self::scan_views`]), for
+    /// PII and, under `rules`, protect its credentials (masked or the field
     /// withheld, see [`crate::protocol::decide`]). The credential decision
     /// and the PII entities are both taken on the original field, before
     /// either rewrites it (an `<EMAIL>` must not hide a user pattern's
@@ -668,7 +674,6 @@ impl PiiEngine {
     fn scan_field(
         &self,
         field: &mut String,
-        decode: bool,
         kind: FieldKind,
         redact: bool,
         rules: Option<&CredentialRules>,
@@ -676,10 +681,7 @@ impl PiiEngine {
     ) {
         let decision = rules.map_or(Decision::Keep, |r| decide_as(r, field, true, kind));
         let protected = decision.apply(field);
-        let decoded = decode.then(|| percent_decode(field));
-        let text = decoded.as_deref().unwrap_or(field.as_str());
-        let report = self.scan_with(text, redact && protected.is_none());
-        drop(decoded);
+        let report = self.scan_views(field, redact && protected.is_none());
         if let Some(mut report) = report {
             found.scanned_bytes += report.scanned_bytes;
             if let Some(redacted) = report.redacted_text.take() {
@@ -694,17 +696,69 @@ impl PiiEngine {
         field.zeroize();
         *field = protected;
         if redact && matches!(decision, Decision::Mask(_) | Decision::Cut(..)) {
-            let decoded = decode.then(|| percent_decode(field));
-            let text = decoded.as_deref().unwrap_or(field.as_str());
             let redacted = self
-                .scan_with(text, true)
+                .scan_views(field, true)
                 .and_then(|mut r| r.redacted_text.take());
-            drop(decoded);
             if let Some(redacted) = redacted {
                 field.zeroize();
                 *field = redacted;
             }
         }
+    }
+
+    /// [`Self::scan_with`] on `text` as captured and on each of its decoded
+    /// views ([`decode::views`]: JSON escapes, HTML references and
+    /// percent-encoding, up to three rounds), every finding placed on the
+    /// bytes of `text` it was decoded from: `alice%40example.com` is one
+    /// email, redacted as `<EMAIL>` in the text as captured, which is
+    /// otherwise kept as it was sent. A value found in more than one view
+    /// is one finding, covering the union of its spans.
+    fn scan_views(&self, text: &str, redact_enabled: bool) -> Option<PiiReport> {
+        let views = decode::views(text);
+        if views.is_empty() {
+            return self.scan_with(text, redact_enabled);
+        }
+        let mut entities: Vec<PiiEntity> = Vec::new();
+        let mut place = |mut e: PiiEntity, (s, en): (usize, usize)| {
+            let (s, en) = (text.floor_char_boundary(s), text.ceil_char_boundary(en));
+            if let Some(k) = entities.iter_mut().find(|k| k.start < en && s < k.end) {
+                k.start = k.start.min(s);
+                k.end = k.end.max(en);
+                return;
+            }
+            (e.start, e.end) = (s, en);
+            entities.push(e);
+        };
+        if let Some(mut r) = self.scan_with(text, false) {
+            for e in std::mem::take(&mut r.entities) {
+                let span = (e.start, e.end);
+                place(e, span);
+            }
+        }
+        for v in &views {
+            if let Some(mut r) = self.scan_with(&v.text, false) {
+                for e in std::mem::take(&mut r.entities) {
+                    let span = v.source(e.start, e.end);
+                    place(e, span);
+                }
+            }
+        }
+        drop(views);
+        if entities.is_empty() {
+            return None;
+        }
+        entities.sort_by_key(|e| e.start);
+        for e in entities.iter_mut() {
+            e.text.zeroize();
+            e.text = text[e.start..e.end].to_string();
+        }
+        let redacted_text = redact_enabled.then(|| redact(text, &entities));
+        Some(PiiReport {
+            scanned_bytes: text.len(),
+            entities,
+            redacted: redacted_text.is_some(),
+            redacted_text,
+        })
     }
 
     /// Scan text with external service (async).
@@ -1433,10 +1487,11 @@ mod tests {
 
     #[test]
     fn test_percent_decode() {
-        assert_eq!(percent_decode("a%40b.com"), "a@b.com");
-        assert_eq!(percent_decode("x+y"), "x y");
-        assert_eq!(percent_decode("bad%zzescape%4"), "bad%zzescape%4");
-        assert_eq!(percent_decode("%"), "%");
+        let d = |s: &str| decode::percent_view(s).text.clone();
+        assert_eq!(d("a%40b.com"), "a@b.com");
+        assert_eq!(d("x+y"), "x y");
+        assert_eq!(d("bad%zzescape%4"), "bad%zzescape%4");
+        assert_eq!(d("%"), "%");
     }
 
     #[test]
@@ -1469,7 +1524,7 @@ mod tests {
             },
             ..PiiConfig::default()
         };
-        let engine = PiiEngine::new(&config, &[]);
+        let engine = PiiEngine::new(&config, &["http://pii.local".to_string()]);
         let gate = crate::io_gate::IoGate::new();
         let p = engine
             .for_pipeline(gate, tracing::Dispatch::default())
@@ -1492,8 +1547,34 @@ mod tests {
             },
             ..PiiConfig::default()
         };
-        let engine = PiiEngine::new(&config, &[]);
+        let engine = PiiEngine::new(&config, &["http://localhost:8080".to_string()]);
         assert!(engine.has_external());
+    }
+
+    /// Audit L-7: raw values never go to the external service in clear
+    /// text unless its `http://` origin is allowlisted by name.
+    #[test]
+    fn test_pii_engine_external_needs_https_or_a_named_http_origin() {
+        let with = |url: &str, allow: &[&str]| {
+            let config = PiiConfig {
+                mode: PiiMode::External {
+                    url: url.to_string(),
+                    sample_rate: 0.01,
+                    timeout_ms: 5000,
+                },
+                ..PiiConfig::default()
+            };
+            let allow: Vec<String> = allow.iter().map(|s| s.to_string()).collect();
+            PiiEngine::new(&config, &allow).has_external()
+        };
+        assert!(!with("http://pii.example/detect", &[]));
+        assert!(!with("http://pii.example/detect", &["pii.example"]));
+        assert!(!with("http://pii.example/detect", &["https://pii.example"]));
+        assert!(with("http://pii.example/detect", &["http://pii.example"]));
+        assert!(with("https://pii.example/detect", &[]));
+        assert!(with("https://pii.example/detect", &["pii.example"]));
+        assert!(!with("https://other.example/detect", &["pii.example"]));
+        assert!(!with("http://tok:secret@pii.example/detect", &[]));
     }
 
     #[test]

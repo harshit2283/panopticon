@@ -1,0 +1,10 @@
+# kind cluster for tests/k8s/run_kind.sh: one control plane and two workers,
+# IPv4 + IPv6 dual-stack pod and service networks.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  ipFamily: dual
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker

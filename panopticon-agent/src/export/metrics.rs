@@ -36,7 +36,16 @@ pub struct AgentMetrics {
     pub kernel_drops: Counter<u64>,
     pub drops_export_full: Counter<u64>,
     pub worker_panics: Counter<u64>,
+    pub worker_restarts: Counter<u64>,
+    pub reader_restarts: Counter<u64>,
+    pub drops_panic: Counter<u64>,
+    /// 1 while Kubernetes metadata is stale (the API has not answered).
+    pub k8s_metadata_stale: Gauge<u64, AtomicU64>,
     pub tcp_segments_ignored: Counter<u64>,
+    /// Parser-state budget drops and messages larger than a stream buffer
+    /// skipped by their framing (protocol/mod.rs).
+    pub parser_state_drops: Counter<u64>,
+    pub parser_oversized_messages: Counter<u64>,
     pub tcp_reorder_held: Counter<u64>,
     pub tcp_reorder_gaps: Counter<u64>,
     /// `raise_packet_cap` (conn_cap.rs): connections raised, packets that
@@ -48,6 +57,17 @@ pub struct AgentMetrics {
     pub conn_cap_truncated_before_raise: Counter<u64>,
     pub conn_cap_write_failed: Counter<u64>,
     pub conn_cap_refused: Counter<u64>,
+    /// TLS uprobe attaches (proc_scanner.rs `AttachCounts`): kept now and
+    /// their probes, released, refused at the bound, Go retry records
+    /// evicted.
+    pub tls_attaches: Gauge<u64, AtomicU64>,
+    pub tls_probes: Gauge<u64, AtomicU64>,
+    pub tls_released: Counter<u64>,
+    pub tls_refused_full: Counter<u64>,
+    pub tls_retry_evicted: Counter<u64>,
+    pub tls_detach_failed: Counter<u64>,
+    pub tls_changed: Counter<u64>,
+    pub tls_mount_unknown: Counter<u64>,
     /// `panopticon_credential_matches_total{source="user"|"builtin"}`.
     pub credential_matches_user: Counter<u64>,
     pub credential_matches_builtin: Counter<u64>,
@@ -133,12 +153,60 @@ impl AgentMetrics {
             worker_panics.clone(),
         );
 
+        let worker_restarts = Counter::<u64>::default();
+        registry.register(
+            "panopticon_worker_restarts",
+            "Workers that panicked outside a guarded step and restarted with empty \
+             connection state (the records lost counted in drops_panic). Any increase \
+             is a bug worth reporting",
+            worker_restarts.clone(),
+        );
+        let drops_panic = Counter::<u64>::default();
+        registry.register(
+            "panopticon_drops_panic",
+            "Records lost to a worker or ring-reader panic: the rest of that batch, the \
+             reorder window's held records, a reader's records not yet handed on",
+            drops_panic.clone(),
+        );
+        let reader_restarts = Counter::<u64>::default();
+        registry.register(
+            "panopticon_reader_restarts",
+            "Ring buffer drain threads that panicked and were restarted. Any increase \
+             is a bug worth reporting",
+            reader_restarts.clone(),
+        );
+        let k8s_metadata_stale: Gauge<u64, AtomicU64> = Gauge::default();
+        registry.register(
+            "panopticon_k8s_metadata_stale",
+            "1 while pod or service metadata is stale (the Kubernetes API has not \
+             answered for twice the re-list interval): their names are dropped (DNS/IP \
+             names); for pods, pod_filter keeps the pods last seen",
+            k8s_metadata_stale.clone(),
+        );
+
         let tcp_segments_ignored = Counter::<u64>::default();
         registry.register(
             "panopticon_tcp_segments_ignored",
             "TCP segments not parsed: retransmissions of bytes already parsed, or \
              outside the connection's sequence window (forged segments, stale RST / FIN)",
             tcp_segments_ignored.clone(),
+        );
+
+        let parser_state_drops = Counter::<u64>::default();
+        registry.register(
+            "panopticon_parser_state_drops",
+            "Times a parser dropped state it would have kept (a body, statement text, \
+             a queued request's arguments) because its connection's or the agent's \
+             parser-state budget was spent, or a bounded Kafka table (topic IDs, \
+             brokers) evicted or refused an entry",
+            parser_state_drops.clone(),
+        );
+        let parser_oversized_messages = Counter::<u64>::default();
+        registry.register(
+            "panopticon_parser_oversized_messages",
+            "Messages larger than a parser's 256 KiB stream buffer, skipped by their \
+             framing (the exchange is exported without what was skipped)",
+            parser_oversized_messages.clone(),
         );
 
         let tcp_reorder_held = Counter::<u64>::default();
@@ -222,6 +290,54 @@ impl AgentMetrics {
             ),
         );
 
+        let tls_attaches: Gauge<u64, AtomicU64> = Gauge::default();
+        registry.register(
+            "panopticon_tls_attached_files",
+            "TLS uprobe attaches kept: one per library or Go binary file and container mount",
+            tls_attaches.clone(),
+        );
+        let tls_probes: Gauge<u64, AtomicU64> = Gauge::default();
+        registry.register(
+            "panopticon_tls_uprobes",
+            "TLS uprobes attached, over every attach",
+            tls_probes.clone(),
+        );
+        let tls_released = conn_cap(
+            &mut registry,
+            "panopticon_tls_released_files",
+            "TLS uprobe attaches detached: for two scans their filesystem was mounted in no \
+             live mount namespace (a container ended) or their file was unlinked, and no \
+             process mapped it; or the code they were on was rewritten",
+        );
+        let tls_refused_full = conn_cap(
+            &mut registry,
+            "panopticon_tls_attach_refused_full",
+            "TLS attaches not made because 4,096 attaches or 65,536 uprobes are kept; the \
+             file is tried again at the next scan",
+        );
+        let tls_retry_evicted = conn_cap(
+            &mut registry,
+            "panopticon_tls_go_retry_evicted",
+            "Go binaries in attach backoff forgotten because 4,096 are already tracked",
+        );
+        let tls_detach_failed = conn_cap(
+            &mut registry,
+            "panopticon_tls_detach_failed",
+            "TLS uprobes of released attaches whose detach found no link (already gone; \
+             nothing is left attached)",
+        );
+        let tls_changed = conn_cap(
+            &mut registry,
+            "panopticon_tls_released_changed",
+            "TLS uprobe attaches released because the code at a probe offset was rewritten; \
+             the scan attaches the file again",
+        );
+        let tls_mount_unknown = conn_cap(
+            &mut registry,
+            "panopticon_tls_mount_unknown",
+            "TLS uprobe attaches whose mount could not be read: kept while their file is linked",
+        );
+
         let raw_capture_dropped = Counter::<u64>::default();
         registry.register(
             "panopticon_raw_capture_dropped",
@@ -288,7 +404,13 @@ impl AgentMetrics {
             kernel_drops,
             drops_export_full,
             worker_panics,
+            worker_restarts,
+            reader_restarts,
+            drops_panic,
+            k8s_metadata_stale,
             tcp_segments_ignored,
+            parser_state_drops,
+            parser_oversized_messages,
             tcp_reorder_held,
             tcp_reorder_gaps,
             conn_cap_raised,
@@ -297,6 +419,14 @@ impl AgentMetrics {
             conn_cap_truncated_before_raise,
             conn_cap_write_failed,
             conn_cap_refused,
+            tls_attaches,
+            tls_probes,
+            tls_released,
+            tls_refused_full,
+            tls_retry_evicted,
+            tls_detach_failed,
+            tls_changed,
+            tls_mount_unknown,
             credential_matches_user,
             credential_matches_builtin,
             pod_unresolved,
@@ -395,6 +525,19 @@ impl AgentMetrics {
             stats.worker_panics.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        self.worker_restarts.inner().store(
+            stats.worker_restarts.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.reader_restarts.inner().store(
+            stats.reader_restarts.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.drops_panic
+            .inner()
+            .store(stats.drops_panic.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.k8s_metadata_stale
+            .set(u64::from(stats.k8s_metadata_stale.load(Ordering::Relaxed)));
         self.tcp_segments_ignored.inner().store(
             stats.tcp_segments_ignored.load(Ordering::Relaxed),
             Ordering::Relaxed,
@@ -421,6 +564,25 @@ impl AgentMetrics {
             counter
                 .inner()
                 .store(value.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        self.parser_state_drops
+            .inner()
+            .store(crate::protocol::parser_state_drops(), Ordering::Relaxed);
+        self.parser_oversized_messages
+            .inner()
+            .store(crate::protocol::oversized_messages(), Ordering::Relaxed);
+        let tls = crate::platform::proc_scanner::tls_attach_counts();
+        self.tls_attaches.set(tls.attaches as u64);
+        self.tls_probes.set(tls.probes as u64);
+        for (counter, value) in [
+            (&self.tls_released, tls.released),
+            (&self.tls_refused_full, tls.refused_full),
+            (&self.tls_retry_evicted, tls.retry_evicted),
+            (&self.tls_detach_failed, tls.detach_failed),
+            (&self.tls_changed, tls.changed),
+            (&self.tls_mount_unknown, tls.mount_unknown),
+        ] {
+            counter.inner().store(value, Ordering::Relaxed);
         }
         let (user, builtin) = crate::protocol::credential_matches();
         self.credential_matches_user

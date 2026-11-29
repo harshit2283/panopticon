@@ -201,6 +201,8 @@ fn parse_category(s: &str) -> Option<PiiCategory> {
         "GSTIN" => Some(PiiCategory::Gstin),
         "PASSPORT_IN" | "PASSPORTIN" => Some(PiiCategory::PassportIn),
         "IBAN" => Some(PiiCategory::Iban),
+        "IFSC" => Some(PiiCategory::Ifsc),
+        "BANK_ACCOUNT_IN" | "BANKACCOUNTIN" => Some(PiiCategory::BankAccountIn),
         "PERSON_NAME" | "PERSONNAME" => Some(PiiCategory::PersonName),
         "LOCATION" => Some(PiiCategory::Location),
         "ORGANIZATION" => Some(PiiCategory::Organization),

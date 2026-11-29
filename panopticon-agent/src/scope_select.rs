@@ -376,6 +376,20 @@ pub struct Resolved {
 /// symlink or mount crossing, owned by root and writable by root alone at
 /// every level.
 ///
+/// Why a selected cgroup `rel` (below the cgroup2 root) could never match:
+/// the kernel checks ancestors at levels 1 to `CGROUP_LEVELS` (16) only.
+fn too_deep(rel: &Path) -> Option<String> {
+    use panopticon_common::scope::CGROUP_LEVELS;
+    let depth = rel.components().count();
+    (depth > CGROUP_LEVELS as usize).then(|| {
+        format!(
+            "it is {depth} levels below the cgroup2 root, and the kernel checks a socket's \
+             cgroup ancestors at levels 1 to {CGROUP_LEVELS} only, so it would never be \
+             captured"
+        )
+    })
+}
+
 /// Other targets have no cgroup v2 and no openat2: always refuses.
 pub fn resolve(
     root: &Path,
@@ -467,6 +481,9 @@ pub(crate) fn resolve_owned_by(
     for p in paths {
         let what = format!("cgroup_filter = \"{p}\"");
         let rel = cgroup_filter_rel(p)?;
+        if let Some(e) = too_deep(Path::new(rel)) {
+            bail!("refusing {what}: {e}");
+        }
         match id_of(Path::new(rel), &what, false)? {
             Ok(id) => out.ids.insert(id),
             Err(e) => bail!(
@@ -508,18 +525,20 @@ pub(crate) fn resolve_owned_by(
         for pod in pods {
             let what = format!("pod_filter pod {}", pod.key);
             let reason = match pod_dir(&dirs, &pod.uid) {
-                PodDir::One(rel) => match id_of(rel, &what, true)? {
-                    Ok(id) => {
-                        out.ids.insert(id);
-                        continue;
-                    }
-                    Err(e) => {
-                        report!(reported.first(&pod.uid, 2),
+                PodDir::One(rel) => {
+                    match too_deep(rel).map_or_else(|| id_of(rel, &what, true), |e| Ok(Err(e)))? {
+                        Ok(id) => {
+                            out.ids.insert(id);
+                            continue;
+                        }
+                        Err(e) => {
+                            report!(reported.first(&pod.uid, 2),
                             pod = %pod.key, dir = %rel.display(), error = %e,
                             "pod_filter: the pod's cgroup directory cannot be used; not captured");
-                        2
+                            2
+                        }
                     }
-                },
+                }
                 PodDir::Several(found) => {
                     report!(reported.first(&pod.uid, 1),
                         pod = %pod.key,
@@ -1518,6 +1537,46 @@ mod tests {
             e.contains("nope.slice") && e.contains("os error 2)"),
             "ENOENT: {e}"
         );
+    }
+
+    /// K-7: a selected cgroup deeper than the kernel's 16 ancestor levels
+    /// never matches: a cgroup_filter path refuses, a pod there is not
+    /// selected (and reported); 16 levels is still selectable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_refuses_cgroups_deeper_than_the_kernel_checks() {
+        let t = temp("deep");
+        let root = &t.0;
+        let at = |n: usize| {
+            (0..n)
+                .map(|i| format!("d{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        mkdirs(root, at(17));
+        let r = resolve_owned_by(root, &[format!("/{}", at(16))], &[], None, me()).unwrap();
+        assert_eq!(r.ids, BTreeSet::from([ino(root, &at(16))]));
+        let e = resolve_owned_by(root, &[format!("/{}", at(17))], &[], None, me())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("17 levels") && e.contains("1 to 16"), "{e}");
+
+        // pod_cgroup_root at level 15: its pods (level 16) are selected;
+        // at level 16, a pod (level 17) is not.
+        let pods = [sel("pay/co-1", UID)];
+        for (depth, selected) in [(15, true), (16, false)] {
+            let kp = format!("{}/kubepods", at(depth - 1));
+            let pod = format!("{kp}/pod{UID}");
+            mkdirs(root, &pod);
+            let r = resolve_owned_by(root, &[], &pods, Some(&format!("/{kp}")), me()).unwrap();
+            if selected {
+                assert_eq!(r.ids, BTreeSet::from([ino(root, &pod)]), "{depth}");
+            } else {
+                assert!(r.ids.is_empty(), "{depth}");
+                assert_eq!(r.unresolved, ["pay/co-1"], "{depth}");
+            }
+            std::fs::remove_dir(root.join(&pod)).unwrap();
+        }
     }
 
     /// `pod_cgroup_root`: a root-owned directory reached without a symlink

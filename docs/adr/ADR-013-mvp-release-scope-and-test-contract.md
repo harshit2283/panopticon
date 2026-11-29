@@ -30,6 +30,12 @@ We define the MVP contract as follows:
    - HTTP/1.1, HTTP/2, gRPC, MySQL, PostgreSQL, Redis, Kafka.
    - Unit tests remain the baseline for parser correctness.
    - Integration test validation must assert presence of required protocol events for cleartext integration traffic.
+     This is a smoke check without ground truth (presence, at most 1% of HTTP
+     records without method or path, Email and SSN detected, no planted raw
+     PII in the redacted export), not validation of recall or field
+     accuracy; the ground-truth oracles in `tests/oracle/` do that. The TLS
+     E2E harness (`tests/e2e/`) checks existence of OpenSSL and Go TLS
+     records only.
 
 3. **Kafka E2E requirement (integration path)**
    - Integration stack includes Kafka broker traffic generation.

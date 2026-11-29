@@ -118,9 +118,10 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
   The hold does not cover data carried by the handshake itself (TCP Fast
   Open, data on the final ACK). It is off when its program does not
   load or install (pre-accept bytes dropped, `pre-accept hold
-  unavailable` logged); without the accept hook (loaded in neither
-  variant, or not attached) it is off too, and `"acceptor"` selects no
-  accepted connection at all. A third packet, the
+  unavailable` logged). The accept hook is required by `pid_filter`:
+  when it loads in neither variant or does not attach, the agent refuses
+  to start rather than run with `"acceptor"` selecting no accepted
+  connection. A third packet, the
   budget or option memory spent, and the race at release are counted
   (`pending_overflow`, `pending_race`); a held packet's bytes past 4 KiB
   are a cut (`panopticon_capture_truncated_total`). What leaves the node
@@ -155,7 +156,9 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
 - **Looped VRF multicast / broadcast is never seen.** The kernel does not
   run the capture hook for a sender's looped copy on a VRF member
   interface, whatever `capture_loopback` says.
-- **IPv6 is not captured.**
+- **IPv6 is not captured.** The programs drop IPv6 packets and count them
+  in a map no metric exposes; TLS plaintext over IPv6 (uprobes) and
+  v4-mapped sockets are untested.
 - **HTTP/2 late join or loss withholds the stream.** On a connection the
   agent did not see whole (every HTTP/2 connection over TLS, below), or
   after a lost header block, headers are not
@@ -308,9 +311,15 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
   repeated with the same stack pointer and arguments (the same goroutine
   reading its next record, an identical `SSL_write` from the same frame)
   is never merged. Every hit emits at least once, since its copies include
-  the one whose bit the state was started with (copies are not detached
-  while the agent runs); a miss (no cookie, no state, a bit shared by two
-  copies, an evicted entry) emits, a duplicate rather than a lost record.
+  the one whose bit the state was started with (a copy is detached only
+  when its filesystem is mounted in no live namespace (a container ended)
+  or its file was unlinked, and no process maps it, unless an equivalent
+  copy on the inode stays, or when the code it is on was rewritten, below: a process
+  running the file keeps a copy on it; a hit is lost only if every copy
+  that ran for the thread's previous hit at that instruction and stack
+  pointer was detached, and another attached, within those 10 ms); a miss (no cookie,
+  no state, a bit shared by two copies, an evicted entry) emits, a
+  duplicate rather than a lost record.
   The other probes emit once anyway: OpenSSL reads and restricted-scope
   writes (the first return consumes the call), guarded Go writes (the
   second entry meets `Guard::Again`). The lab matrix
@@ -318,8 +327,8 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
   7.0, 6.8, 5.15 and 5.14 (RHEL 9): two plain copies emit each call twice,
   two or three `_dedup` copies once, for identical calls back to back
   (OpenSSL) and for 20 identical exchanges on one Go connection. Attach
-  cookies are probed: upstream kernels before 5.15 (5.10 on Debian 11 or
-  Amazon Linux 2, for example) have no BPF perf links, and RHEL 8 (4.18)
+  cookies are probed: upstream kernels before 5.15 (5.12-5.14, from the
+  upstream floor of 5.12) have no BPF perf links, and RHEL 8 (4.18)
   no `bpf_get_attach_cookie` (RHEL 9's 5.14 has both); there the plain
   programs are attached and every copy emits, so copies are avoided in
   user space instead, where that can be proven. After each attach the
@@ -363,6 +372,76 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
   duplicate, no unmatched record, HTTP/2 one record per exchange.
   A Go binary that attached no probe is retried after 2, 4, 8 and 16 scans,
   then every 32 (proc_scanner.rs `GoRetry`).
+  An attach is released (its probes detached in reverse, entries before
+  returns, its key forgotten) only after two consecutive full scans in
+  which none of these holds (proc_scanner.rs `Attached::release_unused`):
+  (1) a target has its key, or, without attach cookies, a target's
+  process maps the inode it landed on; (2) the file, kept open, is still
+  linked and its filesystem is mounted in some live process's mount
+  namespace: the mount it was opened through (the descriptor's `mnt_id`,
+  read from `/proc/self/fdinfo` before any probe goes on, so whatever
+  becomes of the process it was attached for) is in some namespace's
+  mountinfo at that scan, or the filesystem that mount showed
+  (`major:minor`, resolved from the first scan whose mountinfo had it)
+  is mounted in one. Each scan reads `/proc/<pid>/mountinfo` once per
+  mount namespace and keeps every mount id it shows with its device. A
+  mount no scan ever showed (a one-shot client's container that ended
+  before the next scan) is mounted nowhere; (3) some process maps the
+  device and inode its own target mapped, in any executable mapping
+  `/proc/<pid>/maps` shows (deleted files, files the agent could not open
+  or examine, processes in a root it cannot use), unless an attach kept
+  by (1) or (2) is an equivalent copy (same mapping and file but for the
+  device). Not being mapped is no evidence: a host file on disk stays
+  attached for the agent's life, whichever process it was attached for
+  (a `libssl` only cron jobs or a sandboxed service load is still probed
+  at their next run), a container's while its root overlay is mounted
+  (the container runs), and a replaced or deleted file while any process
+  still runs it. A mount namespace's inode number is reused as soon as it
+  is freed, so it cannot tell a container that ended (it only dedups the
+  mountinfo reads of one scan); a mount id and a filesystem's device
+  number cannot be reused while the attach's open file pins them.
+  Whatever holds, an attach whose probed code changed is released in
+  that scan (`panopticon_tls_released_changed_total`): before the attach
+  the bytes at every probe offset are read through the kept descriptor,
+  and the examined file's (size, mtime, ctime) kept (if the descriptor's
+  already differ, the file was rewritten since it was examined, and the
+  attach counts as changed at its first scan); at each scan a fstat
+  that differs from those (a rewrite, `cp -p` and `touch -r` included,
+  which put size and mtime back but not ctime) reads the bytes again; any
+  difference releases the attach (its probes sit on other instructions;
+  the new contents have a new key and are attached again). The same bytes
+  (a chmod, an overlay copy-up, which copies them) become the new
+  baseline and keep the attach. A change released this way is released
+  whatever rule (3) says: the probes on the old inode are wrong for every
+  process mapping it. Rule (3)
+  keeps the probes of a process attached before its file was copied up
+  (it runs the lower inode, maps shows its mapping unchanged); its
+  equivalence releases, on RHEL, where maps show one layer inode for
+  every container of an image, the copies of containers that ended while
+  a live container's attach serves that inode. An attach whose mount id
+  could not be read (fdinfo unreadable) is kept while its file is linked,
+  and counted (`panopticon_tls_mount_unknown_total`). Two setups keep an
+  ended container's attach until the container is removed rather than
+  when it stops: a process whose mount namespace still holds the
+  container's filesystem (an observer with the host root bind-mounted
+  `rprivate`, e.g. `-v /:/host`, which keeps a copy of every overlay
+  mount made before it started), and storage drivers whose containers
+  share one superblock (btrfs, vfs), where the filesystem stays mounted
+  for the host. A Go retry record
+  goes when no examined process maps its file. The set is
+  bounded: 4,096 attaches and 65,536 probes (past either no attach is
+  started, counted in `panopticon_tls_attach_refused_full_total`), 4,096
+  Go retry records (the one due soonest is dropped). aya's detach always
+  closes a probe's descriptors; a link it no longer holds is counted
+  (`panopticon_tls_detach_failed_total`). Each attach holds its file
+  open, which keeps an ended container's root filesystem until the
+  release (two scans). Lab: `tests/oracle/run_tls_churn.sh` (a
+  long-running and short-lived containers of one Go TLS image, some whose
+  process is killed as soon as its attach begins) and
+  the root test `tls_release_detaches`. Before, every
+  attach, its probes and their descriptors stayed for the agent's life:
+  one per container mount, so a node with container churn grew them
+  without bound.
 - **PostgreSQL bound values are dropped** when the statement has credential
   context.
 - **Credential masking is narrowed** to fields where a credential value
@@ -385,8 +464,10 @@ guide states them for operators (docs/USER-GUIDE.md §4.2, "Capture scope").
 - Kernel cost per request is 1.4-1.8x TC's when scoped (preliminary, five
   kernels; docs/BENCHMARKS.md). TC figures elsewhere in BENCHMARKS.md are
   historical.
-- CONFIG indices 6 and 7 (TC's cookie key and SYN switch) stay reserved,
-  since CONFIG may be pinned across runs.
+- CONFIG indices 6 and 7 (TC's cookie key and SYN switch) stay reserved;
+  they date from when CONFIG could be pinned across runs. No map is pinned
+  now: `map_pin_path` is refused, since pinned rings would carry records
+  captured under one run's scope into the next.
 
 ## Alternatives Considered
 
@@ -438,7 +519,9 @@ fail-closed.
 - Helm mounts the host's `/sys/fs/cgroup` read-only and `/run/panopticon`.
 - Tests: `panopticon-agent/tests/scope_attach.rs` (lab, five kernels:
   7.0, 6.8, 5.15, RHEL 9, RHEL 8), `tests/oracle/run_scope.sh` and
-  `scope_lab.py` (end-to-end scope oracles), `narrowing_tests.rs`.
+  `scope_lab.py` (end-to-end scope oracles), `narrowing_tests.rs`. The lab
+  suites run in the lab gate (`tests/lab/gate.sh`; docs/CURRENT-STATE.md,
+  "The lab gate"), not in CI; results go to `docs/gate-results/`.
 
 ## References
 

@@ -11,10 +11,10 @@ on:
   push:
     tags: ["v*.*.*"]
 
+# Read-only by default; only the publishing jobs get write access and
+# the OIDC token (cosign).
 permissions:
-  contents: write # GitHub Release
-  packages: write # GHCR image + chart
-  id-token: write # cosign keyless signing (OIDC)
+  contents: read
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/panopticon
@@ -27,7 +27,9 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - id: v
         run: |
           tag="${GITHUB_REF_NAME#v}"
@@ -42,33 +44,55 @@ jobs:
           done
           echo "version=$tag" >> "$GITHUB_OUTPUT"
 
+  # Nothing is published unless the unit tests and the ground-truth oracles
+  # pass on the tagged commit itself (the same workflows a pull request runs).
+  # The lab gate (docs/CURRENT-STATE.md, "The lab gate") is not run here:
+  # the maintainer commits its results under docs/gate-results/ first.
+  ci:
+    name: CI on the tagged commit
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  oracle:
+    name: Ground-truth oracles on the tagged commit
+    uses: ./.github/workflows/oracle.yml
+    permissions:
+      contents: read
+
   image:
     name: Build, push and sign image
-    needs: verify-version
+    needs: [verify-version, ci, oracle]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push the image
+      id-token: write # cosign keyless signing (OIDC)
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ env.IMAGE }}
           tags: |
             type=semver,pattern={{version}}
             type=sha,format=long
       - id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
-          # arm64 is not published yet: the Go TLS uprobe path is x86_64-only
-          # and arm64 runtime validation is still limited.
+          # arm64 is not published yet: the arm64 runtime (Go TLS uprobes
+          # included) builds but has not been validated.
           platforms: linux/amd64
           push: true
           build-args: VERSION=${{ needs.verify-version.outputs.version }}
@@ -78,7 +102,7 @@ jobs:
           provenance: mode=max
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
       - name: Sign image (keyless)
         run: cosign sign --yes "${IMAGE}@${{ steps.build.outputs.digest }}"
 
@@ -86,9 +110,14 @@ jobs:
     name: Publish Helm chart
     needs: [verify-version, image]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push the chart
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
       - name: Lint
         run: helm lint helm/panopticon
       - name: Package and push
@@ -101,8 +130,11 @@ jobs:
     name: GitHub Release
     needs: [verify-version, image]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release
+      packages: read # pull the published image
     steps:
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -115,7 +147,7 @@ jobs:
           docker cp "$cid:/panopticon-agent" "dist/panopticon-agent-${version}-linux-amd64"
           docker rm "$cid"
           (cd dist && sha256sum * > SHA256SUMS)
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
           generate_release_notes: true

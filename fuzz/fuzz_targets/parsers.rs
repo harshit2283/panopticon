@@ -14,6 +14,15 @@ use libfuzzer_sys::fuzz_target;
 #[path = "../../panopticon-agent/src/protocol/mod.rs"]
 mod protocol;
 
+// protocol/secrets.rs scans the decoded views of a field
+// (`crate::pii::decode`); the rest of `pii` is not needed here.
+#[allow(dead_code, unused_imports)]
+#[path = "../../panopticon-agent/src/pii/decode.rs"]
+mod pii_decode;
+mod pii {
+    pub(crate) use super::pii_decode as decode;
+}
+
 use protocol::fsm::{ProtocolFsm, ProtocolFsmAdapter};
 use protocol::{Direction, Protocol};
 
@@ -33,7 +42,8 @@ fuzz_target!(|data: &[u8]| {
     let Some((&sel, mut rest)) = data.split_first() else {
         return;
     };
-    let mut fsm = ProtocolFsmAdapter::new(PROTOCOLS[sel as usize % PROTOCOLS.len()]);
+    let topics = protocol::kafka::KafkaTopics::default();
+    let mut fsm = ProtocolFsmAdapter::new(PROTOCOLS[sel as usize % PROTOCOLS.len()], &topics);
     let mut ts = 1_000u64;
     while rest.len() >= 2 {
         let dir = if rest[0] & 1 == 0 {

@@ -45,8 +45,8 @@ pub const CONFIG_PID_FILTER_ON: u32 = 3;
 /// 0, the default, sends every event to DATA_EVENTS_0.
 pub const CONFIG_RING_SHARD_MASK: u32 = 5;
 // Indices 6 (CONFIG_COOKIE_KEY) and 7 (CONFIG_TCP_SYN_EVENTS) belonged to
-// the removed TC capture. Not reused: CONFIG may be pinned, and an earlier
-// run's values stay in it.
+// the removed TC capture. Not reused: they were written while CONFIG could
+// still be pinned (map_pin_path, now refused).
 /// Last CONFIG index not available to new settings.
 pub const CONFIG_RESERVED_MAX: u32 = 7;
 /// Capture-scope generation (`scope::verdict_word`). User space updates
@@ -77,8 +77,8 @@ const _: () = assert!(CONFIG_PID_CREATOR_RULE < CONFIG_ENTRIES);
 
 // `PENDING_CTL` indices: the pre-accept hold (sock_capture.rs
 // `hold_packet`, `scope::pending_accept`). Their own array, not CONFIG:
-// every CONFIG index is taken and CONFIG may be pinned at its old size;
-// PENDING_CTL, like every scope map, is never pinned. Unwritten (0) reads
+// every CONFIG index is taken. No map is pinned (map_pin_path is
+// refused). Unwritten (0) reads
 // as off.
 /// Non-zero while pre-accept packets may be held: the loader sets it only
 /// once the accept hook (fexit `inet_csk_accept`), which releases them, is
@@ -415,7 +415,9 @@ pub struct GoReadCall {
     pub depth: u64,
 }
 
-/// Connection tracking info stored in CONN_MAP.
+/// Connection tracking info. No eBPF map stores it any more (the unused
+/// CONN_MAP and PID_TO_CONN were removed); its layout stays pinned by the
+/// ABI tests.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ConnInfo {

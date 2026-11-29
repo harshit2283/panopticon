@@ -16,6 +16,10 @@ mod scope_loader;
 #[allow(dead_code)]
 mod go_read;
 
+#[path = "../src/platform/tls_links.rs"]
+#[allow(dead_code)]
+mod tls_links;
+
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -260,6 +264,36 @@ fn load_any(ebpf: &mut Ebpf, name: &str) -> Result<(), String> {
         Program::SchedClassifier(p) => p.load().map_err(|e| e.to_string()),
         _ => Err("unhandled type".into()),
     }
+}
+
+/// A lab case this kernel or host cannot run: prints `SKIP <case>: <why>`
+/// (never an OK line), and panics instead when the space-separated
+/// `SCOPE_ATTACH_REQUIRE` names the case or `all`. tests/lab/gate.sh sets it
+/// per kernel, so a case the gate requires can never skip and pass. Cases:
+/// `vrf`, `ktls_rewrite`, `relisten`, `dedup`.
+fn skip_case(case: &str, why: &str) {
+    if required_case(case) {
+        panic!("required case {case} skipped: {why} (SCOPE_ATTACH_REQUIRE)");
+    }
+    println!("SKIP {case}: {why}");
+}
+
+fn required_case(case: &str) -> bool {
+    std::env::var("SCOPE_ATTACH_REQUIRE")
+        .unwrap_or_default()
+        .split_whitespace()
+        .any(|c| c == case || c == "all")
+}
+
+/// The Go TLS fixture (`CGO_ENABLED=0 go build tests/oracle/scope_go_tls.go`),
+/// named by `PANOPTICON_GO_TLS`.
+fn go_fixture() -> String {
+    std::env::var("PANOPTICON_GO_TLS").unwrap_or_else(|_| {
+        panic!(
+            "PANOPTICON_GO_TLS is not set: build the Go fixture with \
+             `CGO_ENABLED=0 go build -o scope_go_tls tests/oracle/scope_go_tls.go` and name it"
+        )
+    })
 }
 
 fn ip_cmd(args: &str) -> bool {
@@ -553,7 +587,15 @@ fn scope_programs_load_attach_and_hold() {
         }
     }
     // The `_dedup` probe variants need `bpf_get_attach_cookie` (5.15+): the
-    // loader falls back to the plain programs where they do not load.
+    // loader falls back to the plain programs where they do not load. Where
+    // the gate requires `dedup`, every `_dedup` variant must load.
+    let dedup_failed: Vec<_> = failed.iter().filter(|f| f.ends_with("_dedup")).collect();
+    if !dedup_failed.is_empty() {
+        skip_case(
+            "dedup",
+            &format!("_dedup programs did not load: {dedup_failed:?}"),
+        );
+    }
     assert!(
         failed.contains(&other_accept.to_string())
             && failed
@@ -623,7 +665,7 @@ fn scope_programs_load_attach_and_hold() {
     let (sel_pid, gone_pid, p_pid) = (sel.id(), gone.id(), p.id());
     let (early_pid, late_pid) = (held_early.id(), held_late.id());
     let pids = [sel_pid, gone_pid, early_pid, late_pid, p_pid];
-    let candidates = snapshot_candidates(&pids);
+    let candidates = snapshot_candidates(&pids).unwrap();
     let pidfd = candidates[0].pidfd.is_some();
     println!("METHOD {}", if pidfd { "pidfd" } else { "start_time" });
     assert!(
@@ -872,12 +914,13 @@ fn scope_programs_load_attach_and_hold() {
                         );
                         println!("KTLS rewrite marking OK");
                     }
-                    Err(e) => {
-                        println!("KTLS rewrite: cgroup/setsockopt unavailable ({e}), skipped")
-                    }
+                    Err(e) => skip_case(
+                        "ktls_rewrite",
+                        &format!("cgroup/setsockopt unavailable ({e})"),
+                    ),
                 }
             }
-            Err(_) => println!("KTLS rewrite: SOCKOPT_REWRITE_OBJ not set, skipped"),
+            Err(_) => skip_case("ktls_rewrite", "SOCKOPT_REWRITE_OBJ not set"),
         }
     }
 
@@ -1121,6 +1164,9 @@ fn scope_programs_load_attach_and_hold() {
             e.tcp_flags & TCP_FLAG_FIN == 0 || i == recs.len() - 1,
             "FIN on chunk {i} only if last"
         );
+        // The connection manager drops a non-SYN, non-RST segment
+        // without ACK (parsers audit M1): every chunk keeps it.
+        assert!(e.tcp_flags & TCP_FLAG_ACK != 0, "ACK on chunk {i}");
     }
     assert_eq!(wire, data.len(), "orig_len sums to the write");
     assert!(rebuilt == data, "chunks reassemble to the write");
@@ -1893,7 +1939,10 @@ fn scope_programs_load_attach_and_hold() {
         }
         // SAFETY: valid fd.
         if unsafe { libc::listen(s0.as_raw_fd(), 8) } != 0 {
-            println!("RELISTEN skipped ({})", std::io::Error::last_os_error());
+            skip_case(
+                "relisten",
+                &format!("listen() failed ({})", std::io::Error::last_os_error()),
+            );
         } else {
             // SAFETY: valid fd and out-pointers.
             let port = unsafe {
@@ -2116,7 +2165,7 @@ fn scope_programs_load_attach_and_hold() {
     let e = find(b"tls-again").expect("next call emitted");
     assert_eq!(e.src_port as u64, c4_port, "next call has its own address");
 
-    // ── capture_loopback (DESIGN §3.7). Off: a data packet on the loopback
+    // ── capture_loopback (ADR-014). Off: a data packet on the loopback
     // device (127/8, the host's own address) is dropped before its verdict,
     // so none is cached. Packets only: TLS plaintext stays scoped by process
     // (a loopback socket's calls are emitted, without an address in
@@ -2338,7 +2387,10 @@ fn scope_programs_load_attach_and_hold() {
     // (udp_l3mdev_accept = 1). Off: none exported, counted, every socket
     // marked. On: captured. TCP: no close record once off (UDP has none).
     if !vrf_ok {
-        println!("LOOPBACK VRF SKIP (no vrf device type)");
+        skip_case(
+            "vrf",
+            "no vrf device type (the vrf module is not available)",
+        );
     } else {
         let vrf_ifx = ifindex_of("pvrf");
         let vaddr = |port: u16| std::net::SocketAddr::from(([10, 212, 0, 1], port));
@@ -3142,10 +3194,10 @@ fn scope_programs_load_attach_and_hold() {
     println!("RUNTIME OK");
 }
 
-/// Go `crypto/tls` reads (DESIGN §3.5 "Go TLS reads") through the real
+/// Go `crypto/tls` reads (ADR-014 "Go TLS reads") through the real
 /// probes on a real Go binary, `tests/oracle/scope_go_tls.go` built with
-/// `CGO_ENABLED=0` at `PANOPTICON_GO_TLS` (default
-/// /home/ubuntu/b2/fix/scope_go_tls): every record captured whole over TLS
+/// `CGO_ENABLED=0` and named by `PANOPTICON_GO_TLS` (required): every
+/// record captured whole over TLS
 /// 1.3 and TLS 1.2 (AEAD and CBC), also when the reader's stack moved
 /// mid-read; no slots left after goroutine churn; slots of a process killed
 /// mid-read removed by the sweep; scoped in, scoped out, narrowed mid-read,
@@ -3156,8 +3208,7 @@ fn go_tls_reads() {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
     let _lab = LAB.lock().unwrap_or_else(|e| e.into_inner());
-    let fixture = std::env::var("PANOPTICON_GO_TLS")
-        .unwrap_or_else(|_| "/home/ubuntu/b2/fix/scope_go_tls".into());
+    let fixture = go_fixture();
     // A private copy: uprobes are per file, so other users of the fixture
     // never reach this test's probes.
     let bin = std::env::temp_dir().join(format!("goreads-{}", std::process::id()));
@@ -3625,7 +3676,7 @@ fn tls_probe_copies_emit_once() {
             true
         }
         Err(e) => {
-            println!("COPIES dedup unsupported: {e}");
+            skip_case("dedup", &format!("COPIES dedup unsupported: {e}"));
             false
         }
     };
@@ -3665,8 +3716,7 @@ fn tls_probe_copies_emit_once() {
     }
 
     // ── Go: the fixture's reads and unguarded writes
-    let fixture = std::env::var("PANOPTICON_GO_TLS")
-        .unwrap_or_else(|_| "/home/ubuntu/b2/fix/scope_go_tls".into());
+    let fixture = go_fixture();
     let bin = std::env::temp_dir().join(format!("gocopies-{me}"));
     std::fs::copy(&fixture, &bin).unwrap_or_else(|e| panic!("Go fixture {fixture}: {e}"));
     let elf = std::fs::read(&bin).unwrap();
@@ -3825,7 +3875,11 @@ fn tls_probe_copies_emit_once() {
     drop(glinks);
     drop(keep);
     std::fs::remove_file(&bin).unwrap();
-    println!("COPIES OK");
+    if supported {
+        println!("COPIES OK");
+    } else {
+        println!("COPIES OK (controls only: SKIP dedup)");
+    }
 }
 
 /// Delta review HIGH: an overlay file copied up after it was attached. A
@@ -3859,8 +3913,7 @@ fn tls_copied_up_file_attached_again() {
     let me = std::process::id();
 
     // ── the overlay: the fixture in the lower layer
-    let fixture = std::env::var("PANOPTICON_GO_TLS")
-        .unwrap_or_else(|_| "/home/ubuntu/b2/fix/scope_go_tls".into());
+    let fixture = go_fixture();
     let dir = std::env::temp_dir().join(format!("copyup-{me}"));
     let _ = Command::new("umount").arg(dir.join("m")).status();
     let _ = std::fs::remove_dir_all(&dir);
@@ -4046,4 +4099,138 @@ fn tls_copied_up_file_attached_again() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
     println!("COPYUP OK");
+}
+
+static RELEASE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stand-in for `SSL_write` for the release test (a static of its own,
+/// see `panop_test_ssl_write_plain2`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn panop_test_ssl_write_release(_ssl: u64, _buf: *const u8, num: i32) -> i32 {
+    std::hint::black_box(&RELEASE_CALLS).store(3, std::sync::atomic::Ordering::Relaxed);
+    std::hint::black_box(num)
+}
+
+/// The agent's descriptors that hold a uprobe: perf events and BPF links.
+fn probe_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            std::fs::read_link(e.path()).is_ok_and(|l| {
+                let l = l.to_string_lossy();
+                l.contains("perf_event") || l.contains("bpf_link")
+            })
+        })
+        .count()
+}
+
+/// Release of a TLS attach (tls_links.rs `detach_tls_links`, what the
+/// scanner runs when proc_scanner.rs `Attached::release_unused` releases
+/// one): an `SSL_write` stand-in with its return probe and entry probe
+/// attached as the agent attaches them (return first) emits one record per
+/// call; after the release it emits none and the probes' descriptors are
+/// closed; attached again, it emits once per call (no copy left behind).
+/// Standalone: needs root, no fixture.
+#[test]
+#[ignore = "needs root on a Linux lab kernel"]
+fn tls_release_detaches() {
+    use aya::programs::uprobe::{UProbeAttachLocation, UProbeAttachPoint};
+    let _lab = LAB.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/panopticon-ebpf"));
+    let mut ebpf = EbpfLoader::new().load(bytes).expect("object and maps load");
+    set(&mut ebpf, CONFIG_CAPTURE_ENABLED, 1);
+    set(&mut ebpf, CONFIG_USE_RINGBUF, 1);
+    set(&mut ebpf, CONFIG_RING_SHARD_MASK, 0);
+    set(&mut ebpf, CONFIG_SCOPE_GEN, 1);
+    set(&mut ebpf, CONFIG_SCOPE_MODE, 0); // unscoped full: writes emit at entry
+    let mut ring = RingBuf::try_from(ebpf.take_map("DATA_EVENTS_0").unwrap()).unwrap();
+    for prog in ["ssl_write_ret", "ssl_write_entry"] {
+        let p: &mut aya::programs::UProbe = ebpf.program_mut(prog).unwrap().try_into().unwrap();
+        p.load().unwrap();
+    }
+    let me = std::process::id();
+    let attach = |ebpf: &mut Ebpf| -> tls_links::TlsLinks {
+        let mut links = tls_links::LinkIds::new();
+        for prog in ["ssl_write_ret", "ssl_write_entry"] {
+            let p: &mut aya::programs::UProbe = ebpf.program_mut(prog).unwrap().try_into().unwrap();
+            let id = p
+                .attach(
+                    UProbeAttachPoint {
+                        location: UProbeAttachLocation::Symbol("panop_test_ssl_write_release"),
+                        cookie: None,
+                    },
+                    "/proc/self/exe",
+                    Some(me),
+                )
+                .unwrap();
+            links.push((prog.to_string(), id));
+        }
+        tls_links::TlsLinks {
+            links,
+            file: Some(tls_links::KeptFile::new(
+                File::open("/proc/self/exe").unwrap(),
+                None,
+                &[],
+            )),
+        }
+    };
+    let call = std::hint::black_box(
+        panop_test_ssl_write_release as extern "C" fn(u64, *const u8, i32) -> i32,
+    );
+    let count = |ring: &mut RingBuf<MapData>| {
+        drain_tls(ring)
+            .iter()
+            .filter(|e| e.payload_bytes() == b"release!")
+            .count()
+    };
+    let base = probe_fds();
+    let _ = drain_tls(&mut ring);
+
+    let links = attach(&mut ebpf);
+    assert_eq!(
+        links.state(),
+        tls_links::FileState::UNCHANGED,
+        "the test binary is on disk, unchanged"
+    );
+    let held = probe_fds();
+    assert!(
+        held > base,
+        "the probes hold descriptors ({base} -> {held})"
+    );
+    for _ in 0..3 {
+        call(0x6300, b"release!".as_ptr(), 8);
+    }
+    assert_eq!(count(&mut ring), 3, "attached: one record per call");
+
+    assert_eq!(
+        tls_links::detach_order(links.links.iter().map(|(p, _)| (p.clone(), ())).collect())
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect::<Vec<_>>(),
+        ["ssl_write_entry", "ssl_write_ret"],
+        "the entry probe goes before its return probe"
+    );
+    assert_eq!(tls_links::detach_tls_links(&mut ebpf, links), (2, 0));
+    assert_eq!(
+        probe_fds(),
+        base,
+        "released: the probes' descriptors are closed"
+    );
+    for _ in 0..3 {
+        call(0x6300, b"release!".as_ptr(), 8);
+    }
+    assert_eq!(count(&mut ring), 0, "released: nothing emitted");
+
+    let links = attach(&mut ebpf);
+    for _ in 0..3 {
+        call(0x6300, b"release!".as_ptr(), 8);
+    }
+    assert_eq!(count(&mut ring), 3, "attached again: one record per call");
+    assert_eq!(tls_links::detach_tls_links(&mut ebpf, links), (2, 0));
+    assert_eq!(probe_fds(), base);
+    println!(
+        "RELEASE OK: detached probes emit nothing, their descriptors closed; reattach emits once"
+    );
 }

@@ -1,0 +1,54 @@
+# Client for tests/k8s/run_kind.sh (applied after the server is up and its
+# pod IPs known). run_kind.sh substitutes CLIENT_NODE, IMAGE, SERVER_IPS_VALUE
+# (the server pod's IPv4 and IPv6 addresses) and N_VALUE.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: client
+  namespace: k8sora
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels: {app: client}
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/hostname: CLIENT_NODE
+      containers:
+        - name: client
+          image: IMAGE
+          env:
+            - {name: SERVER_IPS, value: "SERVER_IPS_VALUE"}
+            - {name: COUNT, value: "N_VALUE"}
+          command: ["python3", "-u", "-c"]
+          args:
+            - |
+              import http.client, json, os, time
+              ips = os.environ["SERVER_IPS"].split(",")
+              v4 = [ip for ip in ips if ":" not in ip][0]
+              v6 = [ip for ip in ips if ":" in ip][0]
+              n = int(os.environ["COUNT"])
+              # Steady state: give the agents' pod watch time to learn this
+              # pod's IP. A brand-new pod's first ~0.7 s of traffic is
+              # exported without its workload name (measured on kind, see
+              # docs/CURRENT-STATE.md); this check scores attribution after
+              # that, not the naming lag.
+              time.sleep(int(os.environ.get("SETTLE_SECS", "10")))
+              # family, address, port, id prefix
+              legs = [("ipv4", v4, 8080, "v4"), ("ipv6", v6, 8086, "v6"), ("v4mapped", v4, 8086, "m4")]
+              for family, ip, port, tag in legs:
+                  conn = None
+                  for i in range(n):
+                      if conn is None or i % 10 == 0:
+                          if conn:
+                              conn.close()
+                          conn = http.client.HTTPConnection(ip, port, timeout=10)
+                      path = f"/k8s?id={tag}-{i}"
+                      conn.request("GET", path)
+                      r = conn.getresponse()
+                      r.read()
+                      print("TRUTH " + json.dumps({"id": f"{tag}-{i}", "family": family, "path": path,
+                                                   "status": r.status}), flush=True)
+                  conn.close()
+              time.sleep(1)

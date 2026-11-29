@@ -44,7 +44,7 @@ mod util;
 /// Attaches eBPF programs to capture network traffic, TLS plaintext,
 /// process lifecycle events, and socket state changes. Streams events
 /// to configured sinks for analysis.
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(version, about, long_about = None)]
 struct Args {
     /// Enable verbose (debug-level) logging
@@ -160,8 +160,12 @@ async fn main() -> Result<()> {
 
     #[cfg(unix)]
     if let (Some(input), Some(out)) = (&args.decode_capture, &args.pcap) {
-        let (records, skipped) = export::pcap::convert_file(input, out)?;
-        eprintln!("wrote {records} packets to {out} ({skipped} events without payload skipped)");
+        let c = export::pcap::convert_file(input, out)?;
+        eprintln!(
+            "wrote {} packets to {out} ({} records of the second socket of node-local \
+             connections and {} events without payload or with TLS ciphertext left out)",
+            c.packets, c.duplicates, c.skipped
+        );
         return Ok(());
     }
 
@@ -220,36 +224,7 @@ async fn main() -> Result<()> {
             }
             None => config::AgentConfig::default(),
         };
-        if args.log_events {
-            agent_config.log_events = true;
-        }
-        if let Some(ref path) = args.json_export {
-            agent_config.json_export_path = Some(path.clone());
-        }
-        if let Some(ref path) = args.pii_audit_log {
-            agent_config.pii_audit_log_path = Some(path.clone());
-        }
-        if let Some(ref bind) = args.metrics_bind {
-            agent_config.metrics_bind = Some(bind.clone());
-        }
-        agent_config.smoke_test = args.smoke_test;
-        if let Some(mode) = args.kubernetes.as_deref() {
-            agent_config.kubernetes.mode = match mode {
-                "true" => config::KubernetesMode::Enabled,
-                "false" => config::KubernetesMode::Disabled,
-                _ => config::KubernetesMode::Auto,
-            };
-        }
-        if let Some(ref path) = args.capture_raw {
-            agent_config.capture_raw_path = Some(path.clone());
-        }
-        let cli_privacy = args
-            .privacy_mode
-            .as_deref()
-            .and_then(config::PrivacyMode::parse);
-        if let Some(mode) = cli_privacy {
-            agent_config.privacy_mode = mode;
-        }
+        apply_cli_overrides(&args, &mut agent_config, false);
         // After every override: nothing may contradict the privacy mode.
         config::apply_privacy(&mut agent_config)?;
         protocol::set_mask_credentials(agent_config.mask_credentials);
@@ -277,12 +252,6 @@ async fn main() -> Result<()> {
             sample_rate = agent_config.sample_rate,
             "Capture scope"
         );
-        // pid_filter identities, read before anything is attached: arm leaves
-        // out a PID whose process has changed since (scope_loader::arm).
-        let pid_candidates = agent_config
-            .pid_filter
-            .as_deref()
-            .map(scope_loader::snapshot_candidates);
         if privacy_mode == config::PrivacyMode::Full {
             // Also on stderr: RUST_LOG=error must not hide it.
             eprintln!("panopticon: WARNING: {FULL_MODE_WARNING}");
@@ -291,6 +260,14 @@ async fn main() -> Result<()> {
         if let Some(ref path) = args.replay_bench {
             return replay_bench(&agent_config, path).await;
         }
+        // pid_filter identities, read before anything is attached: arm leaves
+        // out a PID whose process has changed since (scope_loader::arm).
+        // Refused outside the host PID namespace.
+        let pid_candidates = agent_config
+            .pid_filter
+            .as_deref()
+            .map(scope_loader::snapshot_candidates)
+            .transpose()?;
         let caps = loader::detect_kernel_caps()?;
         info!(
             kernel = %format!("{}.{}.{}", caps.version.0, caps.version.1, caps.version.2),
@@ -338,7 +315,7 @@ async fn main() -> Result<()> {
         let conn_cap = loader::take_conn_cap(&mut programs.ebpf, &agent_config);
 
         // 2. Initial TLS library scan (still has exclusive &mut access)
-        let mut attached_libs = platform::proc_scanner::Attached::default();
+        let mut tls_attach = platform::proc_scanner::TlsAttachState::default();
         if agent_config.tls_scan_enabled {
             let targets = platform::proc_scanner::scan_all_processes();
             // Tracked by the file examined (never a fresh stat of the
@@ -346,14 +323,10 @@ async fn main() -> Result<()> {
             // (proc_scanner.rs `target_file_id`), and only once attached: a refused path
             // falls back to the file's next one, and the next scan retries.
             let (_, tls_probes) =
-                platform::proc_scanner::attach_each(&targets, &mut attached_libs, |target| {
-                    loader::attach_tls_uprobes(
-                        &mut programs.ebpf,
-                        target,
-                        &mut programs._links,
-                        programs.go_reads,
-                    )
+                platform::proc_scanner::attach_each(&targets, &mut tls_attach.attached, |target| {
+                    loader::attach_tls_uprobes(&mut programs.ebpf, target, programs.go_reads)
                 });
+            platform::proc_scanner::publish_attach_counts(tls_attach.attached.counts());
             info!(
                 targets = targets.len(),
                 probes = tls_probes,
@@ -365,19 +338,22 @@ async fn main() -> Result<()> {
         let programs_cgroup_root = programs.cgroup_root.take();
         let shared_ebpf = Arc::new(Mutex::new(loader::EbpfState {
             ebpf: programs.ebpf,
-            links: programs._links,
-            attached_libs,
-            go_retry: Default::default(),
+            _links: programs._links,
             go_reads: programs.go_reads,
         }));
         let cgroup_root = programs_cgroup_root;
 
         // 4. Background TLS scanner (periodic; it takes no input from the
         //    capture path).
+        // Set at shutdown: the scanner's blocking attach batch stops at its
+        // next attach (it cannot be aborted).
+        let tls_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let scanner_handle = agent_config.tls_scan_enabled.then(|| {
             tokio::spawn(platform::proc_scanner::tls_scanner_task(
                 Arc::clone(&shared_ebpf),
                 agent_config.tls_scan_interval,
+                tls_attach,
+                Arc::clone(&tls_stop),
             ))
         });
 
@@ -464,18 +440,25 @@ async fn main() -> Result<()> {
         //    is cleared again as soon as shutdown begins.
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let event_stats = Arc::clone(&shared.stats);
-        if kernel_drops.is_some() || scope_drops.is_some() || conn_cap_stats.is_some() {
+        {
             let stats = event_stats.clone();
+            let k8s = k8s_metadata.clone();
             tokio::spawn(async move {
                 use std::sync::atomic::Ordering::Relaxed;
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     tick.tick().await;
-                    if let Some(map) = &kernel_drops {
-                        stats
-                            .kernel_drops
-                            .store(loader::sum_per_cpu(map, 0), Relaxed);
-                    }
+                    // The ring's drops (the eBPF map) plus the
+                    // PerfEventArray's lost records (the pre-5.8 path).
+                    let ring = kernel_drops
+                        .as_ref()
+                        .map_or(0, |m| loader::sum_per_cpu(m, 0));
+                    stats
+                        .kernel_drops
+                        .store(ring + stats.perf_lost.load(Relaxed), Relaxed);
+                    stats
+                        .k8s_metadata_stale
+                        .store(k8s.as_ref().is_some_and(|k| k.is_stale()), Relaxed);
                     if let Some(map) = &scope_drops {
                         for (i, c) in stats.scope_drops.iter().enumerate() {
                             c.store(loader::sum_per_cpu(map, i as u32), Relaxed);
@@ -520,9 +503,11 @@ async fn main() -> Result<()> {
         let running_can_redact = config::can_redact(&agent_config.pii);
         let shared_config = Arc::new(ArcSwap::from_pointee(agent_config));
         let config_path_for_reload = args.config.clone();
+        let reload_args = args.clone();
         let config_swap = Arc::clone(&shared_config);
         let reload_scope_tx = scope_tx.clone();
         let reload_k8s = k8s_metadata.is_some();
+        let reload_meta = k8s_metadata.clone();
         let sighup_handle = tokio::spawn(async move {
             let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
                 .expect("failed to register SIGHUP handler");
@@ -530,10 +515,10 @@ async fn main() -> Result<()> {
                 sig.recv().await;
                 if let Some(ref path) = config_path_for_reload {
                     let reloaded = config::load_config(path).and_then(|mut c| {
-                        // --privacy-mode keeps overriding the file.
-                        if let Some(mode) = cli_privacy {
-                            c.privacy_mode = mode;
-                        }
+                        // The command line keeps overriding the file
+                        // (--privacy-mode, --json-export, ...), as at
+                        // startup, except an output the mode now forbids.
+                        apply_cli_overrides(&reload_args, &mut c, true);
                         config::apply_privacy(&mut c)?;
                         Ok(c)
                     });
@@ -560,6 +545,13 @@ async fn main() -> Result<()> {
                             })
                             .and_then(|()| {
                                 config::check_restart_only(&config_swap.load(), &new_config)
+                            })
+                            .and_then(|()| {
+                                config::check_pod_filter_reload(
+                                    &config_swap.load(),
+                                    &new_config,
+                                    reload_meta.as_ref().is_some_and(|m| m.is_stale()),
+                                )
                             })
                             .and_then(|()| {
                                 if new_config.pod_filter.is_some() && !reload_k8s {
@@ -676,6 +668,7 @@ async fn main() -> Result<()> {
         if let Some(h) = http_handle {
             h.abort();
         }
+        tls_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(h) = scanner_handle {
             h.abort();
         }
@@ -683,6 +676,58 @@ async fn main() -> Result<()> {
         scope.shutdown().await;
 
         exit_result
+    }
+}
+
+/// The command-line settings that override the config file: applied at
+/// startup and again to every SIGHUP reload, so a reload compares like with
+/// like (`config::check_restart_only`).
+///
+/// On a reload (`reload`), an output the resulting privacy mode forbids is
+/// not applied: a reload that tightens the mode closes it (the privacy
+/// gate), and applying it would make `config::apply_privacy` refuse the
+/// tightening. At startup it is applied, and refused there.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn apply_cli_overrides(args: &Args, agent_config: &mut config::AgentConfig, reload: bool) {
+    let mode = args
+        .privacy_mode
+        .as_deref()
+        .and_then(config::PrivacyMode::parse)
+        .unwrap_or(agent_config.privacy_mode);
+    let allowed = |output: config::Output| !reload || output.allowed_in(mode);
+    if args.log_events && allowed(config::Output::PerRequest) {
+        agent_config.log_events = true;
+    }
+    if let Some(ref path) = args.json_export
+        && allowed(config::Output::PerRequest)
+    {
+        agent_config.json_export_path = Some(path.clone());
+    }
+    if let Some(ref path) = args.pii_audit_log {
+        agent_config.pii_audit_log_path = Some(path.clone());
+    }
+    if let Some(ref bind) = args.metrics_bind {
+        agent_config.metrics_bind = Some(bind.clone());
+    }
+    agent_config.smoke_test = args.smoke_test;
+    if let Some(mode) = args.kubernetes.as_deref() {
+        agent_config.kubernetes.mode = match mode {
+            "true" => config::KubernetesMode::Enabled,
+            "false" => config::KubernetesMode::Disabled,
+            _ => config::KubernetesMode::Auto,
+        };
+    }
+    if let Some(ref path) = args.capture_raw
+        && allowed(config::Output::RawDump)
+    {
+        agent_config.capture_raw_path = Some(path.clone());
+    }
+    if let Some(mode) = args
+        .privacy_mode
+        .as_deref()
+        .and_then(config::PrivacyMode::parse)
+    {
+        agent_config.privacy_mode = mode;
     }
 }
 
@@ -926,6 +971,82 @@ mod tests {
             assert_eq!(args.privacy_mode.as_deref(), Some(mode));
         }
         assert!(Args::try_parse_from(["panopticon-agent", "--privacy-mode", "all"]).is_err());
+    }
+
+    /// M4: a reload re-reads the file and applies the command line again,
+    /// so `--json-export` and the like do not read as changed settings
+    /// (which a reload now rejects).
+    #[test]
+    fn test_reload_keeps_cli_overrides() {
+        let args = Args::parse_from([
+            "panopticon-agent",
+            "--json-export",
+            "/tmp/e.jsonl",
+            "--log-events",
+            "--metrics-bind",
+            "0.0.0.0:9090",
+            "--kubernetes",
+            "false",
+        ]);
+        let start = || {
+            let mut c = config::load_config_from_str("").unwrap();
+            super::apply_cli_overrides(&args, &mut c, false);
+            config::apply_privacy(&mut c).unwrap();
+            c
+        };
+        let (running, reloaded) = (start(), start());
+        assert_eq!(running.json_export_path.as_deref(), Some("/tmp/e.jsonl"));
+        assert_eq!(config::check_restart_only(&running, &reloaded), Ok(()));
+        let bare = config::load_config_from_str("").unwrap();
+        assert!(config::check_restart_only(&running, &bare).is_err());
+    }
+
+    /// M4: tightening the mode by reload still works when the running
+    /// agent has outputs the new mode forbids, from the command line or
+    /// from the file (removed from it for the reload): the privacy gate
+    /// closes them, so they are neither re-applied nor compared.
+    #[test]
+    fn test_reload_tightening_with_forbidden_outputs() {
+        let load = |argv: &[&str], toml: &str, reload: bool| {
+            let args = Args::parse_from(argv);
+            let mut c = config::load_config_from_str(toml)?;
+            super::apply_cli_overrides(&args, &mut c, reload);
+            config::apply_privacy(&mut c)?;
+            anyhow::Ok(c)
+        };
+        let raw = ["panopticon-agent", "--capture-raw", "/tmp/r.pncap"];
+        let full = "[privacy]\nmode = \"full\"\n";
+        let redacted = "[privacy]\nmode = \"redacted\"\n";
+        let metrics = "[privacy]\nmode = \"metrics_only\"\n";
+        // --capture-raw, full -> redacted.
+        let running = load(&raw, full, false).unwrap();
+        let new = load(&raw, redacted, true).unwrap();
+        assert!(new.capture_raw_path.is_none());
+        assert_eq!(config::check_restart_only(&running, &new), Ok(()));
+        // capture_raw_path in the file, removed for the reload.
+        let running = load(
+            &["panopticon-agent"],
+            "capture_raw_path = \"/tmp/r.pncap\"\n[privacy]\nmode = \"full\"\n",
+            false,
+        )
+        .unwrap();
+        let new = load(&["panopticon-agent"], redacted, true).unwrap();
+        assert_eq!(config::check_restart_only(&running, &new), Ok(()));
+        // --json-export --log-events and [otlp] in the file, redacted ->
+        // metrics_only (the file drops [otlp]).
+        let cli = [
+            "panopticon-agent",
+            "--json-export",
+            "/tmp/e.jsonl",
+            "--log-events",
+        ];
+        let running = load(&cli, "[otlp]\nenabled = true\n", false).unwrap();
+        let new = load(&cli, metrics, true).unwrap();
+        assert!(new.json_export_path.is_none() && !new.log_events);
+        assert_eq!(config::check_restart_only(&running, &new), Ok(()));
+        // Not a tightening: the same outputs must not change silently.
+        let new = load(&cli, "[otlp]\nenabled = false\n", true).unwrap();
+        assert!(config::check_restart_only(&running, &new).is_err());
     }
 
     #[test]

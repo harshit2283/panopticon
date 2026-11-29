@@ -38,11 +38,25 @@ Depth varies — see the support matrix in the [README](../README.md).
 
 ## 2. Requirements
 
-- Linux **kernel 5.8 or newer**, or RHEL 8 / 9 (their 4.18 and 5.14 kernels carry
-  the BPF ring buffer backport; validated on Rocky Linux 8.10 and 9.8). x86_64;
-  arm64 is untested.
-- Root, or the capabilities `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN` (plus
-  `CAP_SYS_PTRACE` for TLS library discovery in other processes).
+- Linux **kernel 5.12 or newer** (upstream), or RHEL 8 / 9 (their 4.18 and
+  5.14 kernels carry the BPF backports the agent needs). Validated on upstream
+  5.15, 6.8 and 7.0 and on Rocky Linux 8.10 and 9.8 (CURRENT-STATE.md, "The
+  lab gate"). x86_64; arm64 is untested. The capture programs use BPF atomic
+  fetch instructions (`BPF_ADD|BPF_FETCH`, upstream 5.12 from upstream
+  history), so on an upstream kernel older than 5.12 the agent refuses to
+  start (measured on 5.10 and 5.4; 5.11 is not measured). 5.12 and 5.13 are
+  expected to work, not measured; 5.14 loads and captures in the
+  multi-kernel smoke, not validated. Every mode has the same floor: the
+  restricted modes' (`pid_filter`, `cgroup_filter` / `pod_filter`,
+  `connection_sample`, `head_only`) tracing programs call
+  `bpf_sk_storage_get` and `bpf_get_socket_cookie`, and `pid_filter`'s
+  accept hook needs upstream 5.12 (history), the same as the floor. RHEL 8
+  and 9 have them. Where one does not load the agent refuses the mode at start,
+  naming the program.
+- Root, or the capabilities `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN`,
+  `CAP_SYS_PTRACE` (TLS library discovery in other processes),
+  `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN` (the reduced profile of
+  DEPLOYMENT.md §6, not validated).
 - The host's cgroup v2 hierarchy (the agent mounts a private one on a cgroup
   v1 host such as RHEL 8, where `cgroup_filter` / `pod_filter` are then
   refused) and kernel BTF (`/sys/kernel/btf/vmlinux`). In a container, mount
@@ -113,21 +127,21 @@ capture_enabled = true
 sampling_mode = "full"              # "full" | "connection_sample" | "head_only"
 # sample_rate = 0.1                 # connection_sample only, and required there
 # head_only_bytes = 4096            # head_only only (default 4096)
-max_events_per_sec = 500000         # user-space rate limit on records (a TCP packet is up to ceil(max_packet_bytes / 4096) records, 16 on a raised connection); excess is dropped and counted
+max_events_per_sec = 500000         # user-space rate limit on records (0 = unlimited) (a TCP packet is up to ceil(max_packet_bytes / 4096) records, 16 on a raised connection); excess is dropped and counted
 max_worker_count = 4                # default: number of CPUs
 worker_channel_capacity = 4096        # events queued per worker; excess is dropped and counted
 max_connections_tracked = 65536
-idle_connection_timeout_secs = 30
+idle_connection_timeout_secs = 30  # at least 1
 max_body_bytes = 4096               # body text kept per exchange for PII scan + export (max 65536)
 max_packet_bytes = 16384            # bytes captured per packet, in 4 KiB records (4096-65536); restart to change
 raise_packet_cap = true             # whole packets (64 KiB) on AMQP, Kafka, HTTP/2, gRPC, PostgreSQL, MySQL, Redis, DNS connections; restart to change
 tls_scan_enabled = true             # find OpenSSL/Go TLS libraries and attach uprobes
-tls_scan_interval_secs = 60
+tls_scan_interval_secs = 60        # at least 1 while tls_scan_enabled
 log_events = false
 json_export_path = "/var/lib/panopticon/events.jsonl"     # default: unset (off)
 pii_audit_log_path = "/var/lib/panopticon/pii-audit.jsonl" # default: unset (off)
 metrics_bind = "127.0.0.1:9435"                           # default: unset (off)
-# map_pin_path = "/sys/fs/bpf/panopticon"                 # default: unset (no pinning)
+# map_pin_path: refused if set (no eBPF map is pinned; see DEPLOYMENT.md §7)
 # capture_raw_path = "/var/lib/panopticon/raw.pncap"      # default: unset (off) — UNREDACTED, needs mode = "full"
 capture_raw_max_bytes = 1073741824  # raw capture stops at this size (1 GiB)
 
@@ -289,7 +303,11 @@ validated on x86_64 only and refused elsewhere.
   (paths relative to the cgroup2 root) and `[[pod_filter]]` (`namespace`
   plus `labels = { app = "…" }` or `name = "…"`, matched against this
   node's pods): capture the sockets of these cgroups and every cgroup
-  below them. A socket's cgroup is fixed when it is created, so this has
+  below them. The kernel checks a socket's ancestors 1 to 16 levels below
+  the cgroup2 root, so a `cgroup_filter` path deeper than 16 levels is
+  refused, and a pod whose directory is that deep is not captured (an
+  error, `reason="unusable"`); the root itself is refused (it would
+  select every process). A socket's cgroup is fixed when it is created, so this has
   none of the accept-time gaps of `pid_filter` below and is the primary
   selector. A pod's cgroup is its directory where kubelet makes it, and
   nowhere else: in a kubepods root at the top of the cgroup2 hierarchy
@@ -328,7 +346,8 @@ validated on x86_64 only and refused elsewhere.
   logged as a distinct error and counted as `reason="ambiguous"`, since
   only root can create those and neither can be told to be the real one
   (`reason="unusable"`: the one directory found could not be opened or
-  is not root's, or is group- or other-writable). The selected pods are
+  is not root's, or is group- or other-writable, or is deeper than 16
+  levels). The selected pods are
   resolved again on every pod change, so the error is logged once per pod
   and reason (at debug level after that, until the pod resolves), while
   the counter counts every resolution. Pods
@@ -339,8 +358,9 @@ validated on x86_64 only and refused elsewhere.
   root, and these selectors are refused (use `pid_filter`).
 - `pid_filter = [1234, ...]`: capture only these processes (PIDs as the
   node sees them, i.e. in the host PID namespace; at most 4096, not empty,
-  no 0). A client connection is selected by the process that created its
-  socket; an accepted (server) connection as `pid_filter_listener` says,
+  no 0). The agent refuses `pid_filter` unless it runs in the host PID
+  namespace (`hostPID: true`, `docker run --pid=host`). A client
+  connection is selected by the process that created its socket; an accepted (server) connection as `pid_filter_listener` says,
   below. `pid_filter` is the secondary, best-effort selector. Its limits:
   - It is restart-only (a reload that changes it is rejected), and it
     names PIDs, not programs: processes started after the agent,
@@ -348,6 +368,11 @@ validated on x86_64 only and refused elsewhere.
     helpers) and a listed process that restarts, have new PIDs and are
     **not** captured. The filter does not follow process trees: list them
     and restart the agent, or select by cgroup or pod.
+  - A listed process leaves the filter when its main thread exits, even if
+    other threads go on: after `pthread_exit()` from `main`, or an
+    `execve()` from another thread (the kernel ends the old main thread),
+    its new connections and TLS calls are not captured. This fails closed
+    (less capture, never another process).
   - A connection a process accepted is selected by `pid_filter_listener`:
     - `"acceptor"` (the default): only if a listed process `accept()`ed
       it. A listening socket of a listed process selects nothing that an
@@ -421,10 +446,10 @@ validated on x86_64 only and refused elsewhere.
         be installed: pre-accept bytes are then dropped (`out_of_scope`
         or `no_owner`) and the agent logs `pre-accept hold unavailable`.
         The hold also needs the accept hook (fexit `inet_csk_accept`),
-        which records each acceptor: when it loads in neither variant
-        (a warning that `pid_filter` selects no accepted connection) or
-        does not attach (`did not attach`), the hold stays off and
-        `"acceptor"` selects no accepted connection at all.
+        which records each acceptor. `pid_filter` itself requires it:
+        when it loads in neither variant or does not attach, the agent
+        refuses to start (`refusing pid_filter`), rather than starting
+        with `"acceptor"` selecting no accepted connection.
 
       What a connection with dropped bytes then exports depends on where
       they fall, as for any lost bytes (§5.3):
@@ -536,7 +561,10 @@ validated on x86_64 only and refused elsewhere.
   `pid_filter` / cgroup selection like any other (in a scoped mode without
   its addresses, while loopback packets are dropped). Set it to `true` to
   capture app-to-local-database and sidecar packets.
-- IPv6 is not captured.
+- IPv6 is not captured: the capture programs drop IPv6 packets (counted in
+  a map no metric exposes yet). TLS plaintext over IPv6 comes from uprobes
+  and is untested; so are dual-stack listeners receiving IPv4 as v4-mapped
+  addresses.
 
 **Relayed plaintext.** "No TLS plaintext outside `full` sampling" covers a
 TLS connection's own plaintext: what the TLS library reads and writes, and
@@ -560,7 +588,7 @@ TLS: the hook sees the socket's cleartext before the tunnel encrypts it.
 | `pid_filter_listener = "creator"` | Nothing is held: a listed acceptor on a listener it does not select loses the bytes before `accept()` (above). |
 | `capture_loopback = false` (default) | Loopback and VRF packets are not captured; TLS plaintext is not affected (packets only). |
 | Looped multicast / broadcast on a VRF member interface | The sender's looped copy is never seen, whatever `capture_loopback` says. |
-| IPv6 | Not captured. |
+| IPv6 | Not captured (packets dropped in the kernel, counted in a map no metric exposes). TLS plaintext over IPv6 and v4-mapped sockets untested. |
 | HTTP/2 joined late or with bytes lost | That connection's headers and bodies are withheld for its life (§5.3). |
 | HTTP/2 content type over 256 bytes, or repeated | With credential masking on, that stream's body is withheld (§5.3). |
 | Any TLS connection (OpenSSL or Go) | Starts latched: HTTP/2 and gRPC export no headers and no bodies; Redis replies keep status, timing and sizes only; AMQP keeps known method names, reply codes, timing and sizes; PostgreSQL and MySQL keep the statement keyword only. HTTP/1.1 and Kafka are not latched but follow TLS rules: an HTTP/1.1 path with a credential word is withheld, Kafka topic IDs stay on their connection; with an integrity limit (§5.3). |
@@ -583,8 +611,28 @@ back) needs a restart. It may also change `capture_loopback` and
 `pid_filter_listener`. A reload that narrows the selection (a cgroup or pod
 removed, `capture_loopback` turned off, `pid_filter_listener` from
 `"creator"` to `"acceptor"`) is reported applied only once nothing captured
-under the old scope can still leave the agent. Restart the agent for
-anything else. Unknown keys are ignored silently (except inside
+under the old scope can still leave the agent. It also applies changed
+`[credentials]` rules (§5.3). A reload that changes any other setting
+(`max_body_bytes`, `[pii]`, `[otlp]`, `[graph]`, `[kubernetes]`, an output
+path, a worker or rate setting, ...) is rejected with an error naming each
+such setting, and nothing in it is applied: restart the agent for those.
+The command-line overrides (`--json-export`, `--privacy-mode`, ...) apply
+to the reloaded file as at startup, except an output the reloaded mode
+forbids: a tightening closes it (§4.3), so `--capture-raw`, or
+`capture_raw_path` removed from the file, does not block `full` →
+`redacted`, nor do the per-request outputs block `metrics_only`. A reload
+that tightens the mode together with a change it does not apply is refused
+whole, the tightening included. `Config reloaded via SIGHUP` is logged only
+for a reload that was applied whole. While Kubernetes metadata is stale, a
+reload that changes `pod_filter` is refused (§5.6).
+
+**Upgrading:** settings newly refused, at startup or by a reload:
+`idle_connection_timeout_secs = 0` (it evicted every connection at every
+sweep), `tls_scan_interval_secs = 0` with `tls_scan_enabled` on (the
+scanner's timer panicked), and a SIGHUP reload that changes any setting it
+does not apply (previously accepted, logged as reloaded, and ignored).
+`max_worker_count` left out of the file is not compared on reload (its
+default follows the CPUs available). Unknown keys are ignored silently (except inside
 `[privacy]` and `[capture]`, where they are an error), so check spelling.
 
 ### 4.3 Privacy modes
@@ -597,7 +645,7 @@ setting covers that range, `[privacy] mode` in the config file or
 | Mode | What can leave the agent |
 |---|---|
 | `full` | Everything: the event export unredacted (known credential forms still masked, best effort, unless `mask_credentials = false`, §5.3), and the raw dump of every payload with TLS decrypted (§5.5). |
-| `redacted` (default) | Events with every detected PII value replaced by `<CATEGORY>` (§5.3) in the JSON export, OTLP spans and `--log-events` output. No raw dump. |
+| `redacted` (default) | Events with every detected PII value in the captured fields replaced by `<CATEGORY>` (§5.3) in the JSON export, OTLP spans and `--log-events` output. The connection's own addresses, ports and `pid` (`src_*`, `dst_*`, `pid`, `dns_answers[].ip`, §5.1) are exported as captured, not masked. No raw dump. |
 | `metrics_only` | Prometheus metrics, `/debug/state` counters and the PII audit log (category and count per service, never values or paths). No per-request export, no raw dump, no OTLP. Paths, query templates, headers and bodies are dropped as soon as PII has been counted, so they reach no sink, and no log at info level or above. The service map still names services (Kubernetes workload, DNS name or `ip:port`) and protocols; the audit log names them by Kubernetes workload or `ip:port` only. |
 
 The mode is enforced, not advisory. Settings that would contradict it stop
@@ -609,7 +657,10 @@ the agent at startup with a message saying why:
 - `redacted` with `[pii] enabled = false` or `regex_enabled = false` (nothing
   would be masked);
 - the external PII service in any mode other than `full` (it is sent raw
-  values);
+  values). In `full` it is used over `https` only, unless
+  `pii_external_url_allowlist` names its `http://` origin (a host alone
+  allows `https` only); only its origin is ever logged, never userinfo,
+  path or query;
 - `[pii] redact = false` outside `full`. `redact` otherwise follows the mode
   and is best left out. The one combination kept from before the mode
   existed: `redact = true` with `mode = "full"` keeps the event export
@@ -636,8 +687,13 @@ happened.
 Each mode is checked against ground truth: `tests/oracle/run_modes.sh`
 plants unique PII values and credentials in HTTP, HTTPS, Redis and Kafka
 traffic and searches every output
-(export, raw dump, pcap, audit log, agent log at debug level, `/metrics`,
-`/debug/state`) for them; results are in [`CURRENT-STATE.md`](CURRENT-STATE.md).
+(export, OTLP spans sent to a stand-in collector, `--log-events` lines, raw
+dump, its pcap (decoded with tshark), audit log, agent log at every level,
+`/metrics`, `/debug/state`) for them. In `redacted` and `metrics_only` a
+planted value in any of them, the debug-level log included, fails the run;
+`metrics_only` must refuse to start with `--log-events` or `[otlp]` enabled.
+It also gates export recall in both views of each exchange and PII audit
+recall per traffic leg. Results are in [`CURRENT-STATE.md`](CURRENT-STATE.md).
 
 ## 5. Reading the output
 
@@ -684,11 +740,13 @@ One JSON object per completed exchange. A real record (body shortened):
 | `request_body` | HTTP request body (POST/PUT/PATCH, forms) as text, at most `max_body_bytes`, after redaction |
 | `response_size_bytes` | Full body size, even when the body was larger than what was kept |
 | `headers` | Header names and values as sent on the wire (HTTP, HTTP/2 and gRPC metadata including `:path`; DNS `qtype`) |
-| `dns_answers` | DNS responses: the A records (`name`, `ip` as a 32-bit integer, `ttl_secs`) that answer a query seen on the same flow. They name services in the graph |
-| `src_*`, `dst_*` | Addresses of the packet that completed the exchange (usually the response). Addresses are IPv4 as a 32-bit integer (`2130706433` = `127.0.0.1`). |
+| `dns_answers` | DNS responses: the A records (`name`, `ip` as a 32-bit integer, `ttl_secs`) that answer a query seen on the same flow, sent by its server side, owned by the query name or its CNAME chain. They name services in the graph |
+| `src_*`, `dst_*` | Addresses of the packet that completed the exchange (usually the response). Addresses are IPv4 as a 32-bit integer (`2130706433` = `127.0.0.1`). Exported as captured in `redacted` too: masking applies to the captured fields, not to the connection's own addresses (an `IpV4` value inside a header or body is masked) |
 | `pid` | TLS exchanges: the process whose TLS calls were captured |
 | `src_workload`, `dst_workload` | Kubernetes identity of `src_addr` / `dst_addr` (§5.6), e.g. `payments/checkout`. Present only with Kubernetes identity on and the address known to the API. |
-| `pii.entities` | What was found; offsets are relative to the field it was found in |
+| `pii.entities` | What was found. `start` and `end` are byte offsets into the field it was found in, as captured (a value found decoded, `alice%40example.com`, spans the bytes it was decoded from), so they give each value's length even in `redacted` |
+| `pii.redacted_text` | The response body (`payload_text`) again, after redaction, when it held PII and values were replaced; absent otherwise. It holds nothing `payload_text` does not |
+| `pii.scanned_bytes` | Bytes scanned, over all fields |
 | `pii.redacted` | `true` if values were replaced before export |
 
 ### 5.2 PII audit log (`--pii-audit-log`)
@@ -714,24 +772,31 @@ Categories (redaction placeholder in brackets):
 |---|---|
 | `Email` (`<EMAIL>`) | Email addresses, `example.com` included; not asset names like `logo@2x.png` |
 | `PhoneUs` (`<PHONE_US>`) | North American numbers (valid area and exchange codes) |
-| `PhoneIn` (`<PHONE_IN>`) | Indian mobiles: `+91 98765 43210`, `+919876543210`, `09876543210` |
+| `PhoneIn` (`<PHONE_IN>`) | Indian mobiles: `+91 98765 43210`, `+919876543210`; written `09876543210`, `9876543210` or `919876543210` only after a phone word (below) |
 | `PhoneIntl` (`<PHONE_INTL>`) | Other `+`-prefixed numbers, 8–15 digits |
 | `Ssn` (`<SSN>`) | US SSNs written `123-45-6789` |
 | `CreditCard` (`<CREDIT_CARD>`) | 13–19 digits passing Luhn with a real issuer prefix (Visa, Mastercard, Amex, RuPay, …) |
 | `Aadhaar` (`<AADHAAR>`) | 12 digits, first 2–9, valid Verhoeff check digit |
-| `Pan` (`<PAN>`) | Indian PAN, `AAAPA9999A` with a valid holder-type letter |
-| `Upi` (`<UPI>`) | UPI IDs with a known bank handle: `name@okaxis`, `9876543210@ybl` |
-| `Gstin` (`<GSTIN>`) | GSTINs with a valid state code and check character |
+| `Pan` (`<PAN>`) | Indian PAN, `AAAPA9999A` with a valid holder-type letter; in lower case (`aaapa9999a`) only after the word "pan" |
+| `Upi` (`<UPI>`) | UPI IDs with a known bank handle, in any case: `name@okaxis`, `9876543210@ybl`, `Name@OKAXIS` |
+| `Gstin` (`<GSTIN>`) | GSTINs with a valid state code and check character, in upper or lower case |
 | `PassportIn` (`<PASSPORT_IN>`) | Indian passport numbers, only after the word "passport" |
 | `Iban` (`<IBAN>`) | IBANs, compact or spaced, passing mod-97 |
-| `IpV4` (`<IP_V4>`) | Every IPv4 address (client addresses are personal data) |
+| `Ifsc` (`<IFSC>`) | Indian bank branch codes (`SBIN0001234`), only after the word "ifsc" |
+| `BankAccountIn` (`<BANK_ACCOUNT_IN>`) | 9 to 18 digits, only after an account word: `acct`, `a/c`, `account_no`, `account number`, `bank_account`, `beneficiary` and similar (not `account` alone, nor `account_id`) |
+| `IpV4` (`<IP_V4>`) | Every IPv4 address in a captured field (client addresses are personal data). The connection's own `src_addr` / `dst_addr` and `dns_answers[].ip` are not masked (§5.1) |
 | `Jwt` (`<JWT>`) | JSON Web Tokens |
 | `ApiKey` (`<API_KEY>`) | A value after `api_key`, `secret_key`, `access_token` and similar |
 | `AwsKey` (`<AWS_KEY>`) | AWS access key IDs (`AKIA…`, `ASIA…`) |
 
 A US number written without separators or `+1` (`4155552671`), and an Indian
-mobile without `+91` (`9876543210`, `09876543210`), counts as a phone only
-when a word like `phone`, `mobile`, `msisdn` or `tel` comes just before it.
+mobile without `+91` (`9876543210`, `09876543210`, `919876543210`), counts as
+a phone only when a word like `phone`, `mobile`, `msisdn` or `tel` comes just
+before it. A card or IBAN is found next to another number too: after a
+date or quantity (`2024-01-15 4111111111111111`), or followed by more groups
+(`… 7519 EURO`, a card then `123`). A card, a phone after a phone word, or
+an SSN after the word "ssn" is also found glued to the word before it
+(`user_4111111111111111`, `tel9876543210`, `SSN123-45-6789`).
 Builds with ML (`--features ml` and a model) add `PersonName`, `Location`,
 `Organization` and `DateOfBirth`. Per-type precision and recall are in
 [BENCHMARKS.md §3](BENCHMARKS.md#3-pii-detection-accuracy).
@@ -741,8 +806,16 @@ Builds with ML (`--features ml` and a model) add `PersonName`, `Location`,
 In privacy mode `redacted` (the default), before anything is logged or
 exported:
 
-- the **path and query string** are scanned (also in percent-decoded form) and
-  matches replaced by `<CATEGORY>`, e.g. `<EMAIL>`;
+- the **path and query string** are scanned and matches replaced by
+  `<CATEGORY>`, e.g. `<EMAIL>`. Every field below is scanned the same way:
+  as captured and decoded, up to three rounds of JSON escapes (a `\u`
+  followed by four hex digits), HTML character references (`&#64;`, `&#x40;`,
+  `&commat;`, `&amp;` …) and percent-encoding (`%40`, `+` as a space), so a
+  value is found in a form body (`email=alice%40example.com`), a `Referer`
+  or `Location` URL, an escaped JSON string or HTML. A value found decoded
+  is replaced in the field as captured, over the bytes it was decoded from,
+  and the rest of the field is exported as it was sent
+  (`/u?e=dave%2540example.com&n=1` exports `/u?e=<EMAIL>&n=1`);
 - **header names and values** are scanned the same way, for every protocol
   (HTTP headers, gRPC metadata, Kafka `client_id`, AMQP consumer tags,
   routing keys and reply texts). HTTP, HTTP/2 and gRPC credential headers are
@@ -793,6 +866,15 @@ data. Known limits:
   longer withholds a field whole, so one of these beside it
   (`sort_key: 1, pin-entry: 7392`, withheld when `sort_key` was a
   credential name) is now exported with the rest of the field;
+- JWTs and AWS access key IDs are PII categories (§5.2), not credential
+  forms: `full` mode exports them;
+- characters that only look like a credential name's letters
+  (homoglyphs: a Cyrillic `а` in `pаssword`, mathematical letters) are
+  not folded: only fullwidth forms, Latin diacritics and the scripts
+  listed below are;
+- encodings nested more than three deep (`%25252540`): both the
+  credential view and PII scanning decode at most three rounds of JSON
+  escapes, HTML references and percent-encoding;
 - encodings the agent does not decode: compressed bodies (gzip, deflate,
   compressed gRPC and Kafka batches), UTF-16 or UTF-32 text beyond plain
   ASCII, HTML named entities other than `&amp;` `&quot;` `&apos;` `&lt;`
@@ -828,7 +910,11 @@ also beside a credential that was masked before
   `apikey`, `api_key`, `accesskey`, `access_key`, `privatekey`,
   `private_key`, `credential`, `signature`, `authorization`,
   `requirepass`, `masterauth`, `csrf`, `xsrf`, `bearer`,
-  `clientassertion` or `client_assertion` (so the camelCase `apiKey`,
+  `clientassertion`, `client_assertion`, `securitycode`, `security_code`
+  (a card's CVV), or "password" in German, Dutch, Spanish, Catalan, French,
+  Norwegian, Swedish, Finnish or Danish (`passwort`, `kennwort`,
+  `wachtwoord`, `contrasena`, `contrasenya`, `motdepasse`, `mot_de_passe`,
+  `passord`, `losenord`, `salasana`, `adgangskode`) (so the camelCase `apiKey`,
   `privateKey`, `accessKey` and `clientAssertion` count, case folded),
   or ending in `_pass` or `_auth` (names of any length), or `IDENTIFIED`
   followed by `BY`, `WITH`, `VIA`, `AS` or `USING`;
@@ -887,8 +973,52 @@ also beside a credential that was masked before
 - userinfo, `user:password@host`, with or without a scheme (the `:` of
   `scheme://` and `mailto:` do not count), and any `//` authority whose
   userinfo holds a `:` (RFC 3986: `,` and `;` may be part of the
-  password), whatever follows the `@` (`postgres://user:pw@/db`, a Unix
-  socket, is masked).
+  password, and a `#`, invalid there but pasted into connection strings,
+  is read as part of it: `redis://:p#ss@cache` is masked), whatever
+  follows the `@` (`postgres://user:pw@/db`, a Unix socket, is masked).
+  Userinfo is also looked for in the field decoded with its `#` kept,
+  which is not a SQL comment marker there (`admin:p#ss@db` is withheld). A
+  `#` after a host with no `:` before it starts a fragment, not a
+  password (`https://docs.example.com#mailto:bob@example.com` is exported
+  as it is).
+
+Some names only mark a value, never a field: short forms of "password"
+(`pw`, `psw`, `pswd`), a card's security code (`cvv`, `cvv2`, `cvc`,
+`cvc2`, `csc`), and "password" where the word is short or common inside
+other words and names (`senha`, `clave`, `parola`, `sifre`, `heslo`,
+`haslo`, `jelszo`, `lozinka`). As the whole name of a query or form
+parameter or of a JSON member with a string, number, `true`, `false` or
+`null` value, or as its last segment after `_`, `-` or `.` or in brackets
+(`card_cvv`, `user[pw]`), its value becomes `<REDACTED>`
+(`{"cvv":"<REDACTED>"}`). Anywhere else they are not context: a field is
+never withheld for one (`<c ClaveProdServ="01010101"/>`,
+`{"pw":{"min":8}}` and `{"csc":["a"]}` are exported as they are).
+
+Names written in other characters are read folded too: fullwidth forms
+(`ｐａｓｓｗｏｒｄ`), Latin letters with diacritics (`contraseña`,
+`lösenord`, `hasło`) and "password" in Cyrillic, Chinese, Japanese and
+Korean (`пароль`, `密码`, `パスワード`, `비밀번호`). A field whose folded
+text shows more credential context than the field itself is withheld
+whole (its spans cannot be placed in the field), and a header with such a
+name is masked.
+
+Some secrets are recognised by their shape alone, under any name or none,
+and masked wherever they are (a certain structure, as below, so also under
+`builtin = "names_only"`): the body of a PEM private key (`-----BEGIN …
+PRIVATE KEY-----`, also form-encoded, to its `END` line, which stays
+readable with the `BEGIN` line, whatever is between, such as PGP headers;
+cut off before it, to the end of the field or of the JSON string), and
+tokens with a vendor's fixed prefix: GitHub
+(`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), GitLab
+(`glpat-`), Slack (`xoxb-`, `xoxp-`, …), Stripe secret and restricted keys
+and webhook secrets (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`,
+`whsec_`), Google API keys (`AIza`), Anthropic (`sk-ant-`) and OpenAI
+(`sk-proj-`, `sk-svcacct-`, `sk-admin-`, and `sk-` with 48 letters and
+digits) keys, npm (`npm_`), Hugging Face (`hf_`), SendGrid (`SG.`),
+Shopify (`shpat_`, …) and PyPI upload tokens. A token must stand alone (no
+letter, digit, `_` or `-` just before or after it, in the field as
+captured or decoded: `%22ghp_…`, `\nghp_…` and `&#34;ghp_…` stand alone);
+it becomes `<REDACTED>`.
 
 A word from the first list is not context when it is a *bare name*: in
 one of the two allowlisted positions below, each only in a field of its
@@ -982,8 +1112,9 @@ What is exported then:
   value becomes `<REDACTED>` and the rest stays readable: a query or form
   parameter (`name=value` at the start or after `?` or `&`, the value
   running to `&` or the end without a space), a JSON member whose value is
-  a string, number, `true`, `false` or `null`, or the password of a `//`
-  authority (`scheme://user:<REDACTED>@host`). So `/login?password=x&q=1`
+  a string, number, `true`, `false` or `null`, the password of a `//`
+  authority (`scheme://user:<REDACTED>@host`), or a secret recognised by
+  its shape (above: a PEM private key's body, a vendor-prefixed token). So `/login?password=x&q=1`
   exports `/login?password=<REDACTED>&q=1`, while a JSON array or object
   under a credential name, a password in prose or `Authorization: Bearer …`
   inside a body withholds the field. A parameter or JSON member of these
@@ -1082,8 +1213,9 @@ What is exported then:
     (`<field withheld>`); any other path goes to the usual rules (keyed
     query values masked);
   - Kafka: a Metadata response names topic IDs on its own connection
-    only, never for the pipeline's other connections (names learned on
-    other connections still resolve on it);
+    only, never for the pipeline's other connections; and a TLS
+    connection, which has no broker endpoint, resolves only the names its
+    own Metadata responses gave;
   - DNS: never parsed over TLS. DNS over TLS (port 853) is not decoded,
     and a TLS connection to port 53 is not read as DNS.
   A parser restarted after lost bytes keeps its connection's TLS rule.
@@ -1141,8 +1273,8 @@ What is exported then:
   real call repeated with identical bytes is kept (two server containers
   and a client container of one Go image: 100% of 300 HTTPS exchanges in
   both views, no duplicate). This needs attach cookies (kernel 5.15 or
-  newer, or RHEL 9's 5.14). On kernels without them (upstream before
-  5.15, such as 5.10 on Debian 11 or Amazon Linux 2, and RHEL 8's 4.18)
+  newer, or RHEL 9's 5.14). On kernels without them (upstream 5.12-5.14
+  and RHEL 8's 4.18)
   every copy would export its records, so there the agent records the
   inode each attach landed on, as the kernel shows the agent's own
   mapping of the file, and does not attach another container whose
@@ -1154,7 +1286,7 @@ What is exported then:
   attached and every copy exports its records: OpenSSL
   writes with an unrestricted capture scope, Go reads, and Go writes of a
   binary without the guarded `Write` probe are exported once per
-  container of the image. Upstream kernels before 5.15 show the inode
+  container of the image. Upstream 5.12-5.14 show the inode
   behind an overlay file, as RHEL does, but were not measured. A repeated record there repeats an exported
   record or makes its parser withhold more; the TLS rules above hold for
   every record, and no value is exported that the record alone would not
@@ -1466,6 +1598,34 @@ makes the connection unsynced for the rest of its life: records keep
 a known API name (`Unknown` for any other key, without its number) and
 the sizes only (no `api_version`, which is frame bytes too), and its
 Metadata responses name no topic ID for the other connections.
+Topic IDs (Fetch v13+ carries IDs, not names) are named per cluster,
+because Kafka is detected by port and any process can answer a
+Metadata request on 9092 with a real topic's ID under a name of its
+choosing. Each broker endpoint (server address and port) keeps the
+names its own Metadata responses gave. A Fetch from broker B is named
+from B's own names first; else by the name every broker endpoint that
+knows the ID agrees on (clients read Metadata from a bootstrap broker,
+then fetch from the partition leaders it lists, often by a host name).
+When endpoints name an ID differently, none of them names it: the
+topic is exported as its ID in hex, as it is when no endpoint named it.
+
+So a forged Metadata response can neither rename nor evict what
+another endpoint's own Metadata named, and it cannot rename a topic
+another endpoint named for a Fetch to any other broker: the
+disagreement leaves the ID in hex (a forger can turn a name into hex,
+not into another name). It can name an ID on its own only where no
+other endpoint map still held names it (the maps age, so on an idle
+pipeline a flood can evict the genuine maps first), and only an ID it
+knows: topic IDs are 128-bit
+UUIDs, which any client authorised on the cluster reads from Metadata
+(v10+), and anyone who sees the cluster's traffic reads on the wire.
+
+The maps are bounded and age instead of filling for good: 1,024
+broker endpoints (past it the map read least recently is dropped),
+16,384 IDs per endpoint (past it its least recently used eighth),
+65,536 in all (past it whole endpoint maps, least recently read
+first, so a map flooding IDs no Fetch reads goes before the cluster's).
+Each eviction or refusal counts in `panopticon_parser_state_drops_total`.
 
 **DNS** responses are paired by transaction ID and query name, never by
 order. Over UDP every datagram is a whole message, so there is no
@@ -1476,10 +1636,49 @@ byte. Over TCP (length-prefixed messages) a connection the agent joined
 mid-stream exports the method and sizes only for the rest of its life:
 a length prefix found there may lie inside a message (a TXT record can
 hold a whole forged response), so no name, record, status or DNS answer
-is exported from it.
+is exported from it. A response counts only when it comes from the
+address and port the query went to; one from anywhere else is
+exported without names or answers. Known limit: answers are lost where
+the reply legitimately comes from elsewhere (an unconnected UDP socket
+asking several resolvers, a multi-homed resolver answering from
+another address); accepting
+them would let any local sender that guesses the 16-bit transaction ID
+and the question name an address.
 
 **gRPC and HTTP/2** responses are paired by stream ID, so a call answered
 out of order, reset, or never answered moves no other call.
+
+**Large messages and parser memory.** Each direction of a connection is
+reassembled in a 256 KiB buffer. A message larger than that (a large
+PostgreSQL or MySQL row, statement or bound value, a Redis value, an
+HTTP/2 frame after a peer raised its maximum frame size) is skipped by
+the length its framing declares, and the connection goes on as before:
+- PostgreSQL and MySQL: the exchange is still recorded; a statement in
+  such a message keeps its keyword only (`SELECT`), a Bind or
+  COM_STMT_EXECUTE exports no bound value, and a statement prepared from
+  such a message binds none later. The rows are not needed. A MySQL
+  packet of 16 MiB (continued by the next) makes the connection
+  untrusted, as before.
+- Redis: an oversized command keeps its name only (no key, no argument);
+  an oversized reply answers its command as `(oversized)`. A command that
+  changes how replies line up (MULTI, SUBSCRIBE, …) ends matching.
+- HTTP/2: an oversized DATA frame keeps the body's first bytes (the body
+  cap) and counts its size; an oversized header block is not decoded, so
+  that side's headers are withheld from then on.
+Only when the framing itself is lost does a connection stop being read.
+Skipped messages count in `panopticon_parser_oversized_messages_total`.
+Statement text longer than 64 KiB keeps its keyword only (PostgreSQL,
+MySQL). What parsers keep between packets (queued requests, statement
+text, bodies and headers being assembled, bound values) is bounded at
+4 MiB per connection and 256 MiB for the agent, beside the stream
+buffers: past it a body keeps no more bytes (one with bytes dropped in
+its middle is withheld), a statement keeps its keyword, a Redis command
+its name, an AMQP request is exported without waiting for its reply,
+and each drop counts in `panopticon_parser_state_drops_total`. Nothing
+more is exported under pressure, only less. Not yet charged to that
+budget: HTTP/1.1 requests awaiting a response (at most 64 per
+connection, 64 KiB of body each) and Kafka requests awaiting a response
+(at most 256, 64 KiB of record text each).
 
 **After an agent restart**, a TCP connection that was open before the
 agent started (a keep-alive client, a connection pool, a Kafka
@@ -1535,7 +1734,7 @@ scanned at that moment finishes with the previous rules.
 
 `builtin = "names_only"` keeps the cheap built-in rules: credential-named
 headers, the certain structures above (credential-named form parameters
-and JSON members, URI userinfo), SQL statement withholding and Redis
+and JSON members, URI userinfo, secrets recognised by shape), SQL statement withholding and Redis
 whole-command withholding (both decided by the parsers). It skips
 looking for credential context in the free text of other fields, so a
 body mentioning a token in prose, or a JSON array under a credential name,
@@ -1585,7 +1784,7 @@ leave the node, use `metrics_only`.
 | Endpoint | Purpose |
 |---|---|
 | `/healthz` | 200 while the process is up (liveness) |
-| `/readyz` | 200 once eBPF programs are attached; 503 during shutdown, and for good after capture was stopped by a failed scope publication (the agent stays up, disarmed; restart it). The body also counts caught worker panics, if any |
+| `/readyz` | 200 once eBPF programs are attached; 503 during shutdown, and for good after capture was stopped by a failed scope publication (the agent stays up, disarmed; restart it). The body also counts caught worker panics and worker or ring-reader restarts, if any, and says when Kubernetes metadata is stale (§5.6) |
 | `/metrics` | Prometheus text format |
 | `/debug/state` | JSON counters (no traffic content) |
 
@@ -1598,8 +1797,14 @@ leave the node, use `metrics_only`.
 | `panopticon_kernel_ringbuf_drops_total` | Lost in the kernel: the agent did not drain the ring buffer fast enough. Give it more CPU |
 | `panopticon_drops_channel_full_total` | Parser workers falling behind (bursts or too little CPU) |
 | `panopticon_worker_panics_total` | Parser or PII steps that panicked on captured data. The step is skipped (a parser panic closes that connection) and the worker keeps running. Any increase is a bug: please report it |
+| `panopticon_worker_restarts_total` | Workers that panicked outside those steps (counted here only, not in `panopticon_worker_panics_total`): the rest of that batch and the records the worker's reorder window held are dropped (`panopticon_drops_panic_total`) and the worker restarts with empty connection state, its connections continuing as joined late. Any increase is a bug: please report it |
+| `panopticon_reader_restarts_total` | Ring-buffer drain threads that panicked and were restarted (after a backoff of 100 ms, doubling to 5 s). Any increase is a bug: please report it |
+| `panopticon_drops_panic_total` | Records lost to a worker or ring-reader panic: the rest of the worker's batch (the panicking record included), its reorder window's held records, and a reader's records not yet handed to a worker. Also in `panopticon_events_dropped_total` |
+| `panopticon_k8s_metadata_stale` | 1 while pod or service metadata is stale (the Kubernetes API has not answered for twice the re-list interval): their names are dropped; for pods, `pod_filter` keeps the pods last selected (§5.6) |
 | `panopticon_drops_export_full_total` | Parsed exchanges the JSON writer could not keep up with (slow disk) |
 | `panopticon_drops_parser_error_total` | Streams a parser gave up on |
+| `panopticon_parser_oversized_messages_total` | Messages larger than a parser's 256 KiB stream buffer (a large row, value, statement or HTTP/2 frame), skipped by their length; the exchange is still exported, without what was skipped (§5.3) |
+| `panopticon_parser_state_drops_total` | Times a parser dropped state it would have kept because its connection's (4 MiB) or the agent's (256 MiB) parser-state budget was spent: a body not kept, a statement kept as its keyword, a queued command kept by name (§5.3); also a Kafka topic-ID map that evicted or refused an entry. Past half the 256 MiB budget a connection may grow only to an equal share of the second half among the connections then holding state (no floor). Shares are taken as connections grow, so one process opening connections over time can still fill the budget; every connection on the node then keeps what it holds but cannot grow, and each refusal counts here. Steady growth means many connections hold large unanswered state |
 | `panopticon_tcp_segments_ignored_total` | TCP segments not parsed: retransmissions of bytes already parsed (normal on lossy links), or segments and RSTs outside the connection's sequence window (forged, or stale). Only the next expected bytes of each direction reach the parsers, once |
 | `panopticon_tcp_reorder_held_total` | TCP records held briefly because their bytes arrived ahead of the next expected byte: the records of two packets of one socket, captured on two CPUs at once, can reach the agent interleaved. Held with the rest of that connection's records (at most 5 ms, 128 KiB per connection, 1,024 records per worker) until the missing bytes arrive |
 | `panopticon_tcp_reorder_gaps_total` | Records that went on with the hole before them still open (the hold's time or space bound was reached, or the hole was wider than 64 KiB): the missing bytes are taken as lost, a gap for the parser (§5.3) |
@@ -1610,6 +1815,13 @@ leave the node, use `metrics_only`.
 | `panopticon_conn_cap_truncated_before_raise_total` | Records of raised connections cut at `max_packet_bytes` because the kernel sent them before the agent raised the connection (its first packets) |
 | `panopticon_conn_cap_write_failures_total` | Raises not written: the kernel map refused the write, the writer thread's queue was full, or the thread is not running; those connections stay at `max_packet_bytes` |
 | `panopticon_conn_cap_refused_full_total` | Raises refused because the agent already keeps 12,288 raised connections (§4.2); those connections stay at `max_packet_bytes` |
+| `panopticon_tls_attached_files` / `panopticon_tls_uprobes` | TLS uprobe attaches kept (one per `libssl` or Go binary file and container mount) and the uprobes they hold |
+| `panopticon_tls_released_files_total` | TLS attaches released: for two scans in a row, the filesystem their file lives on was mounted in no live mount namespace (their container ended) or the file was unlinked (deleted, replaced by an update), and no process mapped it; or the code at a probe offset was rewritten. Host files still on disk are never released |
+| `panopticon_tls_released_changed_total` | Of those, attaches released because the code at a probe offset was rewritten (checked when the file's size, mtime or ctime moves; a chmod or overlay copy-up keeps the same code and the attach): the next scan attaches the new contents |
+| `panopticon_tls_mount_unknown_total` | TLS attaches whose mount could not be read (`/proc/self/fdinfo`): kept while their file is linked, as their container's end cannot be told |
+| `panopticon_tls_detach_failed_total` | Uprobes of released attaches the agent no longer held a link for (nothing is left attached). Any increase: please report it |
+| `panopticon_tls_attach_refused_full_total` | TLS attaches not made because 4,096 attaches or 65,536 uprobes are already kept: that TLS is not decoded until others are released (tried again at each scan). Rising → report it with the two gauges above |
+| `panopticon_tls_go_retry_evicted_total` | Go binaries in attach backoff forgotten because 4,096 are already tracked (each is tried again at its next scan) |
 | `panopticon_scope_dropped_events_total{reason}` | Packets and TLS calls the kernel did not capture because of the capture scope (§4.2), by `reason`: `not_eligible`, `uninit`, `no_owner`, `out_of_scope`, `sampled_out`, `no_baseline`, `head_cut`, `head_incoherent`, `tls_mode`, `tls_out_of_scope`, `ktls_payload`, `loopback`, and for the pre-accept hold (§4.2) `pending_overflow` (not held: two packets already waiting, the budget spent, the listener's share and the overflow pool spent, or the socket's option memory full, or the accept of a thread blocked in `accept()` before the agent attached never seen; a held packet's bytes past 4 KiB count in `panopticon_capture_truncated_total` instead), `pending_race` (lost racing the hold's release), `pending_discarded` (held, then discarded in the kernel: an unlisted acceptor, a scope change, or closed unaccepted) |
 | `panopticon_drops_stale_scope_gen_total` | Events dropped because a narrowing of the scope came after the kernel captured them |
 | `panopticon_pii_detections_total` | PII values found |
@@ -1647,21 +1859,40 @@ opens the converted file directly. Captured events hold application payload
 only, so the converter writes each one as a raw IPv4 packet (no Ethernet
 header) with a TCP or UDP header built from the event's addresses, ports and
 direction, and TCP sequence numbers that run per connection and direction.
-Wireshark's dissectors therefore see ordinary cleartext traffic: HTTP inside
-TLS shows as HTTP, and *Analyze → Follow → TCP Stream* shows each
-connection's requests and responses in order. Details:
+Wireshark's dissectors therefore see ordinary cleartext traffic:
+HTTP inside TLS shows as HTTP, and *Analyze → Follow → TCP Stream* shows
+each connection's requests and responses in order, once. Details:
 
+- When both ends of a TCP connection run on the node (loopback, pod to pod,
+  pod to a host process) and both are in scope, the agent captures every
+  segment twice: leaving one socket and arriving at the other. The pcap
+  writes such a connection once, from one socket's view, both directions:
+  the view with more captured bytes, the client's when they are equal
+  (the two views are recognised by a segment both report with the same
+  addresses and sequence number, so a connection whose two ends see
+  different addresses, through NAT, is written twice).
+  Bytes only the other socket captured (when its view lost fewer records)
+  are not in the pcap; the raw capture and its JSON decode keep both views.
+  A connection with one end off the node, or out of scope, has one view and
+  is written as captured. UDP datagrams are written once per socket that
+  captured them, so node-local UDP appears twice.
 - TLS connections captured through OpenSSL or Go appear as their
   **plaintext**, under the connection's real addresses once the agent learned
   them. Packets of the same connection seen on the wire (the ciphertext) are
-  left out, and when both ends run on the node only the server's view (the
-  end with the lower port) is kept. A TLS connection whose addresses were
-  never seen is shown as `127.0.0.1:<port> → 127.0.0.2:443`.
+  left out, and when both ends run on the node only the server's plaintext
+  view (the end with the lower port) is kept. A TLS connection whose
+  addresses were never seen is shown as `127.0.0.1:<port> → 127.0.0.2:443`.
 - Bytes that were not captured (beyond `max_packet_bytes` of one packet or
   16 KiB of one TLS read or write, see below) show as gaps ("previous segment not
   captured"), not as corrupted streams.
 - Packets carry no handshake (SYN/FIN), so Wireshark marks the first one of
-  each connection "previous segment not captured"; that is expected.
+  each connection "previous segment not captured" or "ACKed unseen
+  segment"; that is expected.
+- tshark 2.x (RHEL 8) reassembles the streams, but its HTTP dissector
+  waits for a body on a request that has a `Content-Type` and no
+  `Content-Length` (a GET with a `Content-Type` header, say), so such
+  requests and the ones after them on the connection are not decoded as
+  HTTP; Follow TCP Stream shows them. tshark 3 and later decode them.
 - Timestamps are the kernel's monotonic clock (time since boot), so dates
   show as January 1970; the intervals between packets are real.
 - The pcap is created owner-only (`0600`), like the capture.
@@ -1733,7 +1964,10 @@ and in the event log's `src_workload` / `dst_workload`:
 | Anything else | DNS name seen in traffic, else `ip:port` (servers) / `ip` (clients) | `10.0.0.9:5432` |
 
 A DNS name is taken only from an answer to a query seen on the same flow
-(same transaction ID and question name), only if it is a plain hostname
+(same transaction ID and question name), sent by the flow's server side
+(an "answer" the querying socket sends itself names nothing), from A
+records of the query name or of a CNAME target reached from it, only if
+it is a plain hostname
 (not an address, nor anything shaped like the names above), for at most an
 hour whatever its TTL, and, unless the mode is `full`, only if it holds no
 PII. Any process can still look up a name of its choosing at a resolver it
@@ -1755,23 +1989,41 @@ Details worth knowing:
 - When a pod IP is reused, the new pod's name applies as soon as the API
   reports it (seconds with `watch = true`; up to `relist_interval_secs`
   without). Kubernetes names are not held by `identity_cache_ttl_secs`.
-- Only IPv4 addresses are mapped (like capture itself).
+- Only IPv4 addresses are mapped (like capture itself); when pods have
+  only IPv6 addresses, one info line says how many are not named.
 - If the API is unreachable or access is denied, the agent logs one warning
   (with an RBAC hint for 401/403), keeps retrying in the background, and
   endpoints keep DNS/IP names; startup is never delayed. Names already
   learned are dropped after twice the re-list interval (at least 60 s)
-  without an answer, since pod IPs get reused.
+  without an answer, since pod IPs get reused. The pods themselves are
+  kept for `pod_filter`: for the whole outage, however long, it goes on
+  capturing the pods it last selected (including one whose labels changed
+  meanwhile, or one deleted meanwhile whose cgroup is gone), a pod that
+  starts during it is not captured until the API answers, and a reload
+  that changes `pod_filter` is refused (the selection stays as it was).
+  That state is logged as an error, shown in the `/readyz` body (the agent
+  stays ready) and in `panopticon_k8s_metadata_stale` (1 while pod or
+  service metadata is stale); the next successful list ends it.
 - Each agent lists every pod and service in the cluster (pages of 500) once
-  per `relist_interval_secs`, and holds one watch per resource. Memory is on
-  the order of 1 KB per pod (estimated, not measured); at most 200,000 pods
-  and 100,000 services are indexed.
-- Needs `get`/`list`/`watch` on `pods` and `services` and a mounted service
+  per `relist_interval_secs`, and holds one watch per resource: the list is
+  not limited to the node, since the other end of a flow is named from it.
+  Memory is on the order of 1 KB per pod (estimated, not measured); at most
+  200,000 pods and 100,000 services are kept. Past the pod cap every pod
+  of the node is kept, and the other nodes' pods first listed (the API
+  server lists in `namespace/name` order); a watch event then admits a
+  new pod of this node in place of another node's, while another node's
+  new pod waits for the next re-list. What is left out is counted and
+  logged once. When two live pods created in the same second
+  claim one IP, the greater `namespace/name` owns it.
+- Needs `list`/`watch` on `pods` and `services` and a mounted service
   account token; the Helm chart sets both up (`kubernetes.enabled`, see
   [`DEPLOYMENT.md`](DEPLOYMENT.md)).
 
-Validated only against a fake API server in the unit tests (realistic
-PodList/ServiceList/watch responses, pagination, 403, outages); not yet on a
-real cluster.
+Validated against a fake API server in the unit tests (realistic
+PodList/ServiceList/watch responses, pagination, 403, outages) and on a
+three-node kind cluster (cross-node IPv4 attribution, `tests/k8s/run_kind.sh`);
+not yet on a production cluster. A pod's first traffic, before the agent's
+watch has its IP (under a second on kind), is exported without its name.
 
 ## 6. Troubleshooting
 
@@ -1779,16 +2031,16 @@ real cluster.
 |---|---|
 | `received` stays 0 | The scope drops everything: check `panopticon_scope_dropped_events_total{reason}`. Only loopback traffic (`capture_loopback = false`, `reason="loopback"`), sockets opened before the agent started (`uninit`), or an unlisted process (`out_of_scope`, `no_owner`). The agent's own metrics/health traffic is captured like any other (no port is exempt, so no peer can hide behind one). |
 | `unexpected argument '--interface'`, or `` `interfaces` is no longer supported `` | The TC backend was removed: drop the flag or key; capture covers every socket, select with `pid_filter`, `cgroup_filter` or `pod_filter`. |
-| `refusing to start: capture needs cgroup_skb ...` or a refusal naming a program | The kernel lacks a hook the capture needs (§2). |
-| Fails to start with `has no BPF ring buffer` | Kernel older than 5.8 without the RHEL-style backport. Not supported in this release. |
+| `refusing to start: capture needs cgroup_skb ...` or a refusal naming a program | The kernel lacks a hook or instruction the capture needs (§2), as every upstream kernel older than 5.12 does (no BPF atomic fetch instructions). Not supported in this release. |
+| Fails to start with `has no BPF ring buffer` | Kernel older than 5.8 (no ring buffer, so also below the 5.12 floor) without the RHEL-style backport. Not supported in this release. |
 | `Failed to attach tracepoint ... tracefs not found` | Mount tracefs: `mount -t tracefs nodev /sys/kernel/tracing`. Capture still works; process events don't. |
 | `Failed to attach kprobe` | A TLS address hook is unavailable on this kernel/VM; TLS events carry no addresses. Packet capture is not affected. |
-| HTTPS traffic not decoded | TLS is decoded only for processes using a shared OpenSSL `libssl` (`SSL_read`/`SSL_write` and their `_ex` variants) or Go's `crypto/tls` (gc builds of Go 1.18+ for amd64 or arm64 with the register ABI, binaries with a symbol table; others are logged at debug level as `Go binary not probed`). Other statically linked TLS stacks (BoringSSL in Envoy/Chrome, rustls, Java) and Go binaries built with `-ldflags=-s` appear as unknown traffic. Uprobes are per library file, so they cover every process using that `libssl`. Libraries are found at startup, when a process execs, and every `tls_scan_interval_secs` (60 s), so one loaded later, e.g. from a new container image, can take up to a minute to appear; look for `TLS uprobes attached` in the log. |
-| TLS records exported twice, or HTTPS requests left unpaired, for a containerised workload | On a kernel without BPF attach cookies (upstream before 5.15, such as 5.10 on Debian 11 or Amazon Linux 2, and RHEL 8's 4.18) the agent attaches an image's TLS library or Go binary once for every container that maps the same inode, where the kernel shows that inode in the process's maps (RHEL 8 does; measured there, no duplicate). Where it does not (maps that show an overlay's own inode, as the Ubuntu kernels do), or the file changed during the attach, each container adds a copy of every probe and some records are exported once per copy ([§5.3](#53-what-gets-redacted)). No value is exported that a single copy would not give. Kernels with attach cookies (5.15+, RHEL 9) export each record once. A file changed under the probes (an image file copied up by a chmod, touch or write) is attached again, which adds a copy of each probe; without attach cookies its records are then exported twice, on RHEL 8 only after a ctime change without a copy-up (a chmod of a host library already attached). |
+| HTTPS traffic not decoded | TLS is decoded only for processes using a shared OpenSSL `libssl` (`SSL_read`/`SSL_write` and their `_ex` variants) or Go's `crypto/tls` (gc builds of Go 1.18+ for amd64 or arm64 with the register ABI, binaries with a symbol table; others are logged at debug level as `Go binary not probed`). Other statically linked TLS stacks (BoringSSL in Envoy/Chrome, the OpenSSL inside official nodejs.org `node` binaries, rustls, Java) and Go binaries built with `-ldflags=-s` appear as unknown traffic. Uprobes are per library file, so they cover every process using that `libssl`. Libraries are found at startup and every `tls_scan_interval_secs` (60 s; there is no scan on exec), so one loaded later, e.g. from a new container image, can take up to a minute to appear; look for `TLS uprobes attached` in the log. Probes are released (`TLS uprobes released` in the log) only once, for two scans, the filesystem a file lives on is mounted in no live mount namespace (its container ended) or the file was unlinked, and no process maps it, or at once when the code the probes are on is rewritten; a host file on disk stays probed between runs of the processes that load it. Past 4,096 files or 65,536 probes no new file is attached (`panopticon_tls_attach_refused_full_total`). |
+| TLS records exported twice, or HTTPS requests left unpaired, for a containerised workload | On a kernel without BPF attach cookies (upstream 5.12-5.14, and RHEL 8's 4.18) the agent attaches an image's TLS library or Go binary once for every container that maps the same inode, where the kernel shows that inode in the process's maps (RHEL 8 does; measured there, no duplicate). Where it does not (maps that show an overlay's own inode, as the Ubuntu kernels do), or the file changed during the attach, each container adds a copy of every probe and some records are exported once per copy ([§5.3](#53-what-gets-redacted)). No value is exported that a single copy would not give. Kernels with attach cookies (5.15+, RHEL 9) export each record once. A file changed under the probes (an image file copied up by a chmod, touch or write) is attached again, which adds a copy of each probe; without attach cookies its records are then exported twice, on RHEL 8 only after a ctime change without a copy-up (a chmod of a host library already attached). |
 | HTTP/2 or gRPC over TLS shows no path, status or headers | Expected: every TLS connection starts latched, so HTTP/2 and gRPC over TLS export timing, sizes and addresses only (Redis and AMQP over TLS lose their text too, and PostgreSQL and MySQL keep the statement keyword only; [§5.3](#53-what-gets-redacted)). HTTP/1.1 and Kafka over TLS are decoded, with TLS rules (an HTTP/1.1 path with a credential word withheld) and an integrity limit (§5.3). DNS is never parsed over TLS. |
 | Each exchange appears twice | Both ends of the connection run on this node: each end's socket is captured (two views). The two records are alike in the JSON export: without NAT between the ends they carry the same addresses, ports and direction, and differ only in timestamp and latency (by microseconds). Select one side with `pid_filter` or `cgroup_filter`. |
 | Event log empty after restart | `--json-export` truncates the file at startup; copy it before restarting. |
-| `Kubernetes API unavailable` warning, no `src_workload` | `hint` in the log line names the cause: 403 = the ClusterRole lacks `get/list/watch` on pods/services (`rbac.create=true`), 401 = token not mounted or rejected. Endpoints keep IP names meanwhile (§5.6). |
+| `Kubernetes API unavailable` warning, no `src_workload` | `hint` in the log line names the cause: 403 = the ClusterRole lacks `list/watch` on pods/services (`rbac.create=true`), 401 = token not mounted or rejected. Endpoints keep IP names meanwhile (§5.6). |
 
 ## 7. Limits worth knowing
 
@@ -1796,7 +2048,7 @@ IPv4 only; the capture-scope trade-offs (§4.2); at most `max_packet_bytes`
 (default 16 KiB; 64 KiB on connections `raise_packet_cap` raises, every
 protocol but HTTP/1.1) of one packet and 16 KiB of one TLS read or write are
 captured (§5.5), and capturing large packets whole costs kernel time and
-ring space under bulk transfers (`max_packet_bytes`, §4.2); Kubernetes names not yet validated on a real cluster (§5.6); HTTPS only via
+ring space under bulk transfers (`max_packet_bytes`, §4.2); Kubernetes names validated on kind only, not a production cluster (§5.6); HTTPS only via
 OpenSSL/Go; PII detection is regex-based by default; TCP checksums are not
 verified, so a forger who knows a connection's sequence numbers (on path)
 can still slip a segment in; DNS-derived names say what a client asked for

@@ -1,9 +1,28 @@
 name: Multi-Kernel eBPF Tests
 
+# Boots each upstream (Ubuntu mainline) kernel under virtme-ng and runs
+# .github/scripts/kernel-smoke.sh as root in the guest: on a kernel the agent
+# supports it must load, become ready and capture a known HTTP/1.1 request
+# over loopback; on one it must refuse (5.4: no BPF ring buffer, no BTF for
+# the capture programs; 5.10: no BPF atomic fetch instructions, upstream
+# 5.12+) it must exit non-zero with the refusal message. These
+# are upstream kernels without distribution backports: RHEL 8 and 9 are
+# covered by the lab gate (docs/CURRENT-STATE.md, "The lab gate"), not here.
+# This is a load-and-capture smoke layer, not a scope, TLS or protocol test.
+
 on:
   workflow_dispatch:
   schedule:
     - cron: '0 4 * * 1'  # Weekly Monday 4am UTC
+  pull_request:
+    paths:
+      - panopticon-ebpf/**
+      - panopticon-common/**
+      - panopticon-agent/src/loader.rs
+      - panopticon-agent/src/scope_loader.rs
+      - .github/scripts/kernel-smoke.sh
+      - .github/scripts/download-kernel.sh
+      - .github/workflows/multi-kernel.yml
 
 env:
   BPF_TOOLCHAIN: nightly-2026-02-17
@@ -11,37 +30,47 @@ env:
   # 0.11+ links against a system LLVM 23 and breaks on stock distros.
   BPF_LINKER_VERSION: 0.10.3
 
+permissions:
+  contents: read
+
 jobs:
   kernel-test:
     strategy:
       fail-fast: false
       matrix:
         include:
+          # expect: load (must load and capture) | refuse (must exit non-zero
+          # with the refusal message, never ready).
           - kernel: "5.4"
-            expect_ringbuf: "false"
-            note: "Ubuntu 20.04 LTS — tests PerfEventArray fallback"
+            expect: refuse
+            note: "upstream 5.4: below the supported floor, must refuse"
+          - kernel: "5.10"
+            expect: refuse
+            note: "upstream 5.10: no BPF atomic fetch instructions, must refuse"
           - kernel: "5.14"
-            expect_ringbuf: "true"
-            note: "CentOS Stream 9 — RHEL ecosystem"
+            expect: load
+            note: "upstream mainline 5.14, no RHEL backports"
           - kernel: "5.15"
-            expect_ringbuf: "true"
-            note: "Ubuntu 22.04 LTS — production baseline"
+            expect: load
+            note: "upstream 5.15 (Ubuntu 22.04 base)"
           - kernel: "6.1"
-            expect_ringbuf: "true"
-            note: "AL2023 / Debian 12"
+            expect: load
+            note: "upstream 6.1 (AL2023 / Debian 12 base)"
           - kernel: "6.8"
-            expect_ringbuf: "true"
-            note: "Ubuntu 24.04 — latest"
+            expect: load
+            note: "upstream 6.8 (Ubuntu 24.04 base)"
 
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 75
     name: "Kernel ${{ matrix.kernel }} (${{ matrix.note }})"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust nightly (eBPF)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set below
         with:
           toolchain: ${{ env.BPF_TOOLCHAIN }}
           components: rust-src
@@ -49,10 +78,13 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 llvm-18 libelf-dev pkg-config qemu-system-x86
+          sudo apt-get install -y clang-18 llvm-18 libelf-dev pkg-config qemu-system-x86 curl
           pip install virtme-ng
           cargo +${{ env.BPF_TOOLCHAIN }} install bpf-linker --locked --version ${{ env.BPF_LINKER_VERSION }}
 
+      # Fetches the image and the modules packages; exports KERNEL_IMAGE
+      # (boot/vmlinuz-KVER under /tmp/kernel, next to lib/modules/KVER). vng
+      # needs the modules: 9p and overlayfs are modules in these configs.
       - name: Download kernel
         env:
           KERNEL_VERSION: ${{ matrix.kernel }}
@@ -64,19 +96,35 @@ jobs:
       - name: Build agent
         run: cargo build -p panopticon-agent --release
 
-      - name: Run eBPF smoke tests under target kernel
+      # The step fails unless kernel-smoke.sh exits 0 and prints PASS for the
+      # expected outcome.
+      - name: Load-and-capture smoke under the target kernel
+        env:
+          EXPECT: ${{ matrix.expect }}
+        # The verdict is the script's own exit status, written to a file in a
+        # --rwdir as it exits: vng's exit status is lost when the guest runs
+        # the script on the console (virtio-serial not up in time). No
+        # result file, or any status but 0, fails the step.
         run: |
-          vng --run /tmp/kernel/vmlinuz \
+          R=$(mktemp -d)
+          set +e
+          vng --run "$KERNEL_IMAGE" \
             --disable-kvm \
             --disable-microvm \
+            --user root \
             --verbose \
+            --rwdir "$R" \
             --exec \
-            "sh -lc 'set -e; uname -r; ./target/release/panopticon-agent --smoke-test'"
-
-      - name: Verify RingBuf expectation
-        if: always()
-        env:
-          KERNEL_VERSION: ${{ matrix.kernel }}
-          EXPECT_RINGBUF: ${{ matrix.expect_ringbuf }}
-        run: |
-          echo "Kernel $KERNEL_VERSION: expect_ringbuf=$EXPECT_RINGBUF"
+            "bash .github/scripts/kernel-smoke.sh ./target/release/panopticon-agent $EXPECT $R/result" \
+            2>&1 | tee /tmp/kernel-smoke.log
+          echo "vng exit ${PIPESTATUS[0]}"
+          set -e
+          [ -f "$R/result" ] || { echo "::error::kernel-smoke.sh wrote no result (the guest did not run it to the end)"; exit 1; }
+          echo "kernel-smoke.sh: $(cat "$R/result")"
+          [ "$(cat "$R/result")" = "exit 0" ] || { echo "::error::kernel-smoke.sh failed: $(cat "$R/result")"; exit 1; }
+          grep -q '^PASS: ' /tmp/kernel-smoke.log || { echo "::error::no PASS line from kernel-smoke.sh"; exit 1; }
+          if [ "$EXPECT" = refuse ]; then
+            grep -q '^PASS: refused' /tmp/kernel-smoke.log
+          else
+            grep -q '^PASS: loaded and captured' /tmp/kernel-smoke.log
+          fi

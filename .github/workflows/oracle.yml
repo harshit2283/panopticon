@@ -1,14 +1,23 @@
 name: Ground-truth accuracy
 
 # Runs the agent against the traffic oracles in tests/oracle/ on the runner's
-# own kernel and fails if capture recall drops below 99% for any protocol,
-# or if any raw PII value reaches the export. The privacy-modes step checks
-# every sink (export, raw dump, audit log, logs, HTTP endpoints) against
-# what each [privacy] mode allows. See docs/BENCHMARKS.md.
+# own kernel and fails if capture recall drops below 99% for any protocol
+# (HTTP/1.1, the databases, gRPC and the privacy-mode legs in every socket's
+# or process's view; Kafka, AMQP and DNS per operation kind), if
+# a field the scorer checks (method, status, size, topic, error code, DNS
+# type and answers, PII flagged) is wrong, or if any raw PII value reaches
+# the export. The privacy-modes step checks every sink (export, raw dump and
+# its pcap decoded by tshark, OTLP spans, --log-events, audit log, logs at
+# every level, HTTP endpoints) against what each [privacy] mode allows. See
+# docs/BENCHMARKS.md. The scope, sampling and overlay suites need a lab VM:
+# they run in the lab gate (tests/lab/gate.sh), not here.
 
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
+  workflow_call: # release.yml runs it on the tagged commit
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,28 +26,37 @@ env:
   # 0.11+ links against a system LLVM 23 and breaks on stock distros.
   BPF_LINKER_VERSION: 0.10.3
 
+permissions:
+  contents: read
+
 jobs:
   oracle:
     name: Oracle (HTTP, HTTPS, databases, gRPC, Kafka, AMQP, DNS)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set below
         with:
           toolchain: ${{ env.BPF_TOOLCHAIN }}
           components: rust-src
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set below
         with:
           toolchain: "1.93.0"
           components: rust-src
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-18 llvm-18 libelf-dev \
-            "linux-headers-$(uname -r)" pkg-config libssl-dev openssl
+            "linux-headers-$(uname -r)" pkg-config libssl-dev openssl curl
+          # tshark checks that the full-mode raw dump converts to a pcap
+          # Wireshark decodes (run_modes.sh fails without it).
+          echo "wireshark-common wireshark-common/install-setuid boolean false" | sudo debconf-set-selections
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
           cargo +${{ env.BPF_TOOLCHAIN }} install bpf-linker --locked --version ${{ env.BPF_LINKER_VERSION }}
           python3 -m venv /tmp/oracle-venv
           /tmp/oracle-venv/bin/pip install redis 'psycopg[binary]' pymysql cryptography grpcio mysql-connector-python \

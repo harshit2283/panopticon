@@ -13,10 +13,21 @@ production-hardened compliance platform.
 
 - Shared ABI types and user-space logic are covered by Rust unit tests.
 - Parser and exporter tests run with `cargo test -p panopticon-agent`.
-- Cleartext integration traffic validates HTTP/1.1, MySQL, PostgreSQL, Redis,
-  and Kafka in the integration harness.
+- The cleartext integration harness (`tests/integration/`) is a smoke check
+  without ground truth: it fails when HTTP/1.1, MySQL, PostgreSQL, Redis or
+  (when its traffic ran) Kafka produces no record, when more than 1% of HTTP
+  records lack a method or path, when no Email or SSN is detected, or when a
+  planted raw PII value reaches the (redacted) export. It measures no recall
+  or field accuracy; the oracles below do.
 - Prometheus and OTLP exporter behavior has unit-test coverage.
-- Host-mode TLS E2E exists for local Linux debugging.
+- Host-mode TLS E2E exists for local Linux debugging. It checks existence
+  only: at least one OpenSSL and one Go TLS record.
+- The oracle scorers' gates have negative controls (`tests/oracle/test_score.py`,
+  `test_score_modes.py`, `test_score_fields.py`, `test_score_mq.py`, `test_score_scope.py`,
+  `tests/load/test_score_load.py`, `tests/k8s/test_score_k8s.py`): each builds a
+  fixture where a claim is false (a socket's view missing, a field wrong in
+  one view, a planted value in a sink) and checks that the scorer fails.
+  They run in `ci.yml` ("Oracle scorer self-tests").
 - Capture is by `cgroup_skb` programs on the host's cgroup v2 root, the
   only backend: every local socket, in every network namespace, with every
   scope decision made in the kernel per socket
@@ -26,12 +37,22 @@ production-hardened compliance platform.
   load and overhead figures below were measured with TC unless they say
   `cgroup_skb` or name the scope tests, and have not been re-run since.
 - HTTP/1.1 capture is scored against a ground-truth traffic generator on a
-  veth (server-side view, keep-alive, chunked and >4KB bodies): 100% recall
-  across 15,000+ exchanges (`tests/oracle/`, see `BENCHMARKS.md`).
+  veth (keep-alive, chunked and >4KB bodies): 100% recall
+  across 15,000+ exchanges (`tests/oracle/`, see `BENCHMARKS.md`). With
+  `cgroup_skb` each exchange is exported from the client's socket and from
+  the server's; `run.sh` now gates both views (`score.py --views=2`: every
+  request exported exactly twice, so a missing view or a duplicate fails),
+  and method, status and response size over every record. On 6.8
+  (2026-11-28, build VM, 1,000 requests): 100% in both views, 0
+  duplicates, field accuracy 100% over 2,000 records, every POST body
+  captured and redacted in both views.
 - Redis, PostgreSQL (simple, extended, prepared), MySQL (text protocol
   and prepared statements, plaintext) and gRPC are scored the same way:
   100% recall, PII flagged in every request that carried it, and no raw
-  PII values in the export (`tests/oracle/run_protocols.sh`; on 7.0, 6.8,
+  PII values in the export (`tests/oracle/run_protocols.sh`, which now
+  gates PII visibility, the error flag (databases) and `grpc-status` over
+  every record in both views as well as recall; with those gates, 100%
+  on 6.8 on 2026-11-28 at 300 operations; recall on 7.0, 6.8,
   RHEL 9 and RHEL 8 on 2026-11-21; on 5.15 the other protocols were 100%
   that day and gRPC 0%, fixed on 2026-11-22: 100% in three of three runs
   on 5.15, two of two on 6.8 and on 7.0, and three of three on RHEL 8 on
@@ -52,13 +73,32 @@ production-hardened compliance platform.
   in HTTP and OpenSSL TLS traffic (bodies, query strings, headers, a
   Content-Type parameter, an X-Vault-Token, a JWT behind an overlapping
   `access_token=`) and in Redis AUTH / HELLO AUTH and Kafka client ids,
-  searched for in every output (export, raw dump and
-  its pcap conversion, audit log, agent log at debug level, `/metrics`,
+  searched for in every output (export, OTLP spans received by a stand-in
+  collector, `--log-events` lines, raw dump and its pcap conversion
+  (decoded by tshark: each leg's requests once in the reassembled TCP
+  streams and, tshark 3+, as HTTP requests; since 2026-11-28 a node-local
+  connection captured at both sockets is written once, from one socket's
+  view, where before every segment and request appeared twice; tshark 2.6,
+  RHEL 8's, decodes few of the oracle's requests as HTTP from any capture,
+  TLS plaintext included, because it waits for a body on a GET with a
+  Content-Type), audit log, agent log at every level, `/metrics`,
   `/debug/state`): values appear only where the mode allows, recall 100%
   (`tests/oracle/run_modes.sh`, kernel 7.0; on 7.0, 6.8, 5.15 and RHEL 9
   with `cgroup_skb`, where the Redis AUTH / HELLO and Kafka ApiVersions
   legs count 600 records for 300 operations: one per socket, client and
-  server, both on the node).
+  server, both on the node). Not run on RHEL 8. Since 2026-11-28 the run
+  gates export recall in both views of each exchange, PII audit recall per
+  leg and category against what was planted times the views (no cap: a
+  shortfall or an excess fails), the debug-level log in `redacted` and
+  `metrics_only`, OTLP spans and `--log-events` in `full` and `redacted`
+  (each must carry the requests, or its cleanliness proves nothing), and
+  that `metrics_only` refuses to start with `--log-events` or `[otlp]`
+  enabled. With those gates on 6.8 (2026-11-28, build VM, 300 requests per
+  leg) every mode passed: in `redacted` the OTLP spans (22-25 export calls
+  per run), the `--log-events` lines and the debug log held none of 3,829
+  planted values, and the audit log matched exactly (HTTP and TLS legs
+  1,914 Email and 114 SSN detections each, the Kafka and DNS leg 600 Email
+  and 2 SSN).
 - The capture-scope settings are checked the same way, with every sink on
   (`tests/oracle/run_sampling.sh`, on 7.0, 6.8, 5.15, RHEL 9 and RHEL 8,
   2026-11-21): `pid_filter` naming the
@@ -111,7 +151,9 @@ production-hardened compliance platform.
   seen on a VRF device) only with
   `capture_loopback = true` (default false; it covers packets only: TLS
   plaintext over loopback is scoped by process either way). IPv6 is not
-  captured. Large TCP packets (GSO, TSO, GRO) are captured in 4 KiB records
+  captured: the programs drop IPv6 packets and count them in a map no
+  metric exposes; IPv6 TLS plaintext (uprobes) and v4-mapped sockets are
+  untested. Large TCP packets (GSO, TSO, GRO) are captured in 4 KiB records
   up to `max_packet_bytes` (default 16384, at most 65536); bytes past it
   are counted, not captured. That costs kernel time in the sending
   application and ring space: at 200 KB bodies on 200 connections (7.0,
@@ -129,6 +171,10 @@ production-hardened compliance platform.
   in-scope sockets' large packets (exported subject to the privacy mode
   and body cap); HTTP/1.1 throughput at 200 KB bodies is unchanged
   (BENCHMARKS.md, "Per-connection packet cap").
+  A `pid_filter` process leaves the filter when its main thread exits
+  while other threads go on (`pthread_exit()` from `main`, `execve()`
+  from another thread): its later connections and TLS calls are not
+  captured (fails closed; from kernel semantics, not measured).
   `pid_filter`, under the default `pid_filter_listener = "acceptor"`,
   holds the bytes a connection receives before `accept()` returns in the
   kernel and sends them, from offset 0, once a listed process accepts it
@@ -149,9 +195,9 @@ production-hardened compliance platform.
   closed.
   It does not hold data carried by the handshake (TCP Fast Open). It is
   off when its program does not load or install (pre-accept bytes
-  dropped, `pre-accept hold unavailable` logged); without the accept
-  hook (loaded in neither variant, or not attached) it is off and
-  `"acceptor"` selects no accepted connection at all. Bytes past
+  dropped, `pre-accept hold unavailable` logged). The accept hook it
+  depends on is required: `pid_filter` refuses to start when it loads in
+  neither variant or does not attach. Bytes past
   those limits are dropped and counted (`pending_overflow`,
   `pending_race`; a held packet's bytes past 4 KiB in
   `panopticon_capture_truncated_total`). When a connection's first bytes
@@ -185,24 +231,60 @@ production-hardened compliance platform.
   a pod with no such directory, or with several, is not captured, logged
   as an error once per pod and reason and counted, on every
   re-resolution, in `panopticon_pod_filter_unresolved_total{reason}`.
+  When the Kubernetes API has not answered for twice the re-list interval
+  (at least 60 s), pod names are dropped but, for the whole outage,
+  `pod_filter` keeps the pods it last selected (new pods wait for the API,
+  and a reload may not change `pod_filter`), shown in `/readyz` and
+  `panopticon_k8s_metadata_stale` (unit-tested against a fake API server,
+  not yet on a cluster).
   Static pods are not supported (kubelet names their cgroup by the
   manifest's hash). Replay (`--replay-bench`) refuses every
   scope setting. The `client_pid` / `server_pid` export fields, filled
   from TC's connect / accept probes, are gone; packet events in the raw
   dump carry the kernel's `owner_tgid` / `acceptor_tgid`.
 - All parsers are fuzzed with libFuzzer (`fuzz/`): 16M+ executions without a
-  crash after the fixes in this release.
+  crash after the fixes in this release; the last recorded campaign predates
+  later HTTP/1, PostgreSQL, MySQL and Redis changes, and at 287cb12 the
+  fuzz crate no longer compiled (missing dependencies, a changed
+  `ProtocolFsmAdapter::new`). Fixed 2026-11-28: 30 s runs on the build VM
+  (6.8) gave 1.4M `parsers` and 14.9M `detect` executions without a crash.
+  `ci.yml` now runs each target for 120 s on every change, a regression
+  smoke rather than a campaign (passes in CI, 2026-11-29).
 
 ## Partial
 
 - Linux kernel support:
-  - 5.8+ is the supported floor. The messaging, protocol and TLS oracles
-    (`run_messaging.sh`, `run_protocols.sh`, `run_tls.sh`) pass on 5.15,
+  - Validated: upstream 5.15, 6.8 and 7.0, and RHEL 8.10 (4.18) and 9.8
+    (5.14) with their backports. On upstream kernels the floor is 5.12 for
+    any capture, every mode alike: the capture programs use BPF atomic
+    fetch instructions (`BPF_ADD|BPF_FETCH`, upstream 5.12 from upstream
+    history), and below that the agent refuses to start. The restricted modes need nothing
+    newer: every one needs the kTLS key-install marker (an fentry program
+    calling `bpf_sk_storage_get`), and `pid_filter` also the accept hook
+    (fexit `inet_csk_accept`, which also calls `bpf_get_socket_cookie`,
+    upstream 5.12 from history, the same as the floor). The agent refuses
+    the mode at start when they do not load. The messaging, protocol and
+    TLS oracles (`run_messaging.sh`, `run_protocols.sh`, `run_tls.sh`) pass on 5.15,
     6.8 and 7.0, and on RHEL 8.10 (2026-11-26, at the default config); the
     program matrix (`scope_attach`) loads on those and RHEL 9.8 (also
-    loaded on 6.18).
+    loaded on 6.18). These were manual lab runs (see "The lab gate").
+  - Upstream 5.12-5.14 is partial, not validated: no lab gate kernel is in
+    that range, those kernels lack attach cookies (so the `_dedup` TLS
+    probes fall back), and verifier headroom there is unmeasured. 5.12 and
+    5.13 are expected to load (upstream history), not measured.
+    `multi-kernel.yml` runs a load-and-capture smoke on upstream 5.4,
+    5.10, 5.14, 5.15, 6.1 and 6.8. On the build VM (2026-11-28, under
+    virtme-ng without KVM, as the workflow runs it) 5.14.21, 5.15.226,
+    6.1.193 and 6.8.12 loaded and captured (5/5 requests); 5.10.275 refused
+    to start (`refusing to start: capture needs cgroup_skb with sk_storage
+    (BPF_F_CLONE), bpf_tcp_sock and BPF_ADD|BPF_FETCH`: `scope_skb_ingress`
+    does not load, verifier "BPF_STX uses reserved fields", i.e. its
+    atomic fetch instructions); 5.4.293 refused (no BPF ring buffer).
+    Upstream 5.11 is not measured. The same results in CI (`multi-kernel.yml`,
+    2026-11-29).
   - RHEL 8 and 9 are supported: their 4.18 and 5.14 kernels carry the BPF
-    ring buffer and 5.5+ probe-read helpers. Measured on Rocky Linux 8.10
+    ring buffer, the 5.5+ probe-read helpers and the atomic fetch
+    instructions (backports; the lab gate loads the capture on both). Measured on Rocky Linux 8.10
     (4.18.0-553) and 9.8 (5.14.0-687), SELinux enforcing with no AVC denials
     (agent run as root from an unconfined shell): HTTP, HTTPS, Redis,
     PostgreSQL, MySQL, gRPC, Kafka and DNS at 99.4-100% recall
@@ -260,8 +342,9 @@ production-hardened compliance platform.
     `Fetch` against the configured cap: a record after the cut of the
     response that carried it is reported as "past body cap", apart from
     recall, when the leg's loss counters (ring drops, reorder gaps,
-    truncated captures, parser errors, channel, export-queue and
-    rate-limit drops) are all zero; any other missing
+    truncated captures, parser errors, channel, export-queue,
+    rate-limit and panic drops, worker and reader restarts, parser state
+    drops) are all zero; any other missing
     record, and every one in a leg with any loss, is still lost
     (BENCHMARKS.md, Kafka, AMQP, DNS). Rescored that way the 96.8% run is 419/419 with 14 past
     body cap. Since 2026-11-28 "after the cut" must be proven: later in
@@ -288,21 +371,56 @@ production-hardened compliance platform.
     one each on 7.0, 6.8, 5.15 and 9.8) gave the same score: `Fetch`
     439/439, lost 0, 8 past body cap (all from the held cut phase),
     every loss counter 0; AMQP and DNS 100%.
+    The loss counters are the node's: on a shared build VM (6.8,
+    2026-11-28) the SSH session and other tests' traffic made
+    `capture_truncated_total` 39 to 174 per leg with no Kafka packet
+    cut (in one leg a debug build traced all 39 truncated records to the
+    SSH session and another test's loopback TLS; in every failing leg no packet
+    of a raised connection was over 16 KiB or cut), which withheld the exclusion and failed the leg at random (Fetch
+    98.1%, the same 5 records missing as in a passing run). Since then
+    the held cut's records carry a 3000-byte pad (truth `pad`), and a
+    record whose place in the cut response is proven is excused, whatever
+    the counters, when the pads of the records before it in that
+    response alone reach the cap: it starts past the cap in the text the
+    broker sent, so a capture that lost nothing would not export it
+    either. The counter-gated rule still covers the rest. Five runs on
+    that VM (300 and 500 operations, seeds 3, 7, 11, one with 60 MB of
+    unrelated HTTP over the oracle's veth, `capture_truncated_total` 42
+    to 1842): `Fetch` 100%, lost 0, every past-cap record proven by size.
     On RHEL 9 an earlier run had passed (100%, one at 85%) before the
     AMQP fail-closed change; the 2026-11-28 run above is the current one.
+    Open failure: at CI size (300 operations, seed 7) on 6.8 (build VM,
+    2026-11-28) the Kafka leg failed, on main and with the stricter
+    per-kind gates alike: `Fetch` 261/266 (the held cut phase 6 of 11),
+    overall 98.9%, below 99%; `capture_truncated` was 91, so no record
+    could be excused as past the body cap. AMQP and DNS passed every gate
+    (per kind, reply and rcode, DNS type and answers, Ack counts).
+    The messaging oracle now gates each operation kind on its own (recall,
+    method, path or topic, status or error code, PII visibility), DNS
+    query type and answers, and the client's `Basic.Ack` count in both
+    views, not only recall summed over kinds.
   - RHEL 9's `sock:sock_send_length` / `sock_recv_length` tracepoints have a
     different record layout (an extra `common_preempt_lazy_count` field moves
     every field by 8 bytes). The agent checks each tracepoint's tracefs
     `format` against the offsets its programs read and uses fentry instead
     when they differ.
-  - Upstream 4.15-5.7 does not load today: the PerfEventArray fallback exists
-    in code, but the object always creates a RingBuf map and uses 5.5+ helpers.
+  - Upstream kernels before 5.12 are unsupported: the agent refuses to
+    start (see "Linux kernel support" above). 5.8-5.11 lack the BPF atomic
+    fetch instructions (5.10.275 refused on the build VM, 2026-11-28; 5.11
+    not measured). Before 5.8 the PerfEventArray fallback exists in code,
+    but the object always creates a RingBuf map and uses 5.5+ helpers, so
+    it fails to load or is refused. `multi-kernel.yml` checks that upstream
+    5.4 and 5.10 are refused (both refused on the build VM 2026-11-28, 5.4
+    for its missing BPF ring buffer; both legs pass in CI, 2026-11-29).
   - ARM64 support exists but validation remains limited; no arm64 image yet.
 - TLS plaintext capture:
   - OpenSSL via a shared `libssl` (including the `_ex` API) is validated
     against ground truth: 100% recall from both client and server processes
     (`tests/oracle/run_tls.sh`). Statically linked TLS libraries are not
-    found. A workload's mapped file is first pinned without being opened
+    found: an official nodejs.org `node` binary (OpenSSL linked in) is
+    not captured (v22.12.0, 2026-11-28: no record of its HTTPS client or
+    server, while a Python client of the same server, on the shared
+    `libssl`, was). A workload's mapped file is first pinned without being opened
     (`O_PATH`, resolved inside the workload's own root with `openat2`; a
     kernel without `openat2` gets no workload file opened, and every lab
     kernel, RHEL 8.10 included, has it), and that same file is opened for
@@ -323,8 +441,8 @@ production-hardened compliance platform.
     (9.0% client and 41.3% server before, on 7.0), and gated since by
     `tests/oracle/run_overlay.sh` on 7.0, 6.8, 5.15 and 5.14 (no duplicate,
     no unmatched record, HTTP/2 one record per exchange). Kernels without attach
-    cookies (upstream before 5.15, such as 5.10 on Debian 11 or Amazon
-    Linux 2, and RHEL 8's 4.18; RHEL 9's 5.14 has them) would export those
+    cookies (upstream 5.12-5.14 and RHEL 8's 4.18; RHEL 9's 5.14 has
+    them) would export those
     records once per copy, so there each attach also records the inode
     its probes landed on, as the kernel shows the agent's own mapping of
     the attach descriptor, taken after the attach and only if the file is
@@ -340,7 +458,7 @@ production-hardened compliance platform.
     exported once per copy, where such a kernel's maps show an overlay's
     own inode instead of the one behind it (as the Ubuntu kernels do; none
     without attach cookies was measured) or the file changed during the
-    attach. Upstream kernels before 5.15 name the inode behind an overlay
+    attach. Upstream 5.12-5.14 name the inode behind an overlay
     file in their maps, as RHEL does, but were not measured. Parsers on
     TLS keys export nothing more from repeated records than from the
     records alone (`protocol/dup_tests.rs`).
@@ -370,9 +488,46 @@ production-hardened compliance platform.
     anonymous device, which can forge an attached key on kernels whose
     maps show the overlay's inode (needs `/dev/fuse` and user namespaces,
     denied by default Docker and Kubernetes); copies that grow with every
-    ctime change, whose cookies repeat past 63 on one uprobe; and a
-    process still running a deleted (replaced) library, skipped until it
-    restarts.
+    ctime change while processes still map the file, whose cookies repeat
+    past 63 on one uprobe; and a process still running a deleted
+    (replaced) library, skipped until it restarts.
+  - An attach is released (probes detached, key forgotten) only when, for
+    two scans in a row, the filesystem its file lives on is mounted in no
+    live mount namespace (its container ended) or the file was unlinked,
+    and no process maps it in any executable mapping, deleted ones
+    included; or at once when the code at a probe offset was rewritten
+    (ADR-014 gives the exact rule). The mount is read from the attached
+    file itself before the attach, so a process that exits during its
+    attach (a one-shot client) is released with its container too. An
+    ended container's attach stays until the container is removed, not
+    when it stops, while some namespace still mounts its filesystem: an
+    observer with the host root bind-mounted `rprivate` (`-v /:/host`),
+    or the btrfs and vfs storage drivers. Host files on disk stay attached for the
+    agent's life, as before, whichever process they were attached for (a
+    `libssl` only cron jobs or a sandboxed service load included); a
+    container's while it runs; a replaced library while old processes
+    still run it. Container churn no longer grows the agent's uprobes and
+    descriptors: unit-tested with 10,000 containers in sequence (two
+    attaches kept, against 10,000 and 70,000 probes before), and measured
+    on 6.8 with 40 short-lived processes each on its own libssl copy,
+    deleted after use (all 40 released, at most 9 attaches at once,
+    descriptors 107 to 116 after; before, 163 to 642 and nothing
+    released), while a copy that stays on disk, loaded by one short run,
+    stayed attached and covered the next run. Each attach keeps
+    its file open (one descriptor). Bounded at 4,096 attaches and 65,536
+    probes; past either, new TLS files are not attached
+    (`panopticon_tls_attach_refused_full_total`) until others are
+    released. Detach on a real kernel (no emission after, descriptors
+    closed, a re-attach emits once) is the lab test
+    `tls_release_detaches`, and release under real container churn
+    `tests/oracle/run_tls_churn.sh` (`docker run --rm` containers of a Go
+    TLS image beside a long-running one, killed after a scan, and
+    containers whose process is killed as soon as its attach begins: on
+    6.8, 10 and 20 of them, all 30 churn attaches released, at most two
+    above the baseline at once, uprobe descriptors back to the baseline,
+    the long-running container attached once; the previous build kept 7
+    of the 20 whose process was gone, with 357 extra descriptors); both
+    run on 6.8 so far.
   - TLS exchanges carry their socket addresses and join the service graph:
     validated via the `sock_send/recv_length` tracepoints (kernel 6.3+) and
     via the fentry fallback (RHEL 8 and 9); the kprobe fallback for kernels
@@ -494,11 +649,20 @@ production-hardened compliance platform.
     masking is on.
   - Kafka, AMQP and DNS are scored against ground truth
     (`tests/oracle/run_messaging.sh`; Kafka `Fetch` records proven past
-    the body cap are reported apart as "past body cap" when the leg lost
-    nothing,
+    the body cap are reported apart as "past body cap" when the pads
+    before them reach the cap, or when the leg lost nothing,
     and every leg prints the
     agent's loss counters and `raise_packet_cap` counters). Compressed Kafka record batches are
-    not decoded, and Kafka is recognised on port 9092 only.
+    not decoded, and Kafka is recognised on port 9092 only. Topic IDs
+    are named per cluster (USER-GUIDE §5.3): a Fetch v13+ is named from the
+    broker's own Metadata, else by the name all broker endpoints that
+    know the ID agree on (a client reads Metadata from a bootstrap
+    broker and fetches from the leaders it lists). Any disagreement
+    exports the topic ID in hex: a forged Metadata response can turn a
+    name into hex, not into another name, and names an ID alone only if
+    no other endpoint named it. The maps age (least recently used
+    evicted, counted). Not yet rescored by
+    `run_messaging.sh` since that change.
   - Pairing and late joins (USER-GUIDE §5.3). MySQL error text is never
     exported: an error adds only its code and SQLSTATE. MySQL replies
     pair with commands only for commands whose replies are modelled
@@ -526,10 +690,29 @@ production-hardened compliance platform.
     they reconnect; verified on Linux for
     HTTP/1.1, MySQL, PostgreSQL and Kafka. gRPC/HTTP/2
     pair by stream ID.
+  - Large messages and parser memory (USER-GUIDE §5.3). A message larger
+    than the 256 KiB stream buffer (PostgreSQL, MySQL, Redis, HTTP/2) is
+    skipped by its declared length, its exchange still exported without
+    what was skipped (a statement as its keyword, no bound value); it
+    used to end the connection's parsing and latch its replacement for
+    the connection's life. Parser state between packets is bounded at
+    4 MiB per connection and 256 MiB per agent for PostgreSQL, MySQL,
+    Redis, HTTP/2 and AMQP, with counted drops; past half the agent
+    budget a connection grows only to an equal share of the rest among
+    the connections then holding state. That slows one process taking
+    the rest but does not prevent it: shares are taken as connections
+    grow, so one process opening connections over time can still fill
+    the budget, and then no connection on the node can grow (counted). HTTP/1.1 and Kafka
+    keep their per-connection queue bounds only. Unit-tested; not yet
+    measured under load. Redis scans a value fed in small segments once
+    (linear); HTTP/1.1 parses a header block fed in small segments once
+    per line that ended (at most its 64 headers and start line), not on
+    every segment.
 - PII detection:
-  - Regex-first scanning is the stable baseline: 16 validated patterns
+  - Regex-first scanning is the stable baseline: 18 validated patterns
     (checksums, issuer prefixes, context keywords), including Indian
-    identifiers. On the labelled corpus (`tests/pii/`), 1.1% of clean
+    identifiers, run on every field as captured and decoded
+    (percent-encoding, JSON escapes, HTML character references). On the labelled corpus (`tests/pii/`), 1.1% of clean
     payloads produce a finding, down from 54%. Remaining misses are numbers
     with no context; see `BENCHMARKS.md` §3.
   - ONNX-backed ML inference is optional and throughput-sensitive.
@@ -538,7 +721,9 @@ production-hardened compliance platform.
     with credential context is exported as its verb and `<statement
     withheld>`, without bound values; any other field with credential
     context is exported as `<field withheld>` unless each credential is a
-    form parameter, a scalar JSON member or URI userinfo, whose value is
+    form parameter, a scalar JSON member, URI userinfo or a secret
+    recognised by its shape (a PEM private key's body, a vendor-prefixed
+    token such as `ghp_` or `sk_live_`), whose value is
     then masked; credential-named headers are masked, and Redis
     credential commands are masked before the same rule (so `AUTH` stays
     readable, while `CONFIG GET requirepass` is withheld). A credential word that is a bare name is not credential
@@ -643,24 +828,107 @@ production-hardened compliance platform.
     Redis AUTH and Kafka client ids; withheld SQL statements and AMQP
     metadata are covered by unit tests only.
 - Service graphing:
-  - DNS/IP-based identity works. DNS names come only from answers to
-    queries seen on the same flow, are validated hostnames, last at most an
+  - DNS/IP-based identity works. DNS names come only from answers sent
+    by the flow's server side to queries seen on the same flow (A records
+    of the query name or its CNAME chain), are validated hostnames, last at most an
     hour, and are dropped when they hold PII (except in `full`); there is no
     list of trusted resolvers, so a workload can still name an address of
     its choosing through a resolver it runs. The audit log records the
-    address beside the name (`service_addr`).
+    address beside the name (`service_addr`). Known limit: an answer
+    that arrives from another address than the query went to names
+    nothing (an unconnected UDP socket asking several resolvers, a
+    multi-homed resolver answering from another address); accepting
+    it would let any local sender that guesses the 16-bit transaction ID name an
+    address.
   - Kubernetes-aware identity (`namespace/workload`, `svc:namespace/service`,
-    `node:name`) is implemented and tested against a fake API server only;
-    not yet validated on a real cluster.
+    `node:name`) is implemented and tested against a fake API server in
+    unit tests, and on a kind cluster: `.github/workflows/k8s.yml`
+    (`tests/k8s/run_kind.sh`: three kind nodes sharing one kernel, IPv4 +
+    IPv6 dual-stack, a server and a client pod on different workers, the
+    chart's DaemonSet in `redacted` mode) gates cross-node IPv4 attribution
+    of both ends by workload on both nodes and fails if IPv6 starts being
+    captured. Measured on the build VM (Ubuntu 24.04, 6.8, kind v0.24,
+    Kubernetes 1.31) 2026-11-28, and the `k8s.yml` job passes in CI
+    (2026-11-29): IPv4 200/200
+    requests named `k8sora/server` and `k8sora/client` on both nodes; IPv4
+    to an AF_INET6 `[::]` listener (v4-mapped) 200/200 exported and named
+    (reported, not gated); IPv6 0/200 (known gap). A new pod's first
+    traffic is exported without its own workload name until the agent's pod
+    watch has its IP: in a run that sent from the client pod as soon as it
+    started, its first 16 of 200 requests (about 0.7 s) on both nodes
+    carried no `dst_workload`; the job waits 10 s (`SETTLE_SECS`) before
+    sending, so it scores steady-state attribution, not that lag. Not
+    covered: other CNIs, kube-proxy modes, real cloud node images, API
+    scale.
 - CI coverage:
-  - Multi-kernel coverage is a smoke layer, not complete feature validation.
+  - Multi-kernel coverage is a load-and-capture smoke layer on upstream
+    kernels (5.4 and 5.10, below the 5.12 floor, must be refused; 5.14,
+    5.15, 6.1 and 6.8 must load and capture one known HTTP/1.1 request),
+    not complete feature
+    validation. Its 5.14 leg is upstream mainline, not RHEL 9. Each leg
+    boots the Ubuntu mainline image together with its modules package:
+    virtme-ng mounts the host rootfs over 9p, and 9p, 9pnet_virtio and
+    overlayfs are modules in those configs. Until 2026-11-28 the job
+    fetched the image alone, so every leg panicked at boot ("VFS: Unable
+    to mount root fs") and the smoke never ran. On the build VM
+    (2026-11-28) 5.4 and 5.10 refused to start and 5.14, 5.15, 6.1 and
+    6.8 loaded and captured (see "Linux kernel support" above), and every
+    leg passes in CI (2026-11-29; under TCG the guest may run the script on
+    the console, so the verdict is the script's exit status, written to a
+    `--rwdir`).
+  - The scope, sampling, overlay and kernel-matrix suites run in the lab
+    gate only (see "The lab gate"), not in any workflow.
+
+## The lab gate
+
+The kernel-level evidence (the scope rules, sampling, overlay and TLS copy
+rules, the `scope_attach` program matrix, and every oracle on each supported
+kernel) comes from lab VMs, not CI: GitHub runners have one kernel and no
+RHEL. `tests/lab/gate.sh` defines the gate. Run inside a provisioned lab VM
+(`tests/lab/provision.sh`) from a source checkout, it builds or takes the
+artifacts (`-b`), then runs each suite alone with a timeout:
+
+| Suite | What runs |
+|---|---|
+| `matrix` | `scope_attach --ignored` (every program through the verifier, scope and hold rules, TLS copies, Go TLS reads, overlay copy-up) |
+| `unit` | the agent's unit tests, release build |
+| `http`, `modes`, `tls`, `protocols`, `messaging` | `run.sh`, `run_modes.sh`, `run_tls.sh`, `run_protocols.sh`, `run_messaging.sh` (as in CI, at gate sizes) |
+| `sampling` | `run_sampling.sh` (`pid_filter`, pre-accept hold, `connection_sample`, `head_only`, `cgroup_filter`) |
+| `lab` | `scope_lab.py all` (the socket and packet scope tests) |
+| `overlay` | `run_overlay.sh` (TLS probes through overlayfs copies) |
+| `scope` | `run_scope.sh` with no scenario: this host's whole set (`SCENARIOS_V2` with cgroup2, `SCENARIOS_V1` on a cgroup v1 host such as RHEL 8; `run_scope.sh OUT --list` prints it), k3s scenarios included |
+
+`e2e_host`, `e2e_compose` and `integration` run only when named. A suite
+passes only when it exits 0, prints no `SKIP` for a case the gate requires
+on that kernel, and leaves nothing behind (agents, netns, containers, bpffs
+pins, k3s); a dirty VM stops the gate. Required `scope_attach` cases
+(`SCOPE_ATTACH_REQUIRE`): `ktls_rewrite` and `relisten` always, `dedup` on
+upstream 5.15 and later or RHEL 9, `vrf` where the vrf module exists; any other skip prints
+`SKIP <case>` and is listed in the result. A `scope_lab.py` test that ends
+PARTIAL fails unless `ALLOW_PARTIAL` names it, and a suite not run fails
+the gate unless `ALLOW_SKIP` names it. Nothing is retried. The gate exits
+non-zero unless every suite passed, and writes `OUT/summary.md`. A summary
+is a gate result only when the artifacts were built (`-b`) from the same
+clean commit the scripts run from (`ART/BUILT_FROM`; `GATE_SHA` names the
+commit of a source archive without `.git`); otherwise it is marked NOT A
+GATE RESULT and the gate fails.
+
+Results are committed as `docs/gate-results/<sha>-<kernel>.md`, one file per
+VM (`docs/gate-results/README.md`). The gate kernels are upstream 7.0, 6.8
+and 5.15 and Rocky Linux 9.8 (5.14) and 8.10 (4.18). Every dated lab result
+in this document before this script existed was a manual run of the same
+suites whose logs were not committed; those claims cannot be re-verified
+from the repository until a gate result for them is committed. The first
+gate results are for be239c2 on all five kernels (2026-11-28).
 
 ## Not Done
 
 - IPv6 capture
-- Kubernetes identity validated on a real cluster (and for IPv6 pods)
+- Kubernetes identity validated on a production cluster (beyond kind), and
+  for IPv6 pods
 - Broad TLS library support beyond the current OpenSSL and partial Go paths
-- Full runtime hot-reload for all tunable settings
+- Full runtime hot-reload for all tunable settings (a SIGHUP reload that
+  changes a setting it does not apply is rejected, naming it)
 - Complete connection-state cleanup on process exit
 - Tamper-evident audit logging
 - Production-grade Kubernetes hardening and policy guidance

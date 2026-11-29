@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Lab tests for the cgroup_skb capture's scope rules on a real kernel
-# (DESIGN §10), pass/fail on what leaves the node. Every run has every sink
+# (ADR-014), pass/fail on what leaves the node. Every run has every sink
 # on: the event export, the raw dump, the PII audit log, --log-events at
 # debug level, /metrics and /debug/state. score_scope.py scores each run.
 #
@@ -39,7 +39,11 @@
 #   On a cgroup v1 host (RHEL 8) k3s is not run: each k8s_* scenario instead
 #   asserts its scope config is refused (pod_filter needs host cgroup2)
 #
-# Usage: sudo tests/oracle/run_scope.sh OUT scenario...
+# Usage: sudo tests/oracle/run_scope.sh OUT [scenario...]
+# With no scenario, runs the gate set for this host: SCENARIOS_V2 where
+# cgroup2 is mounted at /sys/fs/cgroup, SCENARIOS_V1 on a cgroup v1 host
+# (RHEL 8). `run_scope.sh OUT --list` prints that set. tests/lab/gate.sh
+# runs it with no scenario.
 # Env: AGENT (agent binary), PY (python3 3.7+ with a shared libssl; default
 # the first new enough), GO_TLS (a
 # built scope_go_tls), KTLS_DRV (dir with ktls_drv64 / ktls_drv32),
@@ -67,6 +71,22 @@ TRAFFIC="$PY -I $HERE/scope_traffic.py"
 METRICS=127.0.0.1:31990 # in this oracle's 31xxx range: another oracle may hold 39xxx
 CGR=/sys/fs/cgroup
 [[ $(stat -fc %T $CGR) == cgroup2fs ]] || CGR=
+# The gate's scenario sets. On a cgroup v1 host (RHEL 8) the cgroup selector
+# is refused, so the scenarios that need it are replaced by refuse_cgroup,
+# and k8s asserts each pod scope config is refused instead of starting k3s.
+SCENARIOS_V2="t2 tls_full tls_pid tls_cgroup tls_cgroup_nolo tls_sample tls_head netcls_start netcls_run coexist tuples ktls_full ktls_scoped ktls_head k8s"
+SCENARIOS_V1="tls_full tls_pid tls_sample tls_head coexist tuples ktls_full ktls_scoped ktls_head refuse_cgroup k8s"
+if [[ $# -eq 0 || ${1:-} == --list ]]; then
+  if [[ -n $CGR ]]; then DEFAULT=$SCENARIOS_V2; else DEFAULT=$SCENARIOS_V1; fi
+  [[ ${1:-} == --list ]] && { echo "$DEFAULT"; exit 0; }
+  # The gate set uses all three helpers: a missing one would fail a
+  # scenario late and obscurely, so refuse up front.
+  for need in GO_TLS KTLS_DRV FOREIGN_OBJ; do
+    [[ -n ${!need} ]] || { echo "FAIL: $need is not set (see Env above)" >&2; exit 1; }
+  done
+  # shellcheck disable=SC2086 # a word list
+  set -- $DEFAULT
+fi
 mkdir -p "$OUT"
 export NO_COLOR=1
 PIDS=""
@@ -353,7 +373,7 @@ run_tls_scoped() {
   touch "$d/go"
   # OSEL's own sockets are in scope: its calls carry their address, also
   # where the library attaches the kTLS ULP without keys (OpenSSL 3.0 does on
-  # every socket BIO). Go TLS never carries one (DESIGN §3.5).
+  # every socket BIO). Go TLS never carries one (ADR-014).
   local checks=(recall:OSEL:0.98 recall:GSEL:0.98 reads:GSEL:0.98 truth:ON none:ON truth:PS none:PS
                 recall:PR:0.98 noaddr:PR addr:OSEL:0.95 noaddr:GSEL)
   # Loopback off: the same plaintext, but no socket gets a verdict, so no
@@ -385,7 +405,7 @@ run_tls_mode() {
   tls_client "$d" 31121 OS 200
   bg env GO=$d/go EVERY=5 GAP=0.02 $TRAFFIC client 31021 HP 200 "$d/HP.truth.jsonl"
   if [[ $1 == sample ]]; then
-    # 0.99: sample_rate = 1.0 is full mode (DESIGN §3.4)
+    # 0.99: sample_rate = 1.0 is full mode (ADR-014)
     conf "$d" "$T10_LO"$'\nsampling_mode = "connection_sample"\nsample_rate = 0.99'
   else
     conf "$d" "$T10_LO"$'\nsampling_mode = "head_only"\nhead_only_bytes = 1048576'

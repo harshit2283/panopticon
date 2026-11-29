@@ -26,8 +26,13 @@
 //! Any runtime publication failure is a fatal capture stop: the kernel is
 //! disarmed on every capture path, the current pipeline is revoked, and
 //! only then is the stop logged. If disarming fails, [`run`] returns an
-//! error and the agent exits (its programs are never pinned, so they
-//! detach with it).
+//! error and the agent exits. From 5.7 its programs are attached through
+//! bpf_links and detach with it. Below 5.7 (RHEL 8's legacy
+//! `BPF_PROG_ATTACH`) the cgroup programs stay attached and keep
+//! capturing, still armed, into rings that nothing reads (no map is
+//! pinned, so nothing captured then can be read later). The cost is
+//! per-packet CPU until the next start removes them
+//! (scope_loader.rs `remove_stale_legacy`).
 //!
 //! The publisher task ending any other way (a panic, an error, or its
 //! channel closing while the agent runs) is also a fatal stop, run by

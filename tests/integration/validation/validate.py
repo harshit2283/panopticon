@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
 """Validate agent JSONL output from integration tests.
 
-Checks:
-1. Protocol coverage (HTTP, MySQL, PostgreSQL, Redis, plus Kafka/DNS if present)
-2. L7 message completeness (methods, paths, status codes)
-3. PII detection (email, SSN, credit card)
-4. Transport/context fields (addresses, ports, PID, TLS library)
-5. Event count and latency measurements
+A smoke check without ground truth: it proves each protocol is captured
+and parsed and that no planted PII value leaves in the default (redacted)
+mode, not recall or field accuracy (the oracles in tests/oracle/ measure
+those against ground truth).
+
+Checks (each a failure):
+1. Protocol coverage (HTTP, MySQL, PostgreSQL, Redis, plus Kafka if its
+   traffic ran)
+2. L7 message completeness: at most 1% of the test's HTTP records (plaintext
+   to nginx, TEST_HTTP_PORTS) without a method or path (MAX_INCOMPLETE)
+3. PII: Email and SSN detected (the traffic carries both), and none of the
+   planted raw values (PLANTED) anywhere in the export
+4. Transport/context fields (addresses, ports)
+5. Event count
 """
 
 import json
@@ -29,6 +37,15 @@ def load_events(path: str) -> list:
                         file=sys.stderr,
                     )
     return events
+
+
+# Raw PII values the traffic generators and nginx.conf send: none may reach
+# the export in the default redacted mode.
+PLANTED = ("alice.johnson@example.com", "bob.smith@company.org", "charlie@secret.internal",
+           "john@example.com", "jane.smith@company.org", "123-45-6789", "987-65-4321")
+MAX_INCOMPLETE = 0.01
+# nginx in docker-compose.yml: HTTP/1.1 on 80, h2c on 8080 (traffic/http_traffic.py).
+TEST_HTTP_PORTS = {80, 8080}
 
 
 def validate(events_path: str) -> bool:
@@ -74,7 +91,20 @@ def validate(events_path: str) -> bool:
     # ── 2. L7 completeness ───────────────────────────────────────────
     print("\nL7 message completeness:")
 
-    http_events = [e for e in events if e.get("protocol", "").lower() in ("http1", "http2")]
+    # The agent runs on the host network and captures every process on the
+    # runner, the runner's own HTTPS (Go TLS, often joined mid-connection,
+    # so closed-set values only) included. Completeness is scored on this
+    # test's traffic: plaintext HTTP to nginx (TEST_HTTP_PORTS).
+    all_http = [e for e in events if e.get("protocol", "").lower() in ("http1", "http2")]
+    http_events = [
+        e for e in all_http
+        if not e.get("tls_library")
+        and TEST_HTTP_PORTS & {e.get("src_port"), e.get("dst_port")}
+    ]
+    if len(all_http) != len(http_events):
+        print(f"  ({len(all_http) - len(http_events)} HTTP records of other traffic on the host not scored)")
+    if not http_events:
+        errors.append("FAIL: no HTTP records of the test traffic (nginx ports 80, 8080)")
     http_with_method = [e for e in http_events if e.get("method")]
     http_with_path = [e for e in http_events if e.get("path")]
     http_with_status = [e for e in http_events if e.get("status")]
@@ -86,12 +116,12 @@ def validate(events_path: str) -> bool:
 
     if http_events:
         missing_method = [e for e in http_events if not e.get("method")]
-        if len(missing_method) > len(http_events) * 0.5:
+        if len(missing_method) > len(http_events) * MAX_INCOMPLETE:
             errors.append(
                 f"FAIL: {len(missing_method)}/{len(http_events)} HTTP events missing method"
             )
         missing_path = [e for e in http_events if not e.get("path")]
-        if len(missing_path) > len(http_events) * 0.5:
+        if len(missing_path) > len(http_events) * MAX_INCOMPLETE:
             errors.append(
                 f"FAIL: {len(missing_path)}/{len(http_events)} HTTP events missing path"
             )
@@ -152,11 +182,17 @@ def validate(events_path: str) -> bool:
         )
 
         if not email_found:
-            warnings.append("WARN: No email PII detected in any payload")
+            errors.append("FAIL: No email PII detected in any payload")
         if not ssn_found:
-            warnings.append("WARN: No SSN PII detected in any payload")
+            errors.append("FAIL: No SSN PII detected in any payload")
     else:
-        warnings.append("WARN: No PII detected in any events")
+        errors.append("FAIL: No PII detected in any events")
+    raw = open(events_path, encoding="utf-8", errors="replace").read()
+    leaked = [v for v in PLANTED if v in raw]
+    if leaked:
+        errors.append(f"FAIL: raw PII values in the export (redacted mode): {leaked}")
+    else:
+        print(f"  OK: none of the {len(PLANTED)} planted raw PII values in the export")
 
     # ── 4. Transport/context fields ──────────────────────────────────
     print("\nTransport/context fields:")

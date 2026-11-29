@@ -2,8 +2,7 @@
 //!
 //! Tracks process creation (`sched_process_exec`) and termination
 //! (`sched_process_exit`). Emits `ProcessEvent` records to the
-//! `PROCESS_EVENTS` RingBuf and maintains the `PID_CGROUP_MAP` for
-//! container identity resolution.
+//! `PROCESS_EVENTS` RingBuf.
 
 use aya_ebpf::{
     EbpfContext,
@@ -17,8 +16,8 @@ use aya_ebpf::{
 use panopticon_common::{EventType, MAX_COMM_SIZE, ProcessEvent};
 
 use crate::maps::{
-    PID_CANDIDATES, PID_CGROUP_MAP, PID_EXITED, PID_EXITED_LOST, PID_FILTER, PROC_EPOCH,
-    PROCESS_EVENTS, TLS_CALL, TLS_SCRATCH,
+    PID_CANDIDATES, PID_EXITED, PID_EXITED_LOST, PID_FILTER, PROC_EPOCH, PROCESS_EVENTS, TLS_CALL,
+    TLS_SCRATCH,
 };
 
 // ── Process Exec ───────────────────────────────────────────────────────────
@@ -26,7 +25,6 @@ use crate::maps::{
 /// Fires on `sched:sched_process_exec` — a new process image is loaded.
 ///
 /// Reads the new comm (command name) and emits a `ProcessExec` event.
-/// Also stores the PID → cgroup mapping for container correlation.
 #[tracepoint]
 pub fn sched_process_exec(ctx: TracePointContext) {
     let _ = try_sched_process_exec(&ctx);
@@ -74,12 +72,6 @@ fn try_sched_process_exec(_ctx: &TracePointContext) -> Result<(), ()> {
     }
 
     entry.submit(0);
-
-    // Store PID → cgroup mapping for container identity (kernel 4.18+; the
-    // agent's floor is 5.8).
-    // SAFETY: helper takes no arguments and only reads the current task.
-    let cgroup_id: u64 = unsafe { aya_ebpf::helpers::bpf_get_current_cgroup_id() };
-    let _ = PID_CGROUP_MAP.insert(pid, cgroup_id, 0);
 
     Ok(())
 }
@@ -151,9 +143,6 @@ fn try_sched_process_exit(ctx: &TracePointContext) -> Result<(), ()> {
     }
 
     entry.submit(0);
-
-    // Cleanup: remove PID from tracking maps
-    let _ = PID_CGROUP_MAP.remove(pid);
 
     Ok(())
 }

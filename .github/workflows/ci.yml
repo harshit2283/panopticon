@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_call: # release.yml runs it on the tagged commit
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,21 +15,26 @@ env:
   BPF_LINKER_VERSION: 0.10.3
   COVERAGE_MIN_LINES: "74"
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     name: Build & Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set below
         with:
           toolchain: ${{ env.BPF_TOOLCHAIN }}
           components: rust-src, rustfmt
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set below
         with:
           toolchain: "1.93.0"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install system dependencies
         run: |
@@ -40,12 +46,12 @@ jobs:
         run: cargo +${{ env.BPF_TOOLCHAIN }} fmt --all -- --check
 
       - name: Clippy (common + xtask)
-        run: cargo clippy -p panopticon-common -p xtask -- -D warnings
+        run: cargo clippy -p panopticon-common -p xtask --all-targets -- -D warnings
 
       - name: Clippy (agent)
         env:
           AYA_BUILD_SKIP: "1"
-        run: cargo clippy -p panopticon-agent -- -D warnings
+        run: cargo clippy -p panopticon-agent --all-targets -- -D warnings
 
       - name: Tests (common)
         run: cargo test -p panopticon-common
@@ -58,20 +64,62 @@ jobs:
           AYA_BUILD_SKIP: "1"
         run: cargo test -p panopticon-agent
 
+  scorer-self-tests:
+    # Negative controls for the oracle scorers: each scorer must fail on a
+    # fixture where its claim is false. No agent, no root.
+    name: Oracle scorer self-tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run every tests/oracle/test_*.py
+        run: |
+          set -e
+          for t in tests/oracle/test_*.py tests/load/test_*.py tests/k8s/test_*.py; do
+            [ -e "$t" ] || continue
+            echo "== $t"; python3 -I "$t"
+          done
+
+  fuzz:
+    # Every parser and the protocol detector under libFuzzer on each change,
+    # so the fuzzing claim stays about the current parsers. Short runs: a
+    # regression smoke, not a campaign (docs/BENCHMARKS.md records those).
+    name: Fuzz (parsers, detect; 120 s each)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set below
+        with:
+          toolchain: ${{ env.BPF_TOOLCHAIN }}
+      - name: Install cargo-fuzz
+        run: cargo +${{ env.BPF_TOOLCHAIN }} install cargo-fuzz --locked --version 0.13.2
+      - name: Fuzz each target
+        working-directory: fuzz
+        run: |
+          set -e
+          for t in parsers detect; do
+            cargo +${{ env.BPF_TOOLCHAIN }} fuzz run "$t" -- -max_total_time=120 -rss_limit_mb=4096
+          done
+
   build-ebpf:
     name: Build eBPF
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set below
         with:
           toolchain: ${{ env.BPF_TOOLCHAIN }}
           components: rust-src
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set below
         with:
           toolchain: "1.93.0"
           components: rust-src
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install eBPF dependencies
         run: |
@@ -92,12 +140,14 @@ jobs:
     name: Coverage
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set below
         with:
           toolchain: "1.93.0"
           components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install system dependencies
         run: |
@@ -139,15 +189,17 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set below
         with:
           toolchain: ${{ env.BPF_TOOLCHAIN }}
           components: rust-src
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set below
         with:
           toolchain: "1.93.0"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install system dependencies
         run: |
@@ -171,12 +223,14 @@ jobs:
     name: macOS check
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set below
         with:
           toolchain: "1.93.0"
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check + test common
         run: cargo check -p panopticon-common && cargo test -p panopticon-common
@@ -191,8 +245,10 @@ jobs:
     name: Helm chart
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
       - name: Lint
         run: helm lint helm/panopticon
       - name: Render (fails if the chart does not render)
