@@ -92,6 +92,12 @@ pub const FLAG_REUSED: u8 = 1 << 7;
 /// Flags a child's ESTABLISHED reset keeps.
 pub const FLAGS_STICKY: u8 = FLAG_KTLS | FLAG_REPAIRED | FLAG_REUSED;
 
+/// Ancestor levels the kernel checks against `CGROUP_ALLOW` (sock_capture.rs
+/// `sk_cgroup_selected`, `current_cgroup_selected`): 1 to 16 below the
+/// cgroup2 root. A selected cgroup deeper than that never matches, and the
+/// root (level 0) is refused by the selector itself.
+pub const CGROUP_LEVELS: i32 = 16;
+
 pub const VERDICT_IN: u8 = 1;
 pub const VERDICT_OUT_PID: u8 = 2;
 pub const VERDICT_OUT_CGROUP: u8 = 3;

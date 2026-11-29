@@ -35,7 +35,7 @@ Panopticon must capture application-layer data from TLS-encrypted connections fo
 | GnuTLS | Some Linux apps | ❌ Not implemented |
 | Go crypto/tls | Microservices | ⚠️ Register ABI only |
 | Rust native | Growing adoption | ❌ Not implemented |
-| Node.js (OpenSSL) | V8-based | ✅ Via OpenSSL hooks |
+| Node.js (OpenSSL) | V8-based | ⚠️ Only a build linked against a shared `libssl` (some distro packages). Official nodejs.org builds link OpenSSL into the `node` binary and are not hooked (verified with v22.12.0: no record from either end) |
 | Python (OpenSSL) | CPython/PyPy | ✅ Via OpenSSL hooks |
 
 ### Go TLS ABI Complexity

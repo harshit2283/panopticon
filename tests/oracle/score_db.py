@@ -2,9 +2,11 @@
 
 Per truth operation (matched by its `tok_<id>_` token in the agent record's
 path / payload / request body):
-  recall, duplicates, command-verb accuracy, error-flag accuracy,
+  recall, duplicates, command-verb accuracy, error-flag accuracy (over
+  every matching record, each view),
   recall by transport ("via": simple / extended / pipeline / text),
-  PII visibility: operations that sent PII whose agent record has a PII finding,
+  PII visibility: operations found that sent PII whose agent records (each
+  view) carry a PII finding,
   leaks: raw PII values present anywhere in the export, and the server
   password (env ORACLE_PASSWORD, if set: Redis sends it in AUTH) anywhere in it.
 
@@ -13,7 +15,8 @@ when client and server both run on the node (run_protocols.sh). A record
 carries no socket identity, so an operation counts as seen in every view
 only when exactly VIEWS records with its verb match it; with MIN_RECALL,
 that per-view recall must reach it too, so one socket's view failing fails
-the run.
+the run. With MIN_RECALL, error-flag accuracy and PII visibility must reach
+it too. `test_score_fields.py` checks these gates.
 
 Usage: score_db.py TRUTH AGENT_JSONL [MIN_RECALL [VIEWS]]
 """
@@ -44,7 +47,7 @@ n = len(truth)
 found = [k for k in truth if seen[k]]
 dups = [k for k in found if len(seen[k]) > 1]
 verb_ok = [k for k in found if (seen[k][0].get("method") or "").upper() == truth[k]["verb"]]
-err_ok = [k for k in found if ((seen[k][0].get("status") or 0) != 0) == truth[k]["error"]]
+err_ok = [k for k in found if all(((e.get("status") or 0) != 0) == truth[k]["error"] for e in seen[k])]
 print(f"{proto}: truth={n} recall={len(found)/n:.1%} ({len(found)}/{n}) duplicates={len(dups)}")
 print(f"  verb accuracy={len(verb_ok)/max(len(found),1):.1%}  "
       f"error-flag accuracy={len(err_ok)/max(len(found),1):.1%}")
@@ -72,11 +75,11 @@ for k, t in truth.items():
     by_verb[key][0] += bool(seen[k])
 print("  recall by operation:", {v: f"{a}/{b}" for v, (a, b) in sorted(by_verb.items())})
 
-with_pii = [k for k in truth if truth[k]["pii"]]
-pii_seen = [k for k in with_pii if any((e.get("pii") or {}).get("entities") for e in seen[k])]
+with_pii = [k for k in found if truth[k]["pii"]]
+pii_seen = [k for k in with_pii if all((e.get("pii") or {}).get("entities") for e in seen[k])]
 export_text = open(sys.argv[2]).read()
-leaks = [v for k in with_pii for v in truth[k]["pii"] if v in export_text]
-print(f"  PII visibility: flagged in {len(pii_seen)}/{len(with_pii)} operations that sent PII; "
+leaks = [v for k in truth for v in truth[k]["pii"] if v in export_text]
+print(f"  PII visibility: flagged (in every record) in {len(pii_seen)}/{len(with_pii)} operations found that sent PII; "
       f"raw PII values in export: {len(leaks)}")
 pii_by_via = collections.defaultdict(lambda: [0, 0])
 for k in with_pii:
@@ -94,3 +97,7 @@ if len(sys.argv) > 3 and len(found) / n < float(sys.argv[3]):
 if len(sys.argv) > 3 and len(whole) / n < float(sys.argv[3]):
     sys.exit(f"per-view recall {len(whole)/n:.1%} ({views} view(s)) below required "
              f"{float(sys.argv[3]):.1%}")
+if len(sys.argv) > 3 and found and len(err_ok) / len(found) < float(sys.argv[3]):
+    sys.exit(f"error-flag accuracy {len(err_ok)/len(found):.1%} below required {float(sys.argv[3]):.1%}")
+if len(sys.argv) > 3 and with_pii and len(pii_seen) / len(with_pii) < float(sys.argv[3]):
+    sys.exit(f"PII visibility {len(pii_seen)}/{len(with_pii)} below required {float(sys.argv[3]):.1%}")

@@ -28,13 +28,22 @@
 # the leg's settings below (no --config at all when that leaves it empty).
 # score_mq.py reads the Kafka body cap (max_body_bytes) from it, so Fetch
 # records proven past that cap (see its docstring) are reported as "past
-# body cap" rather than lost, but only when the leg's saved /metrics shows
-# no loss (ring drops, reorder gaps, truncated captures, parser errors,
-# channel / export / rate-limit drops all zero: score_mq.py --metrics);
-# otherwise, or where the place past the cap is not proven, a missing
+# body cap" rather than lost: by size (the pads before a record in the cut
+# response alone reach the cap), whatever the loss counters say, or as the
+# record after the cut response's last one only when the leg's saved
+# /metrics shows no loss (ring drops, reorder gaps, truncated captures,
+# parser errors, channel / export / rate-limit / panic drops, worker and
+# reader restarts, parser state drops all zero: score_mq.py
+# --metrics; node-wide counters, which other traffic on the node moves
+# too); otherwise, or where the place past the cap is not proven, a missing
 # record counts as lost. mq_oracle.py keeps every Fetch response below the
 # cap except in its held cut phase, whose cut it builds in one partition
-# (its docstring), so a run's result does not hang on the VM's timing.
+# with records padded so that, at the default max_body_bytes (4096), the
+# size proof covers every record past it (its docstring), so a run's
+# result hangs neither on the VM's timing nor on other traffic on the node.
+# At another cap a record the pads do not prove falls to the counter-gated
+# rule, which with other traffic on the node counts it as lost (fails
+# safe).
 # Every leg runs at the config as given, on every kernel: AMQP and Kafka
 # connections capture whole packets by default (raise_packet_cap,
 # USER-GUIDE.md §4.2), whatever max_packet_bytes is.
@@ -210,7 +219,9 @@ except Exception as e:
 open(out, "w").write(text)
 names = ["capture_truncated_total", "kernel_ringbuf_drops_total", "events_dropped_total",
          "tcp_reorder_gaps_total", "tcp_segments_ignored_total", "drops_parser_error_total",
-         "drops_channel_full_total", "drops_export_full_total", "drops_rate_limit_total"]
+         "drops_channel_full_total", "drops_export_full_total", "drops_rate_limit_total",
+         "drops_panic_total", "worker_restarts_total", "reader_restarts_total",
+         "parser_state_drops_total", "parser_oversized_messages_total"]
 total = dict.fromkeys(names, 0)
 for line in text.splitlines():
     m = re.match(r"panopticon_(\w+?)(?:\{.*\})? (\S+)$", line)
@@ -247,7 +258,7 @@ for proto in $PROTOS; do
   stop_bounded "$AP" || status=1; AP=
   leg=0
   "$PY" -I "$HERE/score_mq.py" "$OUT/$proto-truth.jsonl" "$OUT/$proto-agent.jsonl" \
-    "$MIN_RECALL" --agent-config "$cfg" --metrics "$OUT/$proto-metrics.txt" || leg=1
+    "$MIN_RECALL" --agent-config "$cfg" --metrics "$OUT/$proto-metrics.txt" --views 2 || leg=1
   echo "$counters"
   [[ $leg == 0 ]] || status=1
   summary+=("$proto $([[ $leg == 0 ]] && echo pass || echo FAIL):${counters#*counters:}")

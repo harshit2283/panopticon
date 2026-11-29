@@ -73,8 +73,10 @@ resources:
     memory: 512Mi
 
 # Loading eBPF and attaching uprobes into other containers needs broad kernel
-# privileges. `privileged: true` is the compatible default. On kernels >= 5.8
-# you can instead drop privileged and grant only:
+# privileges. `privileged: true` is the compatible default. On every kernel
+# the agent runs on (upstream 5.12+, RHEL 8/9; all have CAP_BPF) you can
+# instead drop privileged and grant only the list below (docs/DEPLOYMENT.md
+# §1 and §6; this reduced profile is not validated: no test runs it):
 #   capabilities: { add: [BPF, PERFMON, NET_ADMIN, SYS_PTRACE, SYS_RESOURCE, SYS_ADMIN] }
 #   seccompProfile: { type: Unconfined }
 #   appArmorProfile: { type: Unconfined }
@@ -102,7 +104,7 @@ updateStrategy:
 # Kubernetes-aware identity: the agent lists and watches Pods and Services
 # cluster-wide so the service graph and exports name endpoints
 # `namespace/workload` (e.g. `payments/checkout`) instead of IPs. Enabling it
-# grants get/list/watch on pods and services (ClusterRole, when rbac.create)
+# grants list/watch on pods and services (ClusterRole, when rbac.create)
 # and mounts the service account token. Disabled: no API access, no token,
 # endpoints keep DNS/IP names. Tune it with a [kubernetes] section in
 # agent.config (relist_interval_secs, watch).

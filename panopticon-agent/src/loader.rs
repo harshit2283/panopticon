@@ -1,4 +1,3 @@
-use std::ffi::OsStr;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -81,31 +80,6 @@ pub fn ring_shard_count() -> usize {
     (cpus / 4).clamp(1, DATA_RING_SHARDS).next_power_of_two()
 }
 
-fn pinned_map_names() -> impl Iterator<Item = &'static str> {
-    PINNED_MAP_NAMES.into_iter().chain(DATA_RING_NAMES)
-}
-
-/// Never a capture-scope map (SOCK_STATE, CGROUP_ALLOW, SCOPE_DROPS, the
-/// pid_filter maps and the pre-accept hold's PENDING, PENDING_CTL,
-/// PENDING_LISTENERS and HOLD_PROG): their contents are only valid for the run that wrote
-/// them. CONFIG is pinned, so its scope words are rewritten at every start.
-///
-/// Never per-call TLS state either (TLS_SCRATCH, TLS_CALL, GO_READ_CALLS,
-/// PROC_EPOCH, GO_GUARD_CALLS): owner-only maps whose entries belong to
-/// this run's probes. Nor CONN_CAP (and its counters): its entries are
-/// the raises of this run's pipelines.
-const PINNED_MAP_NAMES: [&str; 9] = [
-    "DATA_EVENTS_PERF",
-    "PROCESS_EVENTS",
-    "CONN_MAP",
-    "PID_CGROUP_MAP",
-    "CONFIG",
-    "GO_ABI_MAP",
-    "PID_TO_CONN",
-    "IPV6_DROPS",
-    "EVENT_SCRATCH",
-];
-
 /// Detected kernel capabilities that determine which eBPF features are available.
 #[derive(Debug, Clone)]
 pub struct KernelCapabilities {
@@ -136,20 +110,11 @@ pub struct LoadedPrograms {
 /// Shared eBPF state for concurrent access between event loop and scanner.
 pub struct EbpfState {
     pub ebpf: Ebpf,
-    pub links: Vec<Box<dyn std::any::Any + Send>>,
-    /// The key of each attach of TLS uprobes
-    /// ([`crate::platform::proc_scanner::target_file_id`]): the file
-    /// examined (never a fresh stat of a workload path) with its whole
-    /// identity, ctime included, and the device and inode of the mapping.
-    /// A copy-up, a rewrite or a recycled inode number gives a new key and
-    /// attaches again. Never pruned: the links stay attached for the
-    /// agent's life, so forgetting a key attached it again (duplicate
-    /// probes) when a process mapped the file again. Where probe copies
-    /// cannot be told apart (no attach cookies), also the inode each
-    /// attach landed on.
-    pub attached_libs: crate::platform::proc_scanner::Attached,
-    /// Go binaries that attached no probe, and when to try them again.
-    pub go_retry: crate::platform::proc_scanner::GoRetry,
+    /// The links attached at load ([`LoadedPrograms::_links`]). TLS uprobe
+    /// links are not here: the TLS scanner keeps them per attach and
+    /// detaches them when they can no longer be used
+    /// ([`crate::platform::proc_scanner::TlsAttachState`]).
+    pub _links: Vec<Box<dyn std::any::Any + Send>>,
     /// [`LoadedPrograms::go_reads`].
     pub go_reads: bool,
 }
@@ -183,14 +148,14 @@ pub fn load_and_attach(
     pid_candidates: Option<Vec<scope_loader::Candidate>>,
     pods: &[crate::scope_select::SelectedPod],
 ) -> Result<LoadedPrograms> {
-    let mut ebpf = load_ebpf_bytes(config.map_pin_path.as_deref()).map_err(|e| {
+    let mut ebpf = load_ebpf_bytes().map_err(|e| {
         if caps.has_ringbuf {
             e
         } else {
             e.context(format!(
-                "kernel {}.{}.{} has no BPF ring buffer: the agent needs it and the 5.5+ \
-                 probe-read helpers (upstream 5.8+, or a distro kernel with them \
-                 backported, such as RHEL 8's 4.18)",
+                "kernel {}.{}.{} has no BPF ring buffer: the agent needs it, the 5.5+ \
+                 probe-read helpers and BPF atomic fetch instructions (upstream 5.12+, \
+                 or a distro kernel with them backported, such as RHEL 8's 4.18)",
                 caps.version.0, caps.version.1, caps.version.2
             ))
         }
@@ -329,8 +294,8 @@ pub fn sync_config_to_ebpf(
     caps: &KernelCapabilities,
 ) -> Result<()> {
     // pid_filter: the list first, then the switch. A failure stops the agent
-    // rather than capturing every process. A pinned map may still hold an
-    // earlier run's list, so it is emptied first.
+    // rather than capturing every process. Emptied first, whatever it holds
+    // (no map is pinned, so a new object's map starts empty).
     {
         let mut pids: aya::maps::HashMap<_, u32, u8> = aya::maps::HashMap::try_from(
             ebpf.map_mut("PID_FILTER")
@@ -378,13 +343,15 @@ pub fn sync_config_to_ebpf(
     cfg_map.set(CONFIG_CAPTURE_LOOPBACK, opts.capture_loopback as u64, 0)?;
     cfg_map.set(CONFIG_PID_CREATOR_RULE, opts.creator_rule as u64, 0)?;
     // Disarmed until scope_loader::arm, the last step of startup. Written
-    // explicitly: a pinned CONFIG map keeps an earlier run's value. The mode
+    // explicitly rather than relying on a new map's zero. The mode
     // above is set now, not at arming: capture hooks running with mode 0
     // would capture unscoped during startup.
     cfg_map.set(CONFIG_SCOPE_ARMED, 0, 0)?;
 
     Ok(())
 }
+
+pub use crate::platform::tls_links::{LinkIds, TlsLinks, detach_tls_links};
 
 // ── TLS Uprobe Attachment ─────────────────────────────────────────────────
 
@@ -401,12 +368,17 @@ pub fn sync_config_to_ebpf(
 /// landed on ([`crate::platform::proc_scanner::landed_inode`]), so that
 /// another mount of the same file is not attached again
 /// ([`crate::platform::proc_scanner::Attached::covers`]).
+///
+/// The attach's links and its open file come back with it, to be
+/// detached when the attach can no longer be used ([`detach_tls_links`],
+/// proc_scanner.rs `Attached::release_unused`); an attach that put no
+/// probe on (0) detaches what it did attach (a return probe without its
+/// entry) before returning.
 pub fn attach_tls_uprobes(
     ebpf: &mut Ebpf,
     target: &TlsTarget,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
     go_reads: bool,
-) -> crate::platform::proc_scanner::Attach {
+) -> crate::platform::proc_scanner::Attach<TlsLinks> {
     use std::os::fd::AsRawFd;
     let file = match crate::platform::proc_scanner::open_examined(target) {
         Ok(file) => file,
@@ -419,14 +391,29 @@ pub fn attach_tls_uprobes(
         library_path: format!("/proc/self/fd/{}", file.as_raw_fd()),
         ..target.clone()
     };
-    let probes = attach_tls_uprobes_to(ebpf, &pinned, links, go_reads);
+    // Before any probe goes on: the mount the file was opened through (the
+    // release rule finds it in the scan's mountinfo, whatever becomes of
+    // the target's process), and the code at every probe offset with the
+    // examined file's times (what tells a later rewrite).
+    let mnt = crate::platform::proc_scanner::fd_mount_id(&file);
+    let baseline = target
+        .file_key
+        .map(|(_, _, mtime, size, ctime)| (size, mtime, ctime));
+    let offsets = crate::platform::proc_scanner::probe_offsets(&target.tls_type);
+    // Kept with the links (proc_scanner.rs `Attached::release_unused`).
+    let kept = crate::platform::tls_links::KeptFile::new(file, baseline, &offsets);
+    let mut links = LinkIds::new();
+    let probes = attach_tls_uprobes_to(ebpf, &pinned, &mut links, go_reads);
+    if probes == 0 {
+        detach_tls_links(ebpf, TlsLinks { links, file: None });
+        return 0.into();
+    }
     let landed = match target.file_key {
         Some(key) if probes > 0 && probe_copies_all_emit() => {
-            crate::platform::proc_scanner::landed_inode(&file, key)
+            crate::platform::proc_scanner::landed_inode(&kept.file, key)
         }
         _ => None,
     };
-    drop(file); // the uprobes hold the inode now
     if probes > 0 {
         info!(
             pid = target.pid,
@@ -436,7 +423,15 @@ pub fn attach_tls_uprobes(
             "TLS uprobes attached"
         );
     }
-    crate::platform::proc_scanner::Attach { probes, landed }
+    crate::platform::proc_scanner::Attach {
+        probes,
+        landed,
+        mnt,
+        links: TlsLinks {
+            links,
+            file: Some(kept),
+        },
+    }
 }
 
 /// Whether every copy of a probe on one inode emits: this kernel cannot
@@ -461,7 +456,7 @@ fn restricted_kernel_scope(ebpf: &Ebpf) -> bool {
 fn attach_tls_uprobes_to(
     ebpf: &mut Ebpf,
     target: &TlsTarget,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
+    links: &mut LinkIds,
     go_reads: bool,
 ) -> usize {
     let mut attached = 0;
@@ -469,18 +464,17 @@ fn attach_tls_uprobes_to(
     // socket address (tls_probes.rs `ssl_write_ret`). The return probe goes
     // first: an entry without it would open calls nothing emits.
     let write_at_return = restricted_kernel_scope(ebpf);
-    let write_ret =
-        |ebpf: &mut Ebpf, offset: u64, links: &mut Vec<Box<dyn std::any::Any + Send>>| {
-            !write_at_return
-                || attach_uretprobe(
-                    ebpf,
-                    "ssl_write_ret",
-                    &target.library_path,
-                    offset,
-                    None,
-                    links,
-                )
-        };
+    let write_ret = |ebpf: &mut Ebpf, offset: u64, links: &mut LinkIds| {
+        !write_at_return
+            || attach_uretprobe(
+                ebpf,
+                "ssl_write_ret",
+                &target.library_path,
+                offset,
+                None,
+                links,
+            )
+    };
 
     match &target.tls_type {
         TlsType::OpenSsl {
@@ -625,9 +619,9 @@ fn attach_tls_uprobes_to(
 pub fn attach_tls_uprobes_on_state(
     state: &mut EbpfState,
     target: &TlsTarget,
-) -> crate::platform::proc_scanner::Attach {
+) -> crate::platform::proc_scanner::Attach<TlsLinks> {
     let go_reads = state.go_reads;
-    attach_tls_uprobes(&mut state.ebpf, target, &mut state.links, go_reads)
+    attach_tls_uprobes(&mut state.ebpf, target, go_reads)
 }
 
 /// Go TLS reads (go_read.rs): every RET probe of `readRecordOrCCS` and of
@@ -640,7 +634,7 @@ fn attach_go_read(
     ebpf: &mut Ebpf,
     path: &str,
     read: &crate::platform::proc_scanner::GoReadProbes,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
+    links: &mut LinkIds,
 ) -> usize {
     let mut attach_all = |prog: &str, offsets: &[u64]| {
         offsets
@@ -681,7 +675,7 @@ fn attach_go_guards(
     ebpf: &mut Ebpf,
     path: &str,
     b: &crate::platform::proc_scanner::GoWriteProbes,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
+    links: &mut LinkIds,
 ) -> Option<usize> {
     let mut rets = Vec::with_capacity(b.write_rets.len());
     for &off in &b.write_rets {
@@ -716,10 +710,10 @@ fn attach_go_guards(
         Ok(entry) => {
             let n = rets.len() + 2;
             for id in rets {
-                links.push(Box::new(id));
+                links.push(("go_tls_guard_ret".to_string(), id));
             }
-            links.push(Box::new(body));
-            links.push(Box::new(entry));
+            links.push(("go_tls_write_body".to_string(), body));
+            links.push(("go_tls_write_guarded".to_string(), entry));
             info!(path, probes = n, "Go TLS Write guarded");
             Some(n)
         }
@@ -776,7 +770,7 @@ fn attach_uprobe_once(
     prog: &str,
     path: &str,
     offset: u64,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
+    links: &mut LinkIds,
 ) -> bool {
     use std::sync::atomic::Ordering;
     if DEDUP_COPIES.load(Ordering::Relaxed) != 2 {
@@ -786,7 +780,7 @@ fn attach_uprobe_once(
             Ok(link) => {
                 DEDUP_COPIES.store(1, Ordering::Relaxed);
                 info!(prog = %dedup, path, offset, cookie, "uprobe attached");
-                links.push(Box::new(link));
+                links.push((dedup, link));
                 return true;
             }
             Err(CookieAttach::Unsupported(e)) => {
@@ -844,7 +838,7 @@ fn attach_uprobe(
     target_path: &str,
     offset: u64,
     pid: Option<i32>,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
+    links: &mut LinkIds,
 ) -> bool {
     match try_attach_uprobe(ebpf, prog_name, target_path, offset, pid) {
         Ok(link) => {
@@ -855,7 +849,7 @@ fn attach_uprobe(
                 pid = ?pid,
                 "uprobe attached"
             );
-            links.push(Box::new(link));
+            links.push((prog_name.to_string(), link));
             true
         }
         Err(e) => {
@@ -898,7 +892,7 @@ fn attach_uretprobe(
     target_path: &str,
     offset: u64,
     pid: Option<i32>,
-    links: &mut Vec<Box<dyn std::any::Any + Send>>,
+    links: &mut LinkIds,
 ) -> bool {
     match try_attach_uretprobe(ebpf, prog_name, target_path, offset, pid) {
         Ok(link) => {
@@ -908,7 +902,7 @@ fn attach_uretprobe(
                 offset,
                 "uretprobe attached"
             );
-            links.push(Box::new(link));
+            links.push((prog_name.to_string(), link));
             true
         }
         Err(e) => {
@@ -1018,7 +1012,7 @@ pub fn sum_per_cpu(map: &aya::maps::PerCpuArray<aya::maps::MapData, u64>, index:
 
 // ── Internal helpers ──────────────────────────────────────────────────────
 
-fn load_ebpf_bytes(map_pin_path: Option<&str>) -> Result<Ebpf> {
+fn load_ebpf_bytes() -> Result<Ebpf> {
     // aya-build writes the compiled eBPF ELF to OUT_DIR during cargo build.
     // include_bytes_aligned! embeds it into the agent binary.
     let bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/panopticon-ebpf"));
@@ -1034,99 +1028,7 @@ fn load_ebpf_bytes(map_pin_path: Option<&str>) -> Result<Ebpf> {
         loader.map_max_entries(name, if i < shards { shard_bytes } else { page });
     }
 
-    let ebpf = match map_pin_path {
-        Some(pin_path) => {
-            // Verify bpffs is mounted before attempting to pin
-            if !verify_bpffs_mounted(pin_path) {
-                warn!(
-                    path = pin_path,
-                    "bpffs not detected at pin path — map pinning may fail. \
-                     Ensure 'mount -t bpf bpf /sys/fs/bpf' is configured."
-                );
-            }
-
-            // Ensure dedicated pin directory exists
-            let pin_dir = normalize_pin_dir(pin_path);
-            std::fs::create_dir_all(&pin_dir).with_context(|| {
-                format!("Failed to create map pin directory: {}", pin_dir.display())
-            })?;
-
-            info!(
-                path = %pin_dir.display(),
-                "eBPF map pinning enabled — maps will persist across restarts"
-            );
-
-            for map_name in pinned_map_names() {
-                loader.map_pin_path(map_name, pin_dir.as_path());
-            }
-            loader.load(bytes)?
-        }
-        None => loader.load(bytes)?,
-    };
-
-    Ok(ebpf)
-}
-
-/// Check if bpffs is mounted at or above the given path.
-/// Parses /proc/mounts for a bpf filesystem mount.
-fn verify_bpffs_mounted(path: &str) -> bool {
-    parse_bpffs_mounted_from_content(path, "/proc/mounts")
-}
-
-/// Inner function: reads the mounts file and checks for bpf mount.
-/// Extracted so tests can use fixture content via `parse_bpffs_from_mounts_content`.
-fn parse_bpffs_mounted_from_content(path: &str, mounts_path: &str) -> bool {
-    if let Ok(mounts) = std::fs::read_to_string(mounts_path) {
-        return parse_bpffs_from_mounts_content(path, &mounts);
-    }
-    false
-}
-
-/// Parse /proc/mounts content to check if bpffs is mounted at or above `path`.
-fn parse_bpffs_from_mounts_content(path: &str, mounts_content: &str) -> bool {
-    for line in mounts_content.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 3 && parts[2] == "bpf" && path.starts_with(parts[1]) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Remove all pinned maps from the bpffs directory.
-/// Call on agent uninstall or when a clean restart is desired.
-#[allow(dead_code)]
-pub fn unpin_maps(pin_path: &str) -> Result<usize> {
-    let pin_dir = normalize_pin_dir(pin_path);
-    std::fs::read_dir(&pin_dir)
-        .with_context(|| format!("Failed to read pin directory: {}", pin_dir.display()))?;
-
-    let mut removed = 0;
-    for map_name in pinned_map_names() {
-        let path = pin_dir.join(map_name);
-        if path.exists() && std::fs::remove_file(&path).is_ok() {
-            removed += 1;
-        }
-    }
-
-    info!(
-        path = %pin_dir.display(),
-        maps_removed = removed,
-        "Unpinned eBPF maps"
-    );
-    Ok(removed)
-}
-
-fn normalize_pin_dir(pin_path: &str) -> std::path::PathBuf {
-    let base = std::path::Path::new(pin_path);
-    if base
-        .file_name()
-        .is_some_and(|name| name == OsStr::new("panopticon"))
-    {
-        base.to_path_buf()
-    } else {
-        base.join("panopticon")
-    }
+    Ok(loader.load(bytes)?)
 }
 
 /// Attach an fentry program; `false` (logged at debug) if the kernel lacks
@@ -1513,98 +1415,5 @@ CapPrm:\t00000000ffffffff
         let bitmask = 0u64; // no caps
         let missing = check_capabilities_with_bitmask(false, bitmask);
         assert_eq!(missing, vec!["CAP_SYS_ADMIN"]);
-    }
-
-    // ── Map pinning / bpffs tests ─────────────────────────────────────
-
-    #[test]
-    fn scope_maps_are_never_pinned() {
-        for m in [
-            "SOCK_STATE",
-            "CGROUP_ALLOW",
-            "SCOPE_DROPS",
-            "PID_FILTER",
-            "PID_CANDIDATES",
-            "PID_EXITED",
-            "PID_EXITED_LOST",
-            "TLS_SCRATCH",
-            "TLS_CALL",
-            "GO_READ_CALLS",
-            "PROC_EPOCH",
-            "PENDING",
-            "PENDING_CTL",
-            "PENDING_LISTENERS",
-            "HOLD_PROG",
-            "CONN_CAP",
-            "CONN_CAP_STATS",
-        ] {
-            assert!(!pinned_map_names().any(|n| n == m), "{m} is pinned");
-        }
-    }
-
-    #[test]
-    fn test_bpffs_mounted_with_bpf_entry() {
-        let mounts = "\
-sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
-proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
-bpf /sys/fs/bpf bpf rw,nosuid,nodev,noexec,relatime,mode=700 0 0
-tmpfs /run tmpfs rw,nosuid,nodev,size=1624628k,mode=755,inode64 0 0
-";
-        assert!(parse_bpffs_from_mounts_content(
-            "/sys/fs/bpf/panopticon",
-            mounts
-        ));
-    }
-
-    #[test]
-    fn test_bpffs_not_mounted() {
-        let mounts = "\
-sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
-proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
-tmpfs /run tmpfs rw,nosuid,nodev 0 0
-";
-        assert!(!parse_bpffs_from_mounts_content(
-            "/sys/fs/bpf/panopticon",
-            mounts
-        ));
-    }
-
-    #[test]
-    fn test_bpffs_wrong_mount_path() {
-        let mounts = "bpf /other/bpf bpf rw 0 0\n";
-        assert!(!parse_bpffs_from_mounts_content(
-            "/sys/fs/bpf/panopticon",
-            mounts
-        ));
-    }
-
-    #[test]
-    fn test_unpin_maps_on_temp_dir() {
-        let root = std::env::temp_dir().join("panopticon_test_unpin");
-        let dir = root.join("panopticon");
-        let _ = std::fs::create_dir_all(&dir);
-
-        // Create some test files
-        std::fs::write(dir.join("DATA_EVENTS_0"), b"fake").unwrap();
-        std::fs::write(dir.join("CONFIG"), b"fake").unwrap();
-        std::fs::write(dir.join("CONN_MAP"), b"fake").unwrap();
-
-        let removed = unpin_maps(root.to_str().unwrap()).unwrap();
-        assert_eq!(removed, 3);
-
-        // Pin directory should still exist but be empty.
-        let count = std::fs::read_dir(&dir).unwrap().count();
-        assert_eq!(count, 0);
-
-        let _ = std::fs::remove_dir(&dir);
-        let _ = std::fs::remove_dir(&root);
-    }
-
-    #[test]
-    fn test_normalize_pin_dir_suffix_behavior() {
-        let a = normalize_pin_dir("/sys/fs/bpf");
-        let b = normalize_pin_dir("/sys/fs/bpf/panopticon");
-        assert_eq!(a, std::path::Path::new("/sys/fs/bpf/panopticon"));
-        assert_eq!(b, std::path::Path::new("/sys/fs/bpf/panopticon"));
     }
 }

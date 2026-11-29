@@ -27,7 +27,7 @@ production-readiness.
 
 ## Host-Mode Prerequisites
 
-- Linux host with kernel 5.8+
+- Linux host with upstream kernel 5.12+ (validated 5.15+), or RHEL 8 / 9
 - `sudo` access with a primed non-interactive session (`sudo -v`)
 - Rust toolchain + Cargo
 - Nightly toolchain for eBPF build (`nightly-2026-02-17` by default)

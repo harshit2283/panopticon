@@ -163,6 +163,25 @@ impl Pod {
         format!("{}/{}", self.metadata.namespace, self.metadata.name)
     }
 
+    /// Whether the pod has addresses, all of them IPv6 (not indexed:
+    /// identity is IPv4-only).
+    pub fn is_ipv6_only(&self) -> bool {
+        let ips = self
+            .status
+            .pod_ips
+            .iter()
+            .map(|e| e.ip.as_str())
+            .chain(self.status.pod_ip.as_deref());
+        let mut any = false;
+        for ip in ips {
+            if ip.parse::<std::net::Ipv6Addr>().is_err() {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
+
     /// Whether the pod's IP has been released (finished pods).
     pub fn is_finished(&self) -> bool {
         matches!(

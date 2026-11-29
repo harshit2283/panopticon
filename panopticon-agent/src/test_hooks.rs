@@ -25,6 +25,9 @@ pub const AFTER_DNS_INSERT: &str = "after_dns_insert";
 pub const WORKER_HOLDING_RESOLVED: &str = "worker_holding_resolved";
 /// A ring reader, after it admitted an event, before the hand-off.
 pub const READER_AFTER_ADMISSION: &str = "reader_after_admission";
+/// A worker, as an event arrives, outside every `guarded` step (a panic
+/// point only: `arm_panic`).
+pub const WORKER_UNGUARDED: &str = "worker_unguarded";
 /// An OTLP connection's socket I/O (write, flush, shutdown), before the
 /// gate check (async: it stays pending, as on a socket with a full send
 /// buffer).
@@ -208,7 +211,33 @@ mod imp {
                 .retain(|(k, _)| *k != self.key);
         }
     }
+
+    static PANICS: Mutex<Vec<Key>> = Mutex::new(Vec::new());
+
+    /// Make the next thread that reaches `point` for `gate`'s pipeline
+    /// panic there (once): a bug outside every `guarded` step.
+    pub fn arm_panic(point: &'static str, gate: &IoGate) {
+        PANICS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key(point, gate));
+    }
+
+    pub fn panic_point(point: &'static str, gate: &IoGate) {
+        let armed = {
+            let mut p = PANICS.lock().unwrap_or_else(|e| e.into_inner());
+            let at = p.iter().position(|k| *k == key(point, gate));
+            at.map(|i| p.swap_remove(i)).is_some()
+        };
+        if armed {
+            panic!("test: injected panic at {point}");
+        }
+    }
 }
+
+#[cfg(not(any(test, feature = "scope-test-hooks")))]
+#[inline(always)]
+pub fn panic_point(_point: &'static str, _gate: &crate::io_gate::IoGate) {}
 
 #[cfg(not(any(test, feature = "scope-test-hooks")))]
 #[inline(always)]

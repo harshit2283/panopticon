@@ -23,7 +23,20 @@ status (Kafka error code, AMQP reply code, DNS rcode); for DNS the query
 type and answers (an IPv4 answer redacted to <IP_V4> by the PII policy
 counts as present); for batched Kafka produce whether every record of the
 batch is in the export; PII visibility; and leaks (raw PII values anywhere in
-the export). Exits non-zero below MIN_RECALL or on any leak.
+the export). With MIN_RECALL, exits non-zero on any leak, or when for any
+operation kind (each gated on its own, so a rare kind such as AMQP
+Basic.Return cannot hide behind the others):
+  - recall is below MIN_RECALL,
+  - method, path or status accuracy, over every matching record (each
+    view), is below MIN_RECALL,
+  - DNS: query-type or answer accuracy (every matching record) is below
+    MIN_RECALL,
+  - PII visibility (operations found that sent PII whose records all carry
+    a PII finding) is below MIN_RECALL;
+and when the client-sent Basic.Ack records are fewer than MIN_RECALL of
+VIEWS (--views, default 1) times the acks sent, or more than that product.
+`test_score_fields.py` checks these gates, `test_score_mq.py` the Kafka
+past-body-cap rule.
 
 Kafka Fetch and the body cap: the agent exports at most `max_body_bytes` of
 a Fetch response's record text (event_loop.rs `scan_with_body_cap`), and
@@ -67,14 +80,45 @@ partition (its docstring), so the strict rule does not fail runs on timing.
 Recall is found / (operations - past body cap); the past-cap count is
 printed beside it.
 
-That exclusion assumes the capture lost nothing: a record lost to the
-capture can look like one past the cut. It is made only when the leg's
-/metrics (`--metrics PATH`, the file run_messaging.sh saves) shows every
-loss counter at zero: kernel ring drops, TCP reorder gaps, truncated
-captures, parser errors, and events dropped at the worker channel, the
-export queue or the rate limit (`LOSS_COUNTERS`, summed over labels). With no
-metrics file, an unreadable or absent counter, or any of them non-zero,
-nothing is excluded and every missing record counts as lost.
+That exclusion (the last-record rule) assumes the capture lost nothing: a
+record lost to the capture can look like one past the cut. It is made only
+when the leg's /metrics (`--metrics PATH`, the file run_messaging.sh saves)
+shows every loss counter at zero: kernel ring drops, TCP reorder gaps,
+truncated captures, parser errors, events dropped at the worker channel,
+the export queue or the rate limit, records or state lost to a worker
+or reader restart, and parser state dropped to its budget (a Kafka
+topic-ID map entry, an AMQP request exported without its reply)
+(`LOSS_COUNTERS`, summed over labels). The counters are
+the node's, not the leg's: the agent captures every socket on the node, so
+traffic of other connections (an SSH session, another test) can make them
+non-zero while the Kafka connections lost nothing. With no metrics file, an unreadable or absent counter, or any of
+them non-zero, the last-record rule excludes nothing.
+
+One exclusion does not rest on the counters: a record proven in the cut
+response as above (its partition, a later offset, acknowledged before the
+request left, the response under 1 MiB, the window checks) whose start in
+that response's text is past the cap by size alone. The records of its
+partition from the first one the response shows up to it all come before
+it in that text, each adding at least its value's pad (truth `pad`: "x"
+bytes, no PII, exported verbatim), and the export holds at most the cap.
+When those pads add up to the cap or more, the record starts past it in
+the text the broker sent; lost bytes cannot move it earlier, so a capture
+that lost nothing would not export it either. A record without `pad` in
+its truth, or with a smaller sum, falls to the last-record rule. mq_oracle.py's
+held cut pads its records so that, at the default cap (4096), every record
+after the cut response's first two is proven this way.
+
+The size proof assumes three more things. The batches are uncompressed
+(the agent skips compressed batches, and only an uncompressed batch
+carries the pad as bytes of the text; mq_oracle.py's producers set no
+compression and assert it); it also checks that the cut response shows
+the pad of the first record it counts whole, verbatim, and proves nothing
+otherwise. And each partition is fetched forward only, so that no other
+response carried the record (a rewind could have delivered it earlier in
+a response the capture lost whole, and the cut response again):
+mq_oracle.py's consumer never seeks and fails the run when any partition's
+offsets arrive out of order or twice, and this scorer refuses a truth that
+holds one partition offset twice.
 
 The cap is `max_body_bytes` from the agent config (`--agent-config PATH`,
 the file run_messaging.sh passes the agent), else the agent's default
@@ -82,7 +126,7 @@ the file run_messaging.sh passes the agent), else the agent's default
 agent clamps it.
 
 Usage: score_mq.py TRUTH AGENT_JSONL [MIN_RECALL] [--agent-config PATH]
-                   [--metrics PATH]
+                   [--metrics PATH] [--views N]
 """
 import collections
 import json
@@ -110,6 +154,11 @@ if "--agent-config" in args:
     at = args.index("--agent-config")
     agent_config = args[at + 1]
     del args[at:at + 2]
+views = 1
+if "--views" in args:
+    at = args.index("--views")
+    views = int(args[at + 1])
+    del args[at:at + 2]
 metrics_path = None
 if "--metrics" in args:
     at = args.index("--metrics")
@@ -121,11 +170,16 @@ if "--metrics" in args:
 # the broker saw.
 PARTITION_MAX_BYTES = 1 << 20
 # Loss counters that must all be zero before a missing Fetch record may be
-# counted past the body cap rather than lost.
+# counted past the body cap by the last-record rule rather than lost (the
+# size rule needs none of them). parser_oversized_messages_total is not
+# one: only the PostgreSQL, MySQL, Redis and HTTP/2 parsers skip oversized
+# messages, never Kafka's or AMQP's (run_messaging.sh prints it).
 LOSS_COUNTERS = ("kernel_ringbuf_drops_total", "tcp_reorder_gaps_total",
                  "capture_truncated_total", "drops_parser_error_total",
                  "events_dropped_total", "drops_channel_full_total",
-                 "drops_export_full_total", "drops_rate_limit_total")
+                 "drops_export_full_total", "drops_rate_limit_total",
+                 "drops_panic_total", "worker_restarts_total", "reader_restarts_total",
+                 "parser_state_drops_total")
 
 
 def capture_lossless(path):
@@ -218,9 +272,10 @@ def complete_value(line):
         return False
 
 
-def past_body_cap(ops, cap):
+def past_body_cap(ops, cap, lossless):
     """Ids of Kafka fetch operations no Fetch record carries that lie past the
-    body cap of the response that carried them (see the module docstring)."""
+    body cap of the response that carried them (see the module docstring):
+    (by the last-record rule, applied only when `lossless`; by size)."""
     fetches = sorted((e for e in records if e.get("method") == "Fetch"),
                      key=lambda e: e.get("timestamp_ns") or 0)
     # One response can be exported twice (one copy per capture point): a
@@ -234,6 +289,13 @@ def past_body_cap(ops, cap):
             first_ts[key] = ts
         e["_resp_ts"] = first_ts[key]
     by_tok = {t["tokens"][0]: t for t in ops}
+    # Each partition is fetched forward only (module docstring): one
+    # partition offset held twice is a rewind, which the proofs exclude.
+    at = collections.Counter((t["path"], t.get("partition"), t.get("offset")) for t in ops
+                             if t.get("offset") is not None)
+    twice = [k for k, n in at.items() if n > 1]
+    if twice:
+        sys.exit(f"score_mq: truth holds a partition offset twice (a rewind), e.g. {twice[:3]}")
     shown = collections.defaultdict(list)  # token -> response times showing it
     for e in fetches:
         for tok in set(TOKEN.findall(e.get("payload_text") or "")):
@@ -256,7 +318,9 @@ def past_body_cap(ops, cap):
     def place(t):
         return (t["path"], t.get("partition"))
 
-    cut = []  # (response time, path topics, cut operation, request start)
+    # (response time, path topics, cut operation, request start, the
+    # operations it shows)
+    cut = []
     # (response time, topics its path names but none of whose records it
     # shows, response size): an uncut response that may have lost records
     # of those topics. An empty response (a long poll that expired) names
@@ -280,7 +344,7 @@ def past_body_cap(ops, cap):
                 start = float("-inf")
                 if e.get("latency_ns") and e["response_size_bytes"] < PARTITION_MAX_BYTES:
                     start = e["timestamp_ns"] - e["latency_ns"]
-                cut.append((e["_resp_ts"], topics, c, start))
+                cut.append((e["_resp_ts"], topics, c, start, inside, text))
                 continue
         short.append((e["_resp_ts"], set(topics) - {o["path"] for o in inside},
                       e.get("response_size_bytes") or 0))
@@ -307,9 +371,31 @@ def past_body_cap(ops, cap):
         return (place(t) == place(c) and t["offset"] > c["offset"]
                 and acked_at.get(t["tokens"][0], float("inf")) < start)
 
+    def starts_past_cap(t, inside, text):
+        """Whether `t`, proven in the cut response showing `inside` (its
+        text `text`), starts past the cap in that response's text, by size
+        alone: the records of its partition from the first one the
+        response shows up to `t` all come before it there, each adding at
+        least its pad (truth `pad`, exported verbatim), and the export
+        holds at most `cap` bytes. True whatever the capture lost: lost
+        bytes cannot move `t` earlier in the text the broker sent."""
+        head = min((o for o in inside
+                    if place(o) == place(t) and o.get("offset") is not None
+                    and o["offset"] < t["offset"]), key=lambda o: o["offset"], default=None)
+        if head is None:
+            return False
+        first = head["offset"]
+        # The pads are bytes of the text (no compression, nothing redacted
+        # in them): the first record's shows whole.
+        if head.get("pad") and "x" * head["pad"] not in text:
+            return False
+        before = sum(o.get("pad", 0) for o in ops if place(o) == place(t)
+                     and o.get("offset") is not None and first <= o["offset"] < t["offset"])
+        return before >= cap
+
     shown_ops = sorted((t for t in ops if shown.get(t["tokens"][0])),
                        key=lambda t: seq(t["tokens"][0]))
-    out = set()
+    by_last, by_size = set(), set()
     for t in ops:
         tok = t["tokens"][0]
         if shown.get(tok) or tok not in produced_at:
@@ -331,10 +417,13 @@ def past_body_cap(ops, cap):
         if any(lower <= ts <= upper and t["path"] in missing and rsize >= t.get("size", 0)
                for ts, missing, rsize in short):
             continue
-        if any(lower <= ts <= upper and after_cut(t, topics, c, start)
-               for ts, topics, c, start in cut):
-            out.add(t["id"])
-    return out
+        within = [(inside, text) for ts, topics, c, start, inside, text in cut
+                  if lower <= ts <= upper and after_cut(t, topics, c, start)]
+        if any(starts_past_cap(t, inside, text) for inside, text in within):
+            by_size.add(t["id"])
+        elif within and lossless:
+            by_last.add(t["id"])
+    return by_last, by_size
 
 
 def path_ok(t, e):
@@ -348,6 +437,7 @@ scored = [t for t in truth if t["kind"] != "count"]
 counts = [t for t in truth if t["kind"] == "count"]
 print(f"{proto}: truth={len(scored)} operations, agent records={len(records)}")
 status = 0
+gate_failures = []
 total_found = total = total_past = 0
 for kind in sorted({t["kind"] for t in scored}):
     ops = [t for t in scored if t["kind"] == kind]
@@ -358,10 +448,14 @@ for kind in sorted({t["kind"] for t in scored}):
         cap, cap_from = body_cap(agent_config)
         print(f"  fetch body cap: max_body_bytes={cap} ({cap_from})")
         lossless, why = capture_lossless(metrics_path)
-        if lossless:
-            past = past_body_cap(ops, cap)
-        else:
-            print(f"    no past-body-cap exclusion ({why}): every missing record is lost")
+        by_last, by_size = past_body_cap(ops, cap, lossless)
+        past = by_last | by_size
+        if not lossless:
+            print(f"    no last-record past-body-cap exclusion ({why}): only records "
+                  f"proven past the cap by size are excluded ({len(by_size)})")
+        elif past:
+            print(f"    past body cap by size: {len(by_size)}, by the last-record rule: "
+                  f"{len(by_last)}")
     ops_n = len(ops) - len(past)
     total += ops_n
     total_past += len(past)
@@ -369,9 +463,10 @@ for kind in sorted({t["kind"] for t in scored}):
     dups = sum(len(seen[t["id"]]) > 1 for t in found)
     nf = max(len(found), 1)
     first = {t["id"]: seen[t["id"]][0] for t in found}
-    verb = sum((first[t["id"]].get("method") or "") == t["verb"] for t in found)
-    path = sum(path_ok(t, first[t["id"]]) for t in found)
-    st = sum((first[t["id"]].get("status") or 0) == t["status"] for t in found)
+    # Fields are checked on every matching record (each view), not the first.
+    verb = sum(all((e.get("method") or "") == t["verb"] for e in seen[t["id"]]) for t in found)
+    path = sum(all(path_ok(t, e) for e in seen[t["id"]]) for t in found)
+    st = sum(all((e.get("status") or 0) == t["status"] for e in seen[t["id"]]) for t in found)
     past_note = (f" lost={ops_n - len(found)} past body cap={len(past)}"
                  if proto == "kafka" and kind == "fetch" else "")
     print(f"  {kind}: recall={len(found)/max(ops_n, 1):.1%} ({len(found)}/{ops_n}){past_note} "
@@ -380,6 +475,12 @@ for kind in sorted({t["kind"] for t in scored}):
         print(f"    past body cap (not exported by design, not counted as lost): {len(past)}: "
               + " ".join(sorted(past, key=lambda i: seq(i.split(":")[-1]))))
     ops = [t for t in ops if t["id"] not in past]
+    if min_recall is not None:
+        if len(found) / max(ops_n, 1) < min_recall:
+            gate_failures.append(f"{kind} recall {len(found)}/{ops_n} below {min_recall:.0%}")
+        for field, ok in (("method", verb), ("path", path), ("status", st)):
+            if found and ok / nf < min_recall:
+                gate_failures.append(f"{kind} {field} accuracy {ok}/{len(found)} below {min_recall:.0%}")
     bad = collections.Counter(
         (t["verb"], first[t["id"]].get("method"), t["status"], first[t["id"]].get("status"))
         for t in found
@@ -404,23 +505,36 @@ for kind in sorted({t["kind"] for t in scored}):
                        for t in batches)
         print(f"    batches with every record exported: {complete}/{len(batches)}")
     if proto == "dns":
-        qt = sum(dict(map(tuple, first[t["id"]].get("headers") or [])).get("qtype") == t["qtype"]
-                 for t in found)
+        qt = sum(all(dict(map(tuple, e.get("headers") or [])).get("qtype") == t["qtype"]
+                     for e in seen[t["id"]]) for t in found)
         # IPv4 answers are redacted to <IP_V4> by the default PII policy.
         def has(text, a):
             return a in text or (IPV4.fullmatch(a) is not None and "<IP_V4>" in text)
-        ans = sum(all(has(first[t["id"]].get("payload_text") or "", a) for a in t["answers"])
+        ans = sum(all(has(e.get("payload_text") or "", a) for e in seen[t["id"]] for a in t["answers"])
                   for t in found)
         print(f"    qtype={qt/nf:.1%} answers={ans/nf:.1%} (IPv4 answers may be redacted)")
-    with_pii = [t for t in ops if t["pii"]]
+        if min_recall is not None and found:
+            for field, ok in (("query type", qt), ("answers", ans)):
+                if ok / nf < min_recall:
+                    gate_failures.append(f"dns {field} accuracy {ok}/{len(found)} below {min_recall:.0%}")
+    with_pii = [t for t in found if t["pii"]]
     if with_pii:
-        flagged = sum(any((e.get("pii") or {}).get("entities") for e in seen[t["id"]])
+        flagged = sum(all((e.get("pii") or {}).get("entities") for e in seen[t["id"]])
                       for t in with_pii)
-        print(f"    PII visibility: flagged in {flagged}/{len(with_pii)} operations that sent PII")
+        print(f"    PII visibility: flagged (in every record) in {flagged}/{len(with_pii)} "
+              f"operations found that sent PII")
+        if min_recall is not None and flagged / len(with_pii) < min_recall:
+            gate_failures.append(f"{kind} PII visibility {flagged}/{len(with_pii)} below {min_recall:.0%}")
 
 for t in counts:
     n = sum(1 for e in records if e.get("method") == t["verb"] and e.get("direction") == "egress")
-    print(f"  {t['verb']} sent by the client: agent={n} truth={t['count']}")
+    # Exact: mq_oracle.py counts each basic_ack it sends (one frame each,
+    # never `multiple`), and the broker's publisher-confirm Basic.Acks are
+    # not client-sent, so they are not counted here.
+    want = views * t["count"]
+    print(f"  {t['verb']} sent by the client: agent={n} truth={t['count']} x {views} view(s)")
+    if min_recall is not None and not min_recall * want <= n <= want:
+        gate_failures.append(f"{t['verb']} records {n} for {t['count']} sent x {views} view(s)")
 
 if untokened:
     print("  records without a token, by method:", dict(untokened.most_common(8)))
@@ -434,3 +548,7 @@ if min_recall is not None and leaks:
     sys.exit(f"{len(leaks)} raw PII values reached the export")
 if min_recall is not None and total_found / max(total, 1) < min_recall:
     sys.exit(f"recall {total_found/max(total,1):.1%} below required {min_recall:.1%}")
+for f in gate_failures:
+    print(f"  FAIL: {f}")
+if gate_failures:
+    sys.exit(f"{len(gate_failures)} gate(s) failed: {gate_failures[0]}")

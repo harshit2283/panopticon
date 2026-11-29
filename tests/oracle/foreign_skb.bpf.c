@@ -1,4 +1,4 @@
-// An unrelated cgroup_skb program for run_scope.sh coexist (DESIGN T-16):
+// An unrelated cgroup_skb program for run_scope.sh coexist (T-16):
 // counts packets and allows them all. Attached with BPF_F_ALLOW_MULTI to
 // the cgroup2 root next to the agent's programs.
 //   clang -O2 -g -target bpf -c foreign_skb.bpf.c -o foreign_skb.bpf.o

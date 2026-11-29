@@ -186,7 +186,7 @@ fn validate_required_sections(sections: &HashSet<String>) -> Result<()> {
 
 /// Prints instructions and optionally runs eBPF tests on a Linux system.
 ///
-/// eBPF programs require a Linux kernel (5.8+).
+/// eBPF programs require a Linux kernel: upstream 5.12+, or RHEL 8 / 9.
 /// This command helps developers test on Linux VMs or bare-metal machines.
 fn test_ebpf(duration: u32) -> Result<()> {
     let workspace_root = workspace_root()?;
@@ -204,7 +204,9 @@ fn test_ebpf(duration: u32) -> Result<()> {
         );
         println!();
         println!("Option 1: Run on a Linux machine or VM");
-        println!("  1. Copy or clone the repository to a Linux machine (kernel 5.8+)");
+        println!(
+            "  1. Copy or clone the repository to a Linux machine (upstream kernel 5.12+, or RHEL 8 / 9)"
+        );
         println!("  2. Install prerequisites:");
         println!(
             "     sudo apt-get install clang-18 llvm-18 libelf-dev linux-headers-$(uname -r) pkg-config libssl-dev"
@@ -226,7 +228,6 @@ fn test_ebpf(duration: u32) -> Result<()> {
         println!();
         println!("Option 3: Docker with privileged mode");
         println!("  docker run --privileged -v /sys/kernel/debug:/sys/kernel/debug:ro \\");
-        println!("    -v /sys/fs/bpf:/sys/fs/bpf \\");
         println!("    -v {}:/workspace \\", workspace_root.display());
         println!("    ubuntu:24.04 bash -c '\\");
         println!(

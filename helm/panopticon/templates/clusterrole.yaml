@@ -11,5 +11,5 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["pods", "services"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["list", "watch"]
 {{- end }}

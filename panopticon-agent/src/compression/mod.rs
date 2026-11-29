@@ -62,7 +62,12 @@ pub enum DecompressionResult {
     NotCompressed,
     UnsupportedType(CompressionType),
     Failed(String),
-    SizeLimitExceeded { actual: usize, limit: usize },
+    /// Decoding stopped past `limit`: `actual` is what was decoded by then
+    /// (`limit + 1`), not the full decoded size, which is never produced.
+    SizeLimitExceeded {
+        actual: usize,
+        limit: usize,
+    },
 }
 
 pub fn decompress(
@@ -117,42 +122,36 @@ fn decompress_inner(
     }
 }
 
+/// Read `reader` to its end, but never more than `limit + 1` bytes: a
+/// small input can expand without bound (a decompression bomb), so the
+/// limit is enforced while decoding, not after.
+#[cfg(feature = "compression")]
+fn read_bounded(reader: impl std::io::Read, limit: usize) -> std::io::Result<DecompressionResult> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut out)?;
+    Ok(if out.len() > limit {
+        // `actual` is what was decoded before stopping: more than `limit`.
+        DecompressionResult::SizeLimitExceeded {
+            actual: out.len(),
+            limit,
+        }
+    } else {
+        DecompressionResult::Success(out)
+    })
+}
+
 #[cfg(feature = "compression")]
 fn decompress_gzip(data: &[u8], config: &DecompressionConfig) -> DecompressionResult {
     use flate2::read::{GzDecoder, MultiGzDecoder};
-    use std::io::Read;
 
-    let mut decoder = MultiGzDecoder::new(data);
-    let mut decompressed = Vec::with_capacity(data.len().min(config.max_decompressed_size));
-
-    match decoder.read_to_end(&mut decompressed) {
-        Ok(_) => {
-            if decompressed.len() > config.max_decompressed_size {
-                DecompressionResult::SizeLimitExceeded {
-                    actual: decompressed.len(),
-                    limit: config.max_decompressed_size,
-                }
-            } else {
-                DecompressionResult::Success(decompressed)
-            }
-        }
-        Err(e) => {
-            let mut single_decoder = GzDecoder::new(data);
-            let mut decompressed = Vec::with_capacity(data.len().min(config.max_decompressed_size));
-            match single_decoder.read_to_end(&mut decompressed) {
-                Ok(_) => {
-                    if decompressed.len() > config.max_decompressed_size {
-                        DecompressionResult::SizeLimitExceeded {
-                            actual: decompressed.len(),
-                            limit: config.max_decompressed_size,
-                        }
-                    } else {
-                        DecompressionResult::Success(decompressed)
-                    }
-                }
-                Err(_) => DecompressionResult::Failed(format!("gzip decompression failed: {}", e)),
-            }
-        }
+    let limit = config.max_decompressed_size;
+    match read_bounded(MultiGzDecoder::new(data), limit) {
+        Ok(r) => r,
+        Err(e) => match read_bounded(GzDecoder::new(data), limit) {
+            Ok(r) => r,
+            Err(_) => DecompressionResult::Failed(format!("gzip decompression failed: {}", e)),
+        },
     }
 }
 
@@ -164,40 +163,33 @@ fn decompress_gzip(_data: &[u8], _config: &DecompressionConfig) -> Decompression
 #[cfg(feature = "compression")]
 fn decompress_snappy(data: &[u8], config: &DecompressionConfig) -> DecompressionResult {
     use snap::read::FrameDecoder;
-    use std::io::Read;
 
-    let mut decoder = FrameDecoder::new(data);
-    let mut decompressed = Vec::with_capacity(data.len().min(config.max_decompressed_size));
-
-    match decoder.read_to_end(&mut decompressed) {
-        Ok(_) => {
-            if decompressed.len() > config.max_decompressed_size {
-                DecompressionResult::SizeLimitExceeded {
-                    actual: decompressed.len(),
-                    limit: config.max_decompressed_size,
-                }
-            } else {
-                DecompressionResult::Success(decompressed)
-            }
-        }
+    let limit = config.max_decompressed_size;
+    match read_bounded(FrameDecoder::new(data), limit) {
+        Ok(r) => r,
         Err(e) => {
-            let decompressed = match snap::raw::Decoder::new().decompress_vec(data) {
-                Ok(d) => d,
+            // The raw format states its decoded length up front: check it
+            // before allocating it.
+            match snap::raw::decompress_len(data) {
+                Ok(len) if len > limit => {
+                    return DecompressionResult::SizeLimitExceeded {
+                        actual: limit + 1,
+                        limit,
+                    };
+                }
+                Ok(_) => {}
                 Err(_) => {
                     return DecompressionResult::Failed(format!(
                         "snappy decompression failed: {}",
                         e
                     ));
                 }
-            };
-
-            if decompressed.len() > config.max_decompressed_size {
-                DecompressionResult::SizeLimitExceeded {
-                    actual: decompressed.len(),
-                    limit: config.max_decompressed_size,
+            }
+            match snap::raw::Decoder::new().decompress_vec(data) {
+                Ok(d) => DecompressionResult::Success(d),
+                Err(_) => {
+                    DecompressionResult::Failed(format!("snappy decompression failed: {}", e))
                 }
-            } else {
-                DecompressionResult::Success(decompressed)
             }
         }
     }
@@ -210,19 +202,10 @@ fn decompress_snappy(_data: &[u8], _config: &DecompressionConfig) -> Decompressi
 
 #[cfg(feature = "compression")]
 fn decompress_zstd(data: &[u8], config: &DecompressionConfig) -> DecompressionResult {
-    let mut decompressed = Vec::with_capacity(data.len().min(config.max_decompressed_size));
-
-    match zstd::stream::copy_decode(data, &mut decompressed) {
-        Ok(_) => {
-            if decompressed.len() > config.max_decompressed_size {
-                DecompressionResult::SizeLimitExceeded {
-                    actual: decompressed.len(),
-                    limit: config.max_decompressed_size,
-                }
-            } else {
-                DecompressionResult::Success(decompressed)
-            }
-        }
+    let decoded = zstd::stream::read::Decoder::new(data)
+        .and_then(|d| read_bounded(d, config.max_decompressed_size));
+    match decoded {
+        Ok(r) => r,
         Err(e) => DecompressionResult::Failed(format!("zstd decompression failed: {}", e)),
     }
 }
@@ -380,6 +363,44 @@ mod tests {
         }
     }
 
+    /// L5: a small input that expands far past the limit is cut at the
+    /// limit while it is read, never decoded whole first (a decompression
+    /// bomb would otherwise allocate all of it).
+    #[cfg(feature = "compression")]
+    #[test]
+    fn test_decompression_bomb_is_cut_at_the_limit() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let big = vec![0u8; 8 << 20];
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&big).unwrap();
+        let inputs = [
+            (CompressionType::Gzip, gz.finish().unwrap()),
+            (
+                CompressionType::Snappy,
+                snap::raw::Encoder::new().compress_vec(&big).unwrap(),
+            ),
+            (
+                CompressionType::Zstd,
+                zstd::encode_all(big.as_slice(), 0).unwrap(),
+            ),
+        ];
+        let config = DecompressionConfig {
+            max_decompressed_size: 1024,
+            ..Default::default()
+        };
+        for (kind, data) in inputs {
+            match decompress(&data, kind, &config) {
+                DecompressionResult::SizeLimitExceeded { actual, limit } => {
+                    assert_eq!(limit, 1024);
+                    assert!(actual <= limit + 1, "{kind:?}: decoded {actual} bytes");
+                }
+                other => panic!("{kind:?}: expected SizeLimitExceeded, got {other:?}"),
+            }
+        }
+    }
+
     #[cfg(feature = "compression")]
     #[test]
     fn test_decompress_gzip_invalid_data() {
@@ -428,7 +449,8 @@ mod tests {
 
         match result {
             DecompressionResult::SizeLimitExceeded { actual, limit } => {
-                assert_eq!(actual, 1000);
+                // Decoding stops one byte past the limit.
+                assert_eq!(actual, 101);
                 assert_eq!(limit, 100);
             }
             _ => panic!("Expected SizeLimitExceeded, got {:?}", result),

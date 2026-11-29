@@ -4,7 +4,7 @@
 //! the scope_attach lab test includes this file as it is.
 
 use object::read::elf::{ElfFile, FileHeader};
-use object::{Object, ObjectSection, ObjectSymbol, ReadRef};
+use object::{Object, ObjectSymbol, ReadRef};
 
 /// Reads one record into the connection's input buffer and decrypts it
 /// there: its entry names the connection a goroutine is reading for.
@@ -35,7 +35,7 @@ const MAX_GO_FN_BYTES: u64 = 1 << 20;
 /// The probe offsets in an ELF, or None when they cannot all be found: a
 /// symbol name that cannot be read (the scan stops there: a spent read
 /// budget fails every later read too), no sized symbol for either function,
-/// code outside its section, an instruction that does not decode, or no (or
+/// code outside an executable segment, an instruction that does not decode, or no (or
 /// too many) returns.
 pub fn go_read_probes_from<'data, R: ReadRef<'data>>(data: R) -> Option<GoReadProbes> {
     let elf = ElfFile::<object::elf::FileHeader64<object::Endianness>, R>::parse(data).ok()?;
@@ -58,7 +58,7 @@ pub fn go_read_probes_from<'data, R: ReadRef<'data>>(data: R) -> Option<GoReadPr
     let read_record_rets = function_returns(&elf, data, read_record)?;
     let decrypt_rets = function_returns(&elf, data, decrypt?)?;
     Some(GoReadProbes {
-        read_record_entry: symbol_file_offset(&elf, read_record.0),
+        read_record_entry: function_code(&elf, data, read_record)?.0,
         read_record_rets,
         decrypt_rets,
     })
@@ -94,11 +94,11 @@ pub fn go_write_probes_from<'data, R: ReadRef<'data>>(data: R) -> Option<GoWrite
     }
     let write = write?;
     let write_rets = function_returns(&elf, data, write)?;
-    let code = function_code(&elf, data, write)?;
+    let (off, code) = function_code(&elf, data, write)?;
     let body = body_start(elf.architecture(), write.0, code)?;
     Some(GoWriteProbes {
-        write_entry: symbol_file_offset(&elf, write.0),
-        write_body: symbol_file_offset(&elf, body),
+        write_entry: off,
+        write_body: off + (body - write.0),
         write_rets,
     })
 }
@@ -139,27 +139,25 @@ fn body_start(arch: object::Architecture, addr: u64, code: &[u8]) -> Option<u64>
     }
 }
 
-/// The bytes of the function at `addr` (`size` bytes), or None.
+/// The bytes of the function at `addr` (`size` bytes) and their file
+/// offset, or None. Read where the executable segment that holds them
+/// maps them ([`symbol_file_offset`]), the whole function inside that one
+/// segment, so the instructions decoded are the bytes the probes are put
+/// on, whatever the section headers claim.
 fn function_code<'data, R: ReadRef<'data>>(
     elf: &ElfFile<'data, object::elf::FileHeader64<object::Endianness>, R>,
     data: R,
     (addr, size): (u64, u64),
-) -> Option<&'data [u8]> {
-    if size > MAX_GO_FN_BYTES {
+) -> Option<(u64, &'data [u8])> {
+    if size == 0 || size > MAX_GO_FN_BYTES {
         return None;
     }
-    let section = elf.sections().find(|s| {
-        s.address() <= addr
-            && addr
-                .checked_add(size)
-                .is_some_and(|e| e <= s.address() + s.size())
-    })?;
-    let (sec_off, sec_len) = section.file_range()?;
-    let rel = addr - section.address();
-    if rel.checked_add(size)? > sec_len {
-        return None;
+    let off = symbol_file_offset(elf, addr)?;
+    let last = symbol_file_offset(elf, addr.checked_add(size - 1)?)?;
+    if last != off.checked_add(size - 1)? {
+        return None; // not one segment's contiguous bytes
     }
-    data.read_bytes_at(sec_off.checked_add(rel)?, size).ok()
+    Some((off, data.read_bytes_at(off, size).ok()?))
 }
 
 /// File offsets of the return instructions of the function at `addr`
@@ -169,31 +167,14 @@ fn function_returns<'data, R: ReadRef<'data>>(
     data: R,
     (addr, size): (u64, u64),
 ) -> Option<Vec<u64>> {
-    if size > MAX_GO_FN_BYTES {
-        return None;
-    }
-    // Read only the function's bytes, not the whole section.
-    let section = elf.sections().find(|s| {
-        s.address() <= addr
-            && addr
-                .checked_add(size)
-                .is_some_and(|e| e <= s.address() + s.size())
-    })?;
-    let (sec_off, sec_len) = section.file_range()?;
-    let rel = addr - section.address();
-    if rel.checked_add(size)? > sec_len {
-        return None;
-    }
-    let code = data.read_bytes_at(sec_off.checked_add(rel)?, size).ok()?;
+    // Only the function's bytes, not the whole section.
+    let (off, code) = function_code(elf, data, (addr, size))?;
     let rets = return_addresses(elf.architecture(), addr, code)?;
     if rets.is_empty() {
         return None;
     }
-    Some(
-        rets.into_iter()
-            .map(|a| symbol_file_offset(elf, a))
-            .collect(),
-    )
+    // Inside the function, so inside its segment ([`function_code`]).
+    Some(rets.into_iter().map(|a| off + (a - addr)).collect())
 }
 
 /// Virtual addresses of the return instructions in `code` (loaded at
@@ -234,34 +215,33 @@ fn return_addresses(arch: object::Architecture, addr: u64, code: &[u8]) -> Optio
     Some(rets)
 }
 
-/// Convert a symbol's virtual address to a file offset suitable for uprobe attachment.
-///
-/// For shared libraries (.so), subtract the base virtual address of the first
-/// LOAD segment to get the offset relative to the library's load address.
-/// For executables, the address is typically usable directly.
+/// The file offset of the code at virtual address `addr`, which is what a
+/// uprobe is attached at: `addr - p_vaddr + p_offset` of the executable
+/// PT_LOAD segment whose file bytes hold it. None when no executable
+/// segment does (no probe is placed). Segments do not share one
+/// `p_vaddr - p_offset` delta: GNU ld and Go's internal linker give each
+/// the same one, lld and mold advance the virtual address by a page at
+/// each segment (a shared object's code at file offset 0x2b0 loads at
+/// 0x12b0), so no single base can be subtracted (audit H1).
 pub fn symbol_file_offset<'data, Elf: FileHeader, R: ReadRef<'data>>(
     elf: &ElfFile<'data, Elf, R>,
-    sym_addr: u64,
-) -> u64 {
-    // Find the minimum virtual address across all LOAD segments.
-    // This is the base address from which offsets are calculated.
+    addr: u64,
+) -> Option<u64> {
     use object::read::elf::ProgramHeader;
-
     let endian = elf.endian();
-    if let Ok(segments) = elf.elf_header().program_headers(endian, elf.data()) {
-        let base_vaddr = segments
-            .iter()
-            .filter(|seg| seg.p_type(endian) == object::elf::PT_LOAD)
-            .map(|seg| seg.p_vaddr(endian).into())
-            .min()
-            .unwrap_or(0u64);
-
-        if base_vaddr > 0 && sym_addr >= base_vaddr {
-            return sym_addr - base_vaddr;
+    let segments = elf.elf_header().program_headers(endian, elf.data()).ok()?;
+    segments.iter().find_map(|seg| {
+        if seg.p_type(endian) != object::elf::PT_LOAD
+            || seg.p_flags(endian) & object::elf::PF_X == 0
+        {
+            return None;
         }
-    }
-
-    sym_addr
+        let vaddr: u64 = seg.p_vaddr(endian).into();
+        let rel = addr.checked_sub(vaddr)?;
+        (rel < seg.p_filesz(endian).into())
+            .then(|| rel.checked_add(seg.p_offset(endian).into()))
+            .flatten()
+    })
 }
 
 /// Own handles on the two maps the sweep walks, opened by map id so the
@@ -656,8 +636,23 @@ pub(crate) mod tests {
     }
 
     /// An x86_64 ELF with one function symbol per `(name, code)`, laid out
-    /// one after another from 0x1000.
+    /// one after another from 0x1000, in one executable PT_LOAD whose
+    /// virtual address equals its file offset (the GNU ld layout).
     pub(crate) fn elf_with_functions(funcs: &[(&str, &[u8])]) -> Vec<u8> {
+        let len = funcs.iter().map(|(_, c)| c.len() as u64).sum();
+        elf_with_layout(funcs, 0x1000, &[(PF_RX, 0x1000, 0x1000, len)])
+    }
+
+    pub(crate) const PF_RX: u32 = object::elf::PF_R | object::elf::PF_X;
+
+    /// [`elf_with_functions`] with the code (at file offset 0x1000) loaded
+    /// at `text_vaddr`, and the program headers `(p_flags, p_offset,
+    /// p_vaddr, p_filesz)`, all PT_LOAD.
+    pub(crate) fn elf_with_layout(
+        funcs: &[(&str, &[u8])],
+        text_vaddr: u64,
+        loads: &[(u32, u64, u64, u64)],
+    ) -> Vec<u8> {
         let text = 4096usize;
         let code: Vec<u8> = funcs.iter().flat_map(|(_, c)| c.iter().copied()).collect();
         let mut elf = vec![0u8; text + code.len()];
@@ -666,14 +661,29 @@ pub(crate) mod tests {
         elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
         elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
         elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        let phoff = 768usize;
+        elf[32..40].copy_from_slice(&(phoff as u64).to_le_bytes()); // e_phoff
         elf[40..48].copy_from_slice(&64u64.to_le_bytes()); // e_shoff
         elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&(loads.len() as u16).to_le_bytes()); // e_phnum
         elf[58..60].copy_from_slice(&64u16.to_le_bytes());
         elf[60..62].copy_from_slice(&4u16.to_le_bytes()); // null, symtab, strtab, text
         elf[62..64].copy_from_slice(&2u16.to_le_bytes());
+        for (i, &(flags, off, vaddr, filesz)) in loads.iter().enumerate() {
+            let b = phoff + 56 * i;
+            elf[b..b + 4].copy_from_slice(&object::elf::PT_LOAD.to_le_bytes());
+            elf[b + 4..b + 8].copy_from_slice(&flags.to_le_bytes());
+            elf[b + 8..b + 16].copy_from_slice(&off.to_le_bytes());
+            elf[b + 16..b + 24].copy_from_slice(&vaddr.to_le_bytes());
+            elf[b + 24..b + 32].copy_from_slice(&vaddr.to_le_bytes()); // p_paddr
+            elf[b + 32..b + 40].copy_from_slice(&filesz.to_le_bytes());
+            elf[b + 40..b + 48].copy_from_slice(&filesz.to_le_bytes()); // p_memsz
+            elf[b + 48..b + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+        }
         let (strtab, symtab) = (320, 1024);
         let mut names = vec![0u8];
-        let mut addr = 0x1000u64;
+        let mut addr = text_vaddr;
         for (i, (name, code)) in funcs.iter().enumerate() {
             let sym = symtab + 24 * (i + 1); // entry 0 is the null symbol
             elf[sym..sym + 4].copy_from_slice(&(names.len() as u32).to_le_bytes());
@@ -684,7 +694,8 @@ pub(crate) mod tests {
             names.extend(name.bytes().chain([0]));
             addr += code.len() as u64;
         }
-        assert!(strtab + names.len() <= symtab && symtab + 24 * (funcs.len() + 1) <= text);
+        assert!(strtab + names.len() <= phoff && phoff + 56 * loads.len() <= symtab);
+        assert!(symtab + 24 * (funcs.len() + 1) <= text);
         elf[strtab..strtab + names.len()].copy_from_slice(&names);
         let mut sh =
             |i: usize, ty: u32, addr: u64, off: usize, size: usize, link: u32, ent: u64| {
@@ -707,8 +718,95 @@ pub(crate) mod tests {
             24,
         );
         sh(2, object::elf::SHT_STRTAB, 0, strtab, names.len(), 0, 0);
-        sh(3, object::elf::SHT_PROGBITS, 0x1000, text, code.len(), 0, 0);
+        sh(
+            3,
+            object::elf::SHT_PROGBITS,
+            text_vaddr,
+            text,
+            code.len(),
+            0,
+            0,
+        );
         elf
+    }
+
+    /// H1: every Go probe offset is a file offset, through the PT_LOAD that
+    /// holds the code, in a layout where segments have different
+    /// vaddr - offset deltas (lld and mold: a read-only segment at file
+    /// offset and vaddr 0, the code at file offset 0x1000 loaded at 0x2000).
+    /// Taking `vaddr - lowest PT_LOAD vaddr` put every probe 0x1000 bytes
+    /// past its instruction.
+    #[test]
+    fn test_go_probe_offsets_follow_the_segment_holding_the_code() {
+        // push rbp; ret; xor eax, eax; ret  |  ret
+        let rrc: &[u8] = &[0x55, 0xc3, 0x31, 0xc0, 0xc3];
+        let write: &[u8] = &[0x49, 0x3b, 0x66, 0x10, 0x76, 0x02, 0x55, 0xc3, 0xeb, 0xf6];
+        let funcs: &[(&str, &[u8])] = &[
+            ("other", &[0xc3]),
+            (READ_RECORD, rrc),
+            (DECRYPT, &[0xc3]),
+            (WRITE, write),
+        ];
+        let len = 1 + rrc.len() as u64 + 1 + write.len() as u64;
+        let lld = [
+            (object::elf::PF_R, 0, 0, 0x300),
+            (PF_RX, 0x1000, 0x2000, len),
+        ];
+        let elf = elf_with_layout(funcs, 0x2000, &lld);
+        assert_eq!(
+            go_read_probes_from(&elf[..]),
+            Some(GoReadProbes {
+                read_record_entry: 0x1001,
+                read_record_rets: vec![0x1002, 0x1005],
+                decrypt_rets: vec![0x1006],
+            })
+        );
+        assert_eq!(
+            go_write_probes_from(&elf[..]),
+            Some(GoWriteProbes {
+                write_entry: 0x1007,
+                write_body: 0x100d,
+                write_rets: vec![0x100e],
+            })
+        );
+        // Each offset names the instruction the vaddr names.
+        assert_eq!(elf[0x1001], 0x55); // readRecordOrCCS: push rbp
+        assert_eq!(elf[0x100d], 0x55); // Write body: push rbp
+        assert!(
+            [0x1002, 0x1005, 0x1006, 0x100e]
+                .iter()
+                .all(|&o| elf[o] == 0xc3)
+        );
+        // Go's internal linker: one base (0x400000) for every segment.
+        let go = [
+            (object::elf::PF_R, 0, 0x40_0000, 0x300),
+            (PF_RX, 0x1000, 0x40_1000, len),
+        ];
+        let elf = elf_with_layout(funcs, 0x40_1000, &go);
+        assert_eq!(
+            go_read_probes_from(&elf[..]).unwrap().read_record_entry,
+            0x1001
+        );
+        // Code in no executable segment (a read-only one, or none): refused.
+        let ro = [(object::elf::PF_R, 0x1000, 0x2000, len)];
+        assert_eq!(
+            go_read_probes_from(&elf_with_layout(funcs, 0x2000, &ro)[..]),
+            None
+        );
+        assert_eq!(
+            go_write_probes_from(&elf_with_layout(funcs, 0x2000, &ro)[..]),
+            None
+        );
+        assert_eq!(
+            go_read_probes_from(&elf_with_layout(funcs, 0x2000, &[])[..]),
+            None
+        );
+        // A segment that ends inside the function's RETs: refused.
+        let short = [(PF_RX, 0x1000, 0x2000, 4)];
+        assert_eq!(
+            go_read_probes_from(&elf_with_layout(funcs, 0x2000, &short)[..]),
+            None
+        );
     }
 
     /// Discovery end to end on an ELF; and F4: a function body over
