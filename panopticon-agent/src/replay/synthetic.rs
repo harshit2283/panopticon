@@ -10,49 +10,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::Ordering};
 
-use panopticon_common::scope::{ROLE_CLIENT, STREAM_OFF_UNKNOWN};
-use panopticon_common::{
-    DataEvent, Direction, EventType, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_SYN,
-};
+use panopticon_common::DataEvent;
 
+use super::tcp_events::{Endpoint, TcpEvents, packet};
 use super::{CaptureReader, CaptureWriter};
 use crate::config::{AgentConfig, PrivacyGate, PrivacyMode};
 use crate::pipeline::{Pipeline, Shared};
-
-type Endpoint = (u32, u16);
-
-fn packet(
-    cookie: u64,
-    from: Endpoint,
-    to: Endpoint,
-    client: bool,
-    proto: u8,
-    data: &[u8],
-) -> DataEvent {
-    // SAFETY: zero is valid for every DataEvent enum; zero the unused payload too.
-    let mut e: DataEvent = unsafe { std::mem::zeroed() };
-    assert!(data.len() <= e.payload.len());
-    e.event_type = EventType::TcPacket;
-    e.direction = if client {
-        Direction::Egress
-    } else {
-        Direction::Ingress
-    };
-    (e.src_addr, e.src_port, e.dst_addr, e.dst_port) = (from.0, from.1, to.0, to.1);
-    e.socket_cookie = cookie;
-    e.cgroup_id = 17;
-    e.pid = 4242;
-    e.tgid = 4242;
-    e.owner_tgid = 4242;
-    e.scope_gen = 1;
-    e.role = ROLE_CLIENT;
-    e.stream_off = STREAM_OFF_UNKNOWN;
-    e.ip_proto = proto;
-    e.payload_len = data.len() as u32;
-    e.orig_len = e.payload_len;
-    e.payload[..data.len()].copy_from_slice(data);
-    e
-}
 
 fn tcp(
     out: &mut Vec<DataEvent>,
@@ -61,46 +24,12 @@ fn tcp(
     srv: Endpoint,
     messages: &[(bool, Vec<u8>)],
 ) {
-    let (mut cseq, mut sseq) = (100u32, 900u32);
-    let mut syn = packet(cookie, cli, srv, true, 6, b"");
-    (syn.tcp_seq, syn.tcp_flags) = (cseq - 1, TCP_FLAG_SYN);
-    out.push(syn);
-    let mut synack = packet(cookie, srv, cli, false, 6, b"");
-    (synack.tcp_seq, synack.tcp_ack, synack.tcp_flags) =
-        (sseq - 1, cseq, TCP_FLAG_SYN | TCP_FLAG_ACK);
-    out.push(synack);
-    let mut ack = packet(cookie, cli, srv, true, 6, b"");
-    (ack.tcp_seq, ack.tcp_ack, ack.tcp_flags) = (cseq, sseq, TCP_FLAG_ACK);
-    out.push(ack);
+    let mut tcp = TcpEvents::new(cookie, cli, srv);
+    out.extend(tcp.handshake());
     for (client, data) in messages {
-        let (from, to, seq, other, base) = if *client {
-            (cli, srv, &mut cseq, sseq, 100)
-        } else {
-            (srv, cli, &mut sseq, cseq, 900)
-        };
-        let mut e = packet(cookie, from, to, *client, 6, data);
-        (e.tcp_seq, e.tcp_ack, e.tcp_flags) = (*seq, other, TCP_FLAG_ACK | 0x08);
-        e.stream_off = (*seq - base) as u64;
-        *seq += data.len() as u32;
-        out.push(e);
+        out.push(tcp.data(*client, data));
     }
-    for (client, flags) in [
-        (true, TCP_FLAG_FIN | TCP_FLAG_ACK),
-        (false, TCP_FLAG_FIN | TCP_FLAG_ACK),
-        (true, TCP_FLAG_ACK),
-    ] {
-        let (from, to, seq, other) = if client {
-            (cli, srv, &mut cseq, sseq)
-        } else {
-            (srv, cli, &mut sseq, cseq)
-        };
-        let mut e = packet(cookie, from, to, client, 6, b"");
-        (e.tcp_seq, e.tcp_ack, e.tcp_flags) = (*seq, other, flags);
-        if flags & TCP_FLAG_FIN != 0 {
-            *seq += 1;
-        }
-        out.push(e);
-    }
+    out.extend([tcp.fin(true), tcp.fin(false), tcp.ack(true)]);
 }
 
 fn pg(kind: u8, body: &[u8]) -> Vec<u8> {
@@ -221,6 +150,11 @@ fn events() -> Vec<DataEvent> {
     );
     for (n, e) in out.iter_mut().enumerate() {
         e.timestamp_ns = 1_000_000_000 + n as u64 * 10_000_000;
+        e.cgroup_id = 17;
+        e.pid = 4242;
+        e.tgid = 4242;
+        e.owner_tgid = 4242;
+        e.scope_gen = 1;
     }
     out
 }

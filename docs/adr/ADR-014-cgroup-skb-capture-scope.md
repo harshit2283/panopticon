@@ -36,10 +36,10 @@ traffic, and needed an interface list per node.
 ## Decision
 
 We capture packets with `cgroup_skb` ingress and egress programs attached,
-as multi programs, to the root of the host's cgroup v2 hierarchy. There is
-no other capture backend: TC, its interface selection (`interfaces`,
-`--interface`, default-route detection), its owner probes, and the
-user-space capture gate are removed.
+as multi programs, to the root of the host's cgroup v2 hierarchy. This is
+the sole host-wide capture backend. TC, its interface selection
+(`interfaces`, `--interface`, default-route detection), its owner probes,
+and the user-space capture gate are removed.
 
 Every scope decision is made in the kernel, per socket, from state kept in
 a socket-local storage map and written only by kernel events: socket
@@ -63,6 +63,11 @@ every socket), `[capture] backend` other than `"cgroup_skb"` stops it, and
 `backend = "cgroup_skb"` is accepted with a warning. The Helm value
 `agent.interfaces` fails the render. Replay (`--replay-bench`) refuses
 every scope setting, since nothing would apply it to replayed events.
+
+The standalone `--record-proxy` mode records only bytes relayed by its
+explicit IPv4 TCP listener and upstream. It requires privacy mode `full`
+and writes an owner-only PNCAP with a modeled TCP flow. Its endpoints
+define the recording's scope, and the output can be fed to replay.
 
 ## Consequences
 
