@@ -166,10 +166,15 @@ async fn transport_failures_end_only_the_current_connection() {
     let out = dir.join("proxy.pncap");
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
-    // Reserve an upstream port without listening until the first connect fails.
-    let upstream = TcpSocket::new_v4().unwrap();
-    upstream.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let SocketAddr::V4(upstream_addr) = upstream.local_addr().unwrap() else {
+    // Pick an upstream port and close it, so the first connect is refused; the
+    // port is bound again below for the later connections. A socket bound but
+    // not listening is not enough: macOS drops a SYN to it (no reset), so the
+    // proxy's connect would wait out its timeout instead of being refused.
+    let SocketAddr::V4(upstream_addr) = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+    else {
         unreachable!()
     };
     let exercise = async {
@@ -183,6 +188,9 @@ async fn transport_failures_end_only_the_current_connection() {
         assert_eq!(events[1].tcp_seq, 0);
         assert_eq!(events[1].tcp_ack, events[0].tcp_seq + 1);
 
+        let upstream = TcpSocket::new_v4().unwrap();
+        upstream.set_reuseaddr(true).unwrap();
+        upstream.bind(upstream_addr.into()).unwrap();
         let upstream = upstream.listen(1).unwrap();
         let mut reset = TcpStream::connect(proxy_addr).await.unwrap();
         let reset_addr = reset.local_addr().unwrap();
@@ -228,7 +236,7 @@ async fn transport_failures_end_only_the_current_connection() {
     .expect("relay all three connections");
     recording.unwrap();
     let (_, events) = read_capture_file(&out).unwrap();
-    let third = events.iter().filter(|event| event.socket_cookie == 3);
+    let mut third = events.iter().filter(|event| event.socket_cookie == 3);
     assert_eq!(
         third
             .clone()
@@ -236,6 +244,6 @@ async fn transport_failures_end_only_the_current_connection() {
             .count(),
         2
     );
-    assert_eq!(third.last().unwrap().tcp_flags, TCP_FLAG_ACK);
+    assert_eq!(third.next_back().unwrap().tcp_flags, TCP_FLAG_ACK);
     std::fs::remove_dir_all(dir).unwrap();
 }
