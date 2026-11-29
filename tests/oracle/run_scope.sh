@@ -579,7 +579,7 @@ run_tuples() {
   sleep 0.5
   if [[ -n $CGR ]]; then conf "$d" 'cgroup_filter = ["b2/a", "b2/b"]'
   else conf "$d" "pid_filter = [$(echo $L | tr ' ' ',')]"; fi
-  # §2.3: egress after the socket's own netfilter (the reply is un-NATed in
+  # ADR-014 "Tuples are labels": egress after the socket's own netfilter (the reply is un-NATed in
   # POSTROUTING first); ingress as delivered (REDIRECT: the redirected port;
   # TPROXY: the original tuple). E = the client's ephemeral port.
   cat >"$d/expect.json" <<'EOF'
@@ -879,7 +879,7 @@ run_k8s_tuples() {
   local c1 c2 c3 cu cni
   c1=$(pod_ip cli1); c2=$(pod_ip cli2); c3=$(pod_ip cli3); cu=$(pod_ip cliu)
   cni=$(ip -4 -o addr show cni0 | awk '{print $4}' | cut -d/ -f1)
-  # §2.3: egress after the socket's own netns's netfilter (NodePort from the
+  # ADR-014 "Tuples are labels": egress after the socket's own netns's netfilter (NodePort from the
   # node: DNAT in OUTPUT, MASQUERADE in POSTROUTING, both before the hook),
   # before NAT in netns crossed later (ClusterIP: the node's DNAT); ingress
   # as delivered, after every translation (REDIRECT: the redirected port).

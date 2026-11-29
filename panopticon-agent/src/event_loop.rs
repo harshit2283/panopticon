@@ -219,7 +219,7 @@ impl EventStats {
     }
 }
 
-// ── Admission floor (cgroup_skb, DESIGN §3 narrowing) ─────────────────────
+// ── Admission floor (ADR-014, "Narrowing") ────────────────────────────────
 
 /// The lowest scope generation the ring readers admit, shared by all of
 /// them. Only ever raised. Capture starts at generation 1.
@@ -387,7 +387,7 @@ impl EventLoop {
         });
 
         // Stats reporting task (every 10 seconds): aggregate counters only
-        // (DESIGN §3, exempt), so it logs outside every pipeline.
+        // (exempt under ADR-014, "Narrowing"), so it logs outside every pipeline.
         let stats_ref = Arc::clone(&self.stats);
         let stats_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(10));
@@ -685,7 +685,7 @@ fn drain_ringbuf(
     drained
 }
 
-/// One drained batch's admission (DESIGN §3, review 11 finding 2): the
+/// One drained batch's admission (ADR-014, "Narrowing"): the
 /// pipeline handle is loaded, *then* the admission floor, and the floor
 /// check, the dispatch and the hand-off to workers use that snapshot.
 /// Before each event the slot is checked again: once a new pipeline is
@@ -1393,7 +1393,7 @@ fn run_batch(
                 end_connection(ctx, manager, cookie);
                 continue;
             }
-            // The kernel made every scope decision (DESIGN §8): nothing
+            // The kernel made every scope decision (ADR-014, "Decision"): nothing
             // is filtered, held or cut here.
             _ => {
                 arrive_event(worker_id, ctx, scratch, cookie);
@@ -2609,7 +2609,7 @@ mod tests {
         (paths, ignored)
     }
 
-    /// The pre-accept hold (sock_capture.rs `hold_packet`, DESIGN §3.1): a
+    /// The pre-accept hold (sock_capture.rs `hold_packet`, ADR-014, "Negative"): a
     /// server's first bytes, received before accept(), reach user space as
     /// the records released at accept(), from stream offset 0, then the live
     /// records follow. With more than two packets before accept() the third

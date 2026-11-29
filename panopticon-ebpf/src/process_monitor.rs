@@ -104,7 +104,7 @@ fn try_sched_process_exit(ctx: &TracePointContext) -> Result<(), ()> {
 
     // pid_filter: forget the process before anything that can fail (comm
     // read, ring reserve), so a reused PID never inherits its selection
-    // (DESIGN §3.1). `pid` here is the tgid (high half of pid_tgid), the
+    // (USER-GUIDE §4.2, `pid_filter`). `pid` here is the tgid (high half of pid_tgid), the
     // PID_FILTER key.
     //
     // During startup a candidate's exit is recorded in PID_EXITED first and

@@ -29,7 +29,8 @@ pub fn count_kernel_drop() {
 }
 
 // ── Capture scope (sock_capture.rs) ────────────────────────────────────────
-// Never pinned (DESIGN §2.1): each agent start begins with empty state.
+// Never pinned (ADR-014, "Neutral"; DEPLOYMENT.md §7): each agent start begins
+// with empty state.
 
 /// Events the scope rules dropped, per `scope::DROP_*` reason, per CPU.
 #[map]

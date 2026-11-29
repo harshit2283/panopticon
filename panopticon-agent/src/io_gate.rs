@@ -1,4 +1,4 @@
-//! The capture pipeline's I/O gate (DESIGN §3, narrowing).
+//! The capture pipeline's I/O gate (ADR-014, "Narrowing").
 //!
 //! Each capture pipeline owns one [`IoGate`]. Every write that can carry
 //! captured data, or anything derived from it, out of the process goes
@@ -104,7 +104,7 @@ enum Diag {
 }
 
 /// One output file, opened once and shared by every capture pipeline
-/// (Revision 1 item 4). Writes are whole records, serialised by the file
+/// (one file across narrowings). Writes are whole records, serialised by the file
 /// mutex, each under the writer's gate: generations never interleave inside
 /// a record, and a revoked pipeline's records are dropped whole. A write
 /// that fails part way leaves a torn record, so output continues in a fresh
@@ -304,7 +304,7 @@ fn write_counted(w: &mut impl Write, mut buf: &[u8]) -> (usize, io::Result<()>) 
 // ── Sockets ──────────────────────────────────────────────────────────────
 
 /// A stream whose writes, vectored writes, flushes and shutdowns go
-/// through the gate (Revision 1 item 1); reads pass. Wraps the raw socket,
+/// through the gate; reads pass. Wraps the raw socket,
 /// beneath TLS: `TlsStream<GatedIo<TcpStream>>`, never the reverse.
 pub struct GatedIo<T> {
     gate: Arc<IoGate>,
@@ -573,8 +573,7 @@ impl tower_service::Service<http::Uri> for GatedConnector {
 
 /// Spawns each future on the Tokio runtime under the pipeline's tracing
 /// `Dispatch` ([`dispatched`]): tonic's and hyper's internal connection
-/// tasks then log only through the pipeline's gated writer (Revision 1
-/// item 2).
+/// tasks then log only through the pipeline's gated writer.
 #[derive(Clone)]
 pub struct DispatchExecutor(pub tracing::Dispatch);
 

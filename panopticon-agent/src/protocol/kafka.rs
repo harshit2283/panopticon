@@ -465,7 +465,7 @@ impl Shared {
 /// in all (past it whole maps, least recently read first, other than
 /// the one learning). The maps are captured-derived: one set per capture
 /// pipeline, shared by that pipeline's parsers and dropped with it
-/// (DESIGN §3), never process-global.
+/// (ADR-014, "Narrowing"), never process-global.
 #[derive(Clone)]
 pub struct KafkaTopics {
     shared: Arc<Mutex<Shared>>,
@@ -1885,7 +1885,7 @@ pub(crate) mod tests {
         let [req, resp] = metadata_v12_exchange(1, "payments.settled", id);
         feed_exchange(&mut meta, &req, &resp);
 
-        // Another pipeline's parser never learned it (DESIGN §3).
+        // Another pipeline's parser never learned it (ADR-014, "Narrowing").
         let mut other = KafkaParser::new();
         let batch = record_batch(&[("k", "v")]);
         let m = feed_exchange(

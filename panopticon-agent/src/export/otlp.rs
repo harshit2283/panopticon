@@ -1,10 +1,9 @@
 //! OTLP exporter over gRPC.
 //!
 //! One exporter per capture pipeline, on its own gRPC channel whose socket
-//! writes go through the pipeline's gate (DESIGN §3, Revision 1 items 1, 2,
-//! 5): the channel is built only from [`GatedConnector`] via
-//! `with_channel`, never from the exporter's own transport, and refuses to
-//! start otherwise.
+//! writes go through the pipeline's gate (ADR-014, "Narrowing"): the
+//! channel is built only from [`GatedConnector`] via `with_channel`, never
+//! from the exporter's own transport, and refuses to start otherwise.
 //!
 //! The SDK's batch processor calls the exporter and polls its futures on a
 //! thread of its own, where tonic decodes the collector's response and logs
@@ -77,7 +76,7 @@ impl OtlpWorker {
     }
 
     /// Discard a revoked pipeline's exporter. The gate must already be
-    /// revoked (Revision 1 item 5): the SDK's shutdown still exports what
+    /// revoked: the SDK's shutdown still exports what
     /// it queued, and that export fails at the socket gate and is
     /// discarded. Nothing is flushed on purpose.
     pub fn discard(self) {

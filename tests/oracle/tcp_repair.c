@@ -1,6 +1,6 @@
 /*
  * tcp_repair.c: a CRIU-style TCP repair round trip for the T-22 lab test
- * (scope_lab.py t22, ADR-014 "TCP repair").
+ * (scope_lab.py t22; USER-GUIDE §4.2, `head_only`).
  *
  *   tcp_repair HOST PORT TAG [uring]
  *

@@ -32,7 +32,7 @@ pub fn scope_config(config: &AgentConfig) -> (u64, u64, u64) {
     let mut head = 0;
     match config.sampling_mode {
         SamplingMode::Full => {}
-        // Rate 1 is `full` (DESIGN §3.4), which keeps TLS plaintext.
+        // Rate 1 is `full` (USER-GUIDE §4.2), which keeps TLS plaintext.
         SamplingMode::ConnectionSample if config.sample_rate >= 1.0 => {}
         SamplingMode::ConnectionSample => {
             mode |= scope::SCOPE_SAMPLE;
@@ -165,8 +165,8 @@ pub fn load_and_attach(
     // Write initial config to eBPF CONFIG map
     sync_config_to_ebpf(&mut ebpf, config, caps)?;
 
-    // ── Scope writers, then capture (DESIGN §7) ──────────────────────
-    // No connect/accept owner probes (DESIGN §8): they reported the tuple
+    // ── Scope writers, then capture (ADR-014, "Decision") ────────────
+    // No connect/accept owner probes (ADR-014, "Decision"): they reported the tuple
     // and PID of every connection on the node, outside any scope decision;
     // the kernel stamps owner_tgid / acceptor_tgid into captured events.
     let setup = ScopeSetup {
@@ -328,7 +328,7 @@ pub fn sync_config_to_ebpf(
 
     // Capture scope. Set before any program is attached. The epoch is
     // random per start so `pid_bits` never outlive the pid_filter they were
-    // computed under (§3.1).
+    // computed under.
     use std::hash::BuildHasher;
     let (mode, threshold, head) = scope_config(config);
     let epoch = (std::collections::hash_map::RandomState::new().hash_one(1u8) as u32).max(1);

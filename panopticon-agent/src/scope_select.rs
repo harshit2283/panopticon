@@ -1,4 +1,4 @@
-//! `cgroup_filter` / `pod_filter` (DESIGN §3.2): resolve the selectors to
+//! `cgroup_filter` / `pod_filter` (USER-GUIDE §4.2): resolve the selectors to
 //! cgroup v2 ids and publish them to `CGROUP_ALLOW`.
 //!
 //! A cgroup id is the inode number of its directory. Every unresolved
@@ -367,7 +367,7 @@ pub struct Resolved {
 /// included), and the cgroup id is the opened directory's inode. Refuses: a
 /// kernel without openat2 (never falls back to path lookup), a root that is
 /// not the one discovered, an unresolvable `cgroup_filter` path, and the
-/// root cgroup (id 1) or the attach root itself (§3.2). An unresolvable pod
+/// root cgroup (id 1) or the attach root itself (USER-GUIDE §4.2). An unresolvable pod
 /// is not selected: one with no directory where kubelet makes it, owned by
 /// root ([`pod_dirs`]), or with several; each is counted
 /// ([`pod_unresolved`]) and logged as an error the first time for its uid
@@ -823,7 +823,7 @@ pub trait AllowMap {
 
 /// What a publication changed. Only `added`: widening. Any `removed`:
 /// narrowing, which the runtime publisher must follow with the pipeline
-/// revocation (DESIGN §3).
+/// revocation (ADR-014, "Narrowing").
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct AllowDiff {
     pub added: Vec<u64>,
@@ -838,7 +838,8 @@ impl AllowDiff {
 
 /// Move `CGROUP_ALLOW` from `current` to `new`, and write `options` if
 /// given (they changed), in the design's order: deletes, the options, then
-/// inserts, then one `CONFIG_SCOPE_GEN` increment if anything changed (§3).
+/// inserts, then one `CONFIG_SCOPE_GEN` increment if anything changed
+/// (ADR-014, "Verdict cache").
 /// The bump invalidates every cached verdict, so a changed listener rule
 /// is applied to every socket's next packet. A failed write still bumps the
 /// generation when an earlier write changed the map or an option write was
@@ -1007,8 +1008,9 @@ mod linux {
     }
 
     /// Startup, before anything is attached or armed: refuse the selector
-    /// while a v1 net_cls/net_prio hierarchy is mounted (§3.2; T-6 has not
-    /// cleared any kernel yet), resolve, and publish `CGROUP_ALLOW`.
+    /// while a v1 net_cls/net_prio hierarchy is mounted (ADR-014, "v1 net_cls / net_prio";
+    /// run_scope.sh T-6 has not cleared any kernel yet), resolve, and
+    /// publish `CGROUP_ALLOW`.
     pub fn startup_publish(
         ebpf: &mut Ebpf,
         root: &Path,
@@ -1044,8 +1046,9 @@ mod linux {
         Ok(())
     }
 
-    /// Every 10 s, recheck for a v1 net_cls/net_prio hierarchy (§3.2). On
-    /// the first sighting the cgroup selector stops admitting: the scope
+    /// Every 10 s, recheck for a v1 net_cls/net_prio hierarchy (ADR-014,
+    /// "v1 net_cls / net_prio"). On the first sighting the cgroup selector
+    /// stops admitting: the scope
     /// publisher empties `CGROUP_ALLOW` as a narrowing (with the pipeline
     /// revocation) and keeps it empty until a restart, which then refuses.
     pub fn spawn_net_cls_watch(

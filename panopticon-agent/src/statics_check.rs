@@ -1,4 +1,4 @@
-//! Every process-global in the agent crate, reviewed (DESIGN §3): no
+//! Every process-global in the agent crate, reviewed (ADR-014, "Narrowing"): no
 //! `static`, `OnceLock`, `LazyLock`, `thread_local!` or `lazy_static!` may
 //! hold anything derived from captured data, which must live in the
 //! disposable capture pipeline instead. A `OnceLock` / `LazyLock` is only

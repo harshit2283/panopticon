@@ -1,5 +1,5 @@
-//! Go `crypto/tls` read capture, user-space side (DESIGN §3.5 "Go TLS
-//! reads"): where to put the probes, and the sweep of slots left by process
+//! Go `crypto/tls` read capture, user-space side (ADR-006, "Go TLS ABI
+//! Complexity"): where to put the probes, and the sweep of slots left by process
 //! instances that ended. Depends only on `object`, `iced-x86` and `aya`, so
 //! the scope_attach lab test includes this file as it is.
 

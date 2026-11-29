@@ -1,4 +1,5 @@
-//! Loader for the cgroup_skb capture programs (DESIGN §7): load-check every
+//! Loader for the cgroup_skb capture programs (ADR-014, "Decision" and
+//! "Implementation Notes"): load-check every
 //! program a mode needs before anything is attached, find the cgroup v2
 //! root, publish the cgroup selectors (`CGROUP_ALLOW`, through the caller's
 //! `select` hook), attach everything while the scope writers are disarmed,
@@ -51,7 +52,7 @@ pub const ACCEPT2: &str = "scope_accept2";
 /// back to the budget. Optional.
 pub const TCP_DESTROY: &str = "scope_tcp_destroy";
 pub const TCP_DESTROY_FN: &str = "tcp_v4_destroy_sock";
-/// The kTLS key-install markers (DESIGN §3.5), `(function, variants)`:
+/// The kTLS key-install markers (USER-GUIDE §4.2, "Relayed plaintext"), `(function, variants)`:
 /// `sock_common_setsockopt` (and `compat_sock_common_setsockopt` where the
 /// kernel has it, before 5.9 with CONFIG_COMPAT), each with the one variant
 /// whose `struct socket` layout loads; else (5.9 to 6.0, where the first
@@ -172,12 +173,12 @@ pub struct LoadReport {
 }
 
 /// Load every program `setup` needs, attaching nothing. Fails with the
-/// refusal (§7) naming the program and the setting that needs it.
+/// refusal (ADR-014, "Decision") naming the program and the setting that needs it.
 pub fn load_check(ebpf: &mut Ebpf, setup: &ScopeSetup) -> Result<LoadReport> {
     let restricted = setup.mode != 0;
     let settings = mode_settings(setup.mode);
     if restricted && !cfg!(target_arch = "x86_64") {
-        // §2.2: publication order is validated on x86-64 (TSO) only.
+        // Publication order is validated on x86-64 (TSO) only (ADR-014, "Publication order").
         bail!(
             "refusing {settings}: scoped capture is only validated on x86-64 (DESIGN §2.2); \
              use unscoped full"
@@ -224,7 +225,7 @@ pub fn load_check(ebpf: &mut Ebpf, setup: &ScopeSetup) -> Result<LoadReport> {
     require_accept_hook(setup.mode, accept)?;
     // The pre-accept hold: pid_filter with a budget and the accept hook
     // that releases it. Optional: without it, bytes a server receives
-    // before accept() are dropped (DESIGN §3.1).
+    // before accept() are dropped (USER-GUIDE §4.2).
     let hold = setup.mode & SCOPE_SEL_PID != 0
         && setup.hold_budget > 0
         && accept.is_some()
@@ -377,7 +378,7 @@ fn lists_symbol(r: impl std::io::BufRead, name: &str) -> bool {
     false
 }
 
-// ── VRF masters (DESIGN §3.7) ──────────────────────────────────────────────
+// ── VRF masters (USER-GUIDE §4.2) ──────────────────────────────────────────
 
 /// Write where the capture hooks read the packet device's
 /// `IFF_L3MDEV_MASTER` bit (`NETDEV_OFFS`), from the kernel's BTF. Called
@@ -723,7 +724,7 @@ pub enum CgroupRoot {
     /// The host's unified hierarchy: cgroup ids are the workloads' cgroups.
     Host(PathBuf),
     /// A private cgroup2 mount on a v1 host: every socket is in its root, so
-    /// the cgroup selector cannot work (§3.2); `pid_filter` does.
+    /// the cgroup selector cannot work (USER-GUIDE §4.2); `pid_filter` does.
     Private(PathBuf),
 }
 
@@ -904,7 +905,7 @@ pub fn attach_disarmed(
         order.extend([(SOCK_CREATE, restricted), (SOCKOPS, restricted)]);
     }
     // The capture hooks classify VRF masters from the packet's device
-    // (§3.7): its flag's location is written before they attach.
+    // (USER-GUIDE §4.2): its flag's location is written before they attach.
     write_netdev_offsets(ebpf).context("refusing to start")?;
     // The hold program goes into HOLD_PROG before the capture hooks attach;
     // the hold is switched on only once the accept hook that releases it

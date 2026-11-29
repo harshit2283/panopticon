@@ -92,10 +92,10 @@ const SK_STORAGE_GET_F_CREATE: u64 = 1;
 
 /// The socket's state, or null. State is created only for sockets created
 /// while this agent runs: by `cgroup/sock_create`, and for a child of a
-/// listener without state (one that predates the agent, §3.1) by its
+/// listener without state (one that predates the agent, USER-GUIDE §4.2) by its
 /// PASSIVE_ESTABLISHED or its accept, whichever runs first. User space never
 /// writes state. A socket that itself predates the agent is never
-/// initialised (§2.1).
+/// initialised (ADR-014, "Publication order").
 #[inline(always)]
 fn state_of(sk: *mut c_void, create: bool) -> *mut SockState {
     let flags = if create { SK_STORAGE_GET_F_CREATE } else { 0 };
@@ -124,8 +124,8 @@ fn state_or_create(sk: *mut c_void) -> *mut SockState {
 
 // ── Volatile field access ──────────────────────────────────────────────────
 //
-// Publication (§2.2): writers store every field, then `init_cookie`; readers
-// load `init_cookie`, then fields. x86-64 keeps stores and loads in program
+// Publication (ADR-014, "Publication order"): writers store every field, then
+// `init_cookie`; readers load `init_cookie`, then fields. x86-64 keeps stores and loads in program
 // order, so only the compiler must not reorder them: every access to shared
 // state is volatile, and volatile accesses keep their order.
 
@@ -146,7 +146,7 @@ macro_rules! wr {
     }};
 }
 
-// ── PENDING: the pre-accept hold (DESIGN §3.1) ─────────────────────────────
+// ── PENDING: the pre-accept hold (ADR-014, "Negative") ─────────────────────
 //
 // Under `pid_filter` with the acceptor rule, a server socket's acceptor is
 // unknown until accept() returns it, so bytes it receives before then
@@ -310,7 +310,7 @@ fn listener_counter(bucket: u32) -> *mut u64 {
     }
 }
 
-/// The per-listener share (DESIGN §3.1): one hold's bytes on listener
+/// The per-listener share (ADR-014, "Negative"): one hold's bytes on listener
 /// counter `bucket`. A listener may always take its share
 /// (`CONFIG_PENDING_SHARE`) while the budget lasts; past it, a hold also
 /// takes from the overflow pool (`CONFIG_PENDING_OVERFLOW`) all listeners
@@ -582,7 +582,7 @@ fn cfg(index: u32) -> u64 {
     }
 }
 
-/// CONFIG_SCOPE_GEN, freshly loaded each call (the g1/g2 protocol, §3).
+/// CONFIG_SCOPE_GEN, freshly loaded each call (the g1/g2 protocol, ADR-014, "Verdict cache").
 #[inline(always)]
 pub(crate) fn scope_gen() -> u32 {
     cfg(CONFIG_SCOPE_GEN) as u32
@@ -606,7 +606,7 @@ pub(crate) fn armed() -> bool {
     cfg(CONFIG_SCOPE_ARMED) != 0
 }
 
-/// Whether the TLS probes may collect anything (DESIGN §3.5, §7): checked
+/// Whether the TLS probes may collect anything (ADR-014, "Decision"): checked
 /// first by every TLS entry, return, address-recording and emission path.
 ///
 /// * `CONFIG_CAPTURE_ENABLED`, in every mode: the user's
@@ -625,7 +625,7 @@ pub(crate) fn tls_capture_on() -> bool {
     cfg(CONFIG_CAPTURE_ENABLED) != 0 && (is_unscoped_full(scope_mode()) || armed())
 }
 
-/// `capture_loopback` (`CONFIG_CAPTURE_LOOPBACK`, DESIGN §3.7): packets
+/// `capture_loopback` (`CONFIG_CAPTURE_LOOPBACK`, USER-GUIDE §4.2): packets
 /// and close records only. A reader whose result is stamped into an event
 /// reads the generation first.
 #[inline(always)]
@@ -659,7 +659,7 @@ fn sk_cgroup_selected(sk: *mut c_void) -> bool {
 }
 
 /// Whether an ancestor (levels 1..16) of the current task's cgroup is
-/// selected (TLS uprobes, §3.5).
+/// selected (TLS uprobes, ADR-014, "Decision").
 #[inline(always)]
 pub(crate) fn current_cgroup_selected() -> bool {
     for level in 1..=CGROUP_LEVELS {
@@ -674,7 +674,7 @@ pub(crate) fn current_cgroup_selected() -> bool {
     false
 }
 
-/// TLS plaintext scope at the library call (§3.5): the generation the call
+/// TLS plaintext scope at the library call (ADR-014, "Decision"): the generation the call
 /// is in scope under, or the `SCOPE_DROPS` reason to drop it with. Stateless:
 /// nothing is carried between calls. Only meaningful in a restricted mode.
 #[inline(always)]
@@ -693,7 +693,7 @@ pub(crate) fn tls_call_scope(mode: u64, tgid: u32) -> Result<u32, u32> {
     Ok(g1)
 }
 
-/// TLS address learning in a restricted mode (§3.5, §2.1): `sk`'s cookie,
+/// TLS address learning in a restricted mode: `sk`'s cookie,
 /// the generation it was checked under, and its tuple, only if `sk` itself is in scope under the current generation
 /// for the whole time its tuple is read. Uses the capture path's own state:
 /// the socket's `SOCK_STATE` entry, initialised with its own cookie, not
@@ -803,7 +803,7 @@ pub fn scope_sockops(ctx: SockOpsContext) -> u32 {
     1
 }
 
-/// ESTABLISHED (§2.1, §3.3): reset every per-connection field, derive the
+/// ESTABLISHED (ADR-014, "Publication order"): reset every per-connection field, derive the
 /// stream origins under the socket lock, and publish `init_cookie` last.
 /// A socket that was ever closed (REUSED) is never initialised again.
 #[inline(always)]
@@ -829,7 +829,7 @@ fn on_established(ctx: &SockOpsContext, active: bool) {
     // unknown (epoch 0 never matches), so pid_filter selects it by its
     // acceptor only: under the acceptor rule its bytes before accept() are
     // held (`hold_packet`), under the creator rule dropped (no_owner,
-    // §3.1). An active socket without state predates the agent and stays
+    // USER-GUIDE §4.2). An active socket without state predates the agent and stays
     // uninitialised.
     let st = if active {
         state_of(sk as *mut c_void, false)
@@ -871,7 +871,7 @@ fn on_established(ctx: &SockOpsContext, active: bool) {
     };
     let syn_adj: u8 = if active { 1 } else { 0 };
     // A repair-mode connect runs ACTIVE_ESTABLISHED with no SYN-ACK; its
-    // stream history is unknown, so it never gets a baseline (§3.3).
+    // stream history is unknown, so it never gets a baseline (USER-GUIDE §4.2).
     let repaired = active && unsafe { (*ops).skb_len == 0 && (*ops).skb_tcp_flags == 0 };
     let mut flags = old_flags & FLAGS_STICKY;
     if repaired {
@@ -936,7 +936,7 @@ fn on_tcp_close(ctx: &SockOpsContext) {
     // Capture on (and armed outside unscoped full): a completed disarm or
     // `capture_enabled = false` leaves generation and verdicts as they were,
     // so the scope check alone would still authorise a close.
-    // Loopback off (§3.7): a socket that ever had a local packet sends no
+    // Loopback off (USER-GUIDE §4.2): a socket that ever had a local packet sends no
     // close (it carries the tuple), by its sticky flag, never its addresses.
     let authorised = rd!(st, emitted) != 0
         && tls_capture_on()
@@ -1003,7 +1003,7 @@ fn on_tcp_close(ctx: &SockOpsContext) {
     entry.submit(shard_submit_flags_for::<SizedEvent<0>>(shard));
 }
 
-// ── VRF masters (§3.7) ─────────────────────────────────────────────────────
+// ── VRF masters (USER-GUIDE §4.2) ──────────────────────────────────────────
 
 /// Whether the packet's device is a VRF master (`IFF_L3MDEV_MASTER` in its
 /// `priv_flags`), read from the `sk_buff` itself: the hook's context is the
@@ -1068,7 +1068,7 @@ pub fn scope_accept2(ctx: FExitContext) -> i32 {
 }
 
 /// Record the acceptor on the returned child. The listener is never
-/// written (no backfill, §3.1). The child may not be established yet (it is
+/// written (no backfill). The child may not be established yet (it is
 /// queued for accept() before its PASSIVE_ESTABLISHED callback runs), and a
 /// child of a listener without state may have no state yet: it is created
 /// here then. A child that already carries another socket's acceptor (a
@@ -1170,7 +1170,7 @@ const SOL_TLS: i32 = 282;
 /// (`TLS_TX`, `TLS_RX`), reaches the socket's `sk_prot->setsockopt` through
 /// `sock_common_setsockopt`, and before 5.9 for 32-bit callers through
 /// `compat_sock_common_setsockopt`: the native and compat syscalls, io_uring
-/// and the TLS handshake agent alike (§3.5). Marked on entry, before any key
+/// and the TLS handshake agent alike. Marked on entry, before any key
 /// exists, whatever the option and the result. A ULP attached without keys
 /// (OpenSSL 3.0 does that on every socket) leaves the payload as the
 /// application wrote it, so it is not marked (except `scope_set_ulp`).
@@ -1304,7 +1304,7 @@ struct Packet {
 
 const ETH_P_IP_BE: u32 = (0x0800u16).to_be() as u32;
 
-/// Order per packet (§3): eligibility, loopback, initialisation, (UDP head
+/// Order per packet: eligibility, loopback, initialisation, (UDP head
 /// reservation), verdict, kTLS, head cut, copy and emit. `HOLD`: the same
 /// steps in `scope_skb_hold`, for a packet the capture hook found to be held
 /// (`scope::pending_accept`), ending in the hold instead of the emit.
@@ -1348,7 +1348,7 @@ fn try_skb<const HOLD: bool>(ctx: &SkBuffContext, direction: Direction) -> Resul
     if pkt.payload_len == 0 {
         return Ok(()); // no data; the socket's end comes from STATE_CB
     }
-    // ── loopback (§3.7): a data packet on a node-local path (`lo` in any
+    // ── loopback (USER-GUIDE §4.2): a data packet on a node-local path (`lo` in any
     // namespace: 127/8, the host's or the pod's own address; a VRF master,
     // local delivery included; a socket already marked; IPv6, ::1
     // included, is not captured, above). The socket is marked whatever the setting, so
@@ -1614,7 +1614,7 @@ fn restricted<const HOLD: bool>(
     let head = mode & SCOPE_HEAD != 0;
     let n = cfg(CONFIG_HEAD_BYTES);
 
-    // ── UDP head budget: reserved before the verdict, whatever it is (§3.3)
+    // ── UDP head budget: reserved before the verdict, whatever it is (USER-GUIDE §4.2)
     let mut take = pkt.payload_len;
     let mut off = STREAM_OFF_UNKNOWN;
     if udp && head {
@@ -1646,10 +1646,11 @@ fn restricted<const HOLD: bool>(
     // any narrowing since `g0` refuses it at the ring read, whatever `lo` was.
     let stamp = skb_stamp(g0, g);
 
-    // ── kTLS: the payload may be plaintext at this hook (§3.5). After the
-    // verdict, so an in-scope kTLS socket has its IN verdict cached (its TLS
-    // calls get their address, `sock_addr_checked`); before every emit, so
-    // none of its payload leaves outside unscoped full.
+    // ── kTLS: the payload may be plaintext at this hook (USER-GUIDE §4.2,
+    // "Relayed plaintext"). After the verdict, so an in-scope kTLS socket
+    // has its IN verdict cached (its TLS calls get their address,
+    // `sock_addr_checked`); before every emit, so none of its payload leaves
+    // outside unscoped full.
     if flags & FLAG_KTLS != 0 {
         return Err(DROP_KTLS_PAYLOAD);
     }
@@ -1697,7 +1698,7 @@ fn drop(reason: u32) -> Result<(), ()> {
     Ok(())
 }
 
-/// The cached verdict, or a fresh one under the g1/g2 protocol (§3).
+/// The cached verdict, or a fresh one under the g1/g2 protocol (ADR-014, "Verdict cache").
 /// Ok(generation) if in scope, Err(drop reason) otherwise. An OUT verdict
 /// that is only "not accepted yet" ([`pending_accept`], an ingress packet,
 /// the hold on) is Err(DROP_PENDING_ACCEPT): the capture hook hands the
@@ -1728,7 +1729,7 @@ fn scope_verdict<const HOLD: bool>(
                 flags,
                 ..SockState::default()
             };
-            // The listener rule, read after g1 like every input (§3.1).
+            // The listener rule, read after g1 like every input (ADR-014, "Verdict cache").
             let creator = cfg(CONFIG_PID_CREATOR_RULE) != 0;
             let (listed, owner_known) = pid_inputs(&inputs, epoch, creator);
             let cgroup_in = mode & SCOPE_SEL_CGROUP != 0 && sk_cgroup_selected(sk);
@@ -1793,7 +1794,7 @@ fn cfg_pending(index: u32) -> u64 {
 }
 
 /// Stream offset of a TCP segment from an unlocked, self-validating read of
-/// the socket's counters (§3.3); one retry on a torn read.
+/// the socket's counters (USER-GUIDE §4.2, `head_only`); one retry on a torn read.
 #[inline(always)]
 fn tcp_offset(
     tp: *mut aya_ebpf::bindings::bpf_tcp_sock,

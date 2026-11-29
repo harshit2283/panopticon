@@ -1,4 +1,4 @@
-//! Narrowing tests without a kernel (DESIGN §10 T-2, user-space part):
+//! Narrowing tests without a kernel (run_scope.sh T-2, user-space part):
 //! real pipelines with every sink on (JSON file, PII audit log, raw
 //! capture, OTLP to a local tonic collector, gated logs), fed synthetic
 //! `DataEvent`s through the ring readers' admission path, narrowed mid
@@ -1416,7 +1416,7 @@ fn an_unanswered_old_export_sends_nothing_after_applied() {
 }
 
 /// A failed build keeps the floor raised and the old pipeline revoked;
-/// readers drop until a later change builds one (Revision 1 item 7).
+/// readers drop until a later change builds one.
 #[test]
 fn failed_build_drops_everything_until_a_later_change_builds() {
     t2(

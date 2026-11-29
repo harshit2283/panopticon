@@ -1,6 +1,6 @@
-//! Named pause points for the narrowing tests (DESIGN §10 T-2), compiled in
-//! unit tests and with the `scope-test-hooks` feature (lab builds); no-ops
-//! otherwise.
+//! Named pause points for the narrowing tests (`narrowing_tests.rs` and
+//! `tests/oracle/run_scope.sh` T-2), compiled in unit tests and with the
+//! `scope-test-hooks` feature (lab builds); no-ops otherwise.
 //!
 //! A hook is armed for one point and one pipeline (its `IoGate`), so tests
 //! running in parallel never stop each other's pipelines. The first thread

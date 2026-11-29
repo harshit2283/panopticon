@@ -1,4 +1,4 @@
-//! The scope publisher (DESIGN §3, narrowing): one serialised task owns
+//! The scope publisher (ADR-014, "Narrowing"): one serialised task owns
 //! every runtime write to `CGROUP_ALLOW`, `CONFIG_SCOPE_GEN` and the scope
 //! options (`CONFIG_CAPTURE_LOOPBACK`, `CONFIG_PID_CREATOR_RULE`). It runs
 //! whether or not a cgroup selector is set.
@@ -16,12 +16,13 @@
 //!   recompute);
 //! - narrowing (a cgroup removed, `capture_loopback` turned off, the
 //!   creator rule replaced by the acceptor rule; a reload that does any of
-//!   these, whatever else it widens): the five steps of DESIGN §3 — publish and bump to `g`,
-//!   raise the admission floor to `g`, build a new pipeline and switch the
-//!   readers to it, revoke the old pipeline's gate, report applied
-//!   ([`Scope::narrow`]); the old pipeline is dropped, never flushed;
+//!   these, whatever else it widens): the five steps of ADR-014,
+//!   "Narrowing" — publish and bump to `g`, raise the admission floor to
+//!   `g`, build a new pipeline and switch the readers to it, revoke the old
+//!   pipeline's gate, report applied ([`Scope::narrow`]); the old pipeline
+//!   is dropped, never flushed;
 //! - after a pipeline build failed, every later change (widening or none)
-//!   retries the build (Revision 1 item 7).
+//!   retries the build.
 //!
 //! Any runtime publication failure is a fatal capture stop: the kernel is
 //! disarmed on every capture path, the current pipeline is revoked, and
@@ -65,7 +66,7 @@ pub enum ScopeMsg {
         options: ScopeOptions,
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// A v1 net_cls/net_prio hierarchy appeared (DESIGN §3.2): the cgroup
+    /// A v1 net_cls/net_prio hierarchy appeared (ADR-014, "v1 net_cls / net_prio"): the cgroup
     /// selector admits nothing more until a restart.
     Disable(String),
 }

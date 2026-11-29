@@ -523,7 +523,7 @@ fn scope_programs_load_attach_and_hold() {
     let _links = LabGuard::new();
     // A VRF that exists before the programs load: classification is per
     // packet, from the device it is on, so when the VRF was created does
-    // not matter (§3.7). A kernel without the vrf module (Ubuntu cloud
+    // not matter (USER-GUIDE §4.2). A kernel without the vrf module (Ubuntu cloud
     // kernels without modules-extra) skips the VRF cases, saying so.
     let vrf_ok = ip_cmd("link add pvrf type vrf table 211");
     if vrf_ok {
@@ -841,8 +841,9 @@ fn scope_programs_load_attach_and_hold() {
 
     // After arming: the tls ULP alone (no keys) does not mark a socket, and
     // its payload is captured as any other socket's. Installing a key marks
-    // it (§3.5): its payload is dropped outside unscoped full, after its
-    // verdict is cached, so its TLS calls can still get its address.
+    // it (USER-GUIDE §4.2, "Relayed plaintext"): its payload is dropped
+    // outside unscoped full, after its verdict is cached, so its TLS calls
+    // can still get its address.
     if ulp {
         let mut tk = TcpStream::connect(lw.local_addr().unwrap()).unwrap();
         let (mut tk_srv, _) = lw.accept().unwrap();
@@ -1383,7 +1384,7 @@ fn scope_programs_load_attach_and_hold() {
         "old verdict stays OUT"
     );
 
-    // ── the pre-accept hold (§3.1): under the acceptor rule, bytes a server
+    // ── the pre-accept hold (ADR-014, "Negative"): under the acceptor rule, bytes a server
     // socket receives before accept() returns it are held in the kernel
     // (PENDING) and released at accept() only if the acceptor is listed.
     // attach_disarmed switched it on (the accept hook is attached).
@@ -1631,7 +1632,7 @@ fn scope_programs_load_attach_and_hold() {
         println!("HOLD budget: spent, counted");
     }
     {
-        // The listener share (§3.1): written by the loader with the budget.
+        // The listener share (ADR-014, "Negative"): written by the loader with the budget.
         let (share, overflow) = pending_shares(PENDING_BUDGET_DEFAULT);
         assert_eq!(pending_ctl(&ebpf, CONFIG_PENDING_SHARE), share);
         assert_eq!(pending_ctl(&ebpf, CONFIG_PENDING_OVERFLOW), overflow);
@@ -1854,7 +1855,7 @@ fn scope_programs_load_attach_and_hold() {
     }
     let _ = drain(&mut ring);
 
-    // ── accept() before PASSIVE_ESTABLISHED (§3.1): a child is queued for
+    // ── accept() before PASSIVE_ESTABLISHED: a child is queued for
     // accept before its ESTABLISHED callback runs, so a spinning accept can
     // return it first. Whatever the order, it keeps its listed acceptor.
     // `listener`: owner unlisted (state cloned); `pre_listener`: no state.
@@ -2377,7 +2378,7 @@ fn scope_programs_load_attach_and_hold() {
     );
     set(&mut ebpf, CONFIG_SCOPE_MODE, SCOPE_SEL_PID);
 
-    // VRF (§3.7): every packet on a VRF master's device (`IFF_L3MDEV_MASTER`,
+    // VRF (USER-GUIDE §4.2): every packet on a VRF master's device (`IFF_L3MDEV_MASTER`,
     // read from the packet's own `skb->dev`) is local: local delivery leaves
     // and arrives on the master whether the socket is bound to the master, to a
     // slave, or not at all. pvrf was created before the programs loaded.
@@ -2529,7 +2530,7 @@ fn scope_programs_load_attach_and_hold() {
             "no VRF close record once loopback is off"
         );
 
-        // Looped multicast and broadcast (§3.7, Codex VRF R3 finding 1): a
+        // Looped multicast and broadcast (ADR-014, "Negative"): a
         // sender on the slave (pvd0) with multicast loop on. ip_mc_output
         // clones the packet for local delivery, but the clone has no socket
         // (skb_clone), so the egress runner does not run the program for it
@@ -2750,7 +2751,7 @@ fn scope_programs_load_attach_and_hold() {
     let _ = ip("link del pnlo0");
     println!("LOOPBACK OK lo_packets={lo_pkts}");
 
-    // ── pid_filter_listener (§3.1): a listener created by this (listed)
+    // ── pid_filter_listener (USER-GUIDE §4.2): a listener created by this (listed)
     // process, its connection accepted by an unlisted one (a forked
     // child). Creator rule: the accepted socket's bytes are captured.
     // Switching to the acceptor rule (a narrowing, with its generation
@@ -3194,7 +3195,7 @@ fn scope_programs_load_attach_and_hold() {
     println!("RUNTIME OK");
 }
 
-/// Go `crypto/tls` reads (ADR-014 "Go TLS reads") through the real
+/// Go `crypto/tls` reads (ADR-006, "Go TLS ABI Complexity") through the real
 /// probes on a real Go binary, `tests/oracle/scope_go_tls.go` built with
 /// `CGO_ENABLED=0` and named by `PANOPTICON_GO_TLS` (required): every
 /// record captured whole over TLS
